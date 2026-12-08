@@ -901,10 +901,44 @@ pub(crate) fn one_line(text: &str) -> SharedString {
     }
 }
 
+fn sanitize_single_line_controls(text: &str) -> String {
+    if text.contains(['\r', '\n', '\u{000B}', '\u{000C}']) {
+        text.replace(['\r', '\n', '\u{000B}', '\u{000C}'], " ")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn split_line_breaks(text: &str) -> Vec<(usize, &str)> {
+    let mut parts = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            parts.push((start, &text[start..i]));
+            i += if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            start = i;
+        } else if bytes[i] == b'\n' {
+            parts.push((start, &text[start..i]));
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    parts.push((start, &text[start..]));
+    parts
+}
+
 fn shape(piece: &Piece, text: &str, window: &Window) -> ShapedLine {
     let run = run_for(piece, text.len());
     window.text_system().shape_line(
-        SharedString::from(text.to_owned()),
+        SharedString::from(sanitize_single_line_controls(text)),
         piece.size,
         &[run],
         None,
@@ -1199,13 +1233,13 @@ fn lay_out(
             padding,
             icon,
         };
-        if !truncate && piece.text.contains('\n') {
-            let mut seg_offset = offset;
+        if !truncate && piece.text.contains(['\r', '\n']) {
             let split_cfg = SegmentBox {
                 truncate: false,
                 ..cfg
             };
-            for (seg_idx, seg) in piece.text.split('\n').enumerate() {
+            for (seg_idx, (rel_offset, seg)) in split_line_breaks(&piece.text).into_iter().enumerate()
+            {
                 if seg_idx > 0 {
                     laid.lines += 1;
                     x = px(0.);
@@ -1215,11 +1249,10 @@ fn lay_out(
                     &mut x,
                     piece,
                     index,
-                    (seg_offset, seg),
+                    (offset + rel_offset, seg),
                     &split_cfg,
                     window,
                 );
-                seg_offset += seg.len() + 1;
             }
         } else if lay_out_segment(
             &mut laid,
@@ -2639,6 +2672,14 @@ mod tests {
         }
         assert_eq!(one_line("a\r\nb").as_ref(), "a  b");
         assert_eq!(one_line("Çağrı\nbaşladı").as_ref(), "Çağrı başladı");
+    }
+
+    #[test]
+    fn split_line_breaks_handles_lf_crlf_and_lone_cr() {
+        assert_eq!(
+            super::split_line_breaks("Dima\rDemon\r\nadaiin\nend"),
+            vec![(0, "Dima"), (5, "Demon"), (12, "adaiin"), (19, "end")]
+        );
     }
 
     #[test]

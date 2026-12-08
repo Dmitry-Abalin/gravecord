@@ -26,7 +26,7 @@ pub(super) const ANIMATION_PREFIX: &str = "nameplate-animation:";
 /// self-evicting into `over_budget`.
 const CLIP_BUDGET: usize = 24 * 1024 * 1024;
 /// Maximum total bytes of composed animated `RenderImage` frames kept resident across playing plates.
-const COMPOSED_BUDGET: usize = 8 * 1024 * 1024;
+const COMPOSED_BUDGET: usize = 16 * 1024 * 1024;
 
 /// The user slot ID reserved for the bottom-left account panel nameplate so its animation and
 /// composed frame cache never collide with member-list rows for the same user.
@@ -142,6 +142,7 @@ pub(super) struct Preparation {
     pub(super) fetch: Vec<Id>,
     pub(super) retired: Vec<Arc<RenderImage>>,
     pub(super) forgotten: Vec<Id>,
+    pub(super) wake_views: Vec<EntityId>,
     pub(super) deadline: Option<Instant>,
 }
 
@@ -204,7 +205,7 @@ impl Cache {
             self.over_budget.clear();
             self.active_skus.clone_from(&active_skus);
         }
-        // Re-decode a pre-scaled clip if the window's scale/height changed.
+        // Re-decode a pre-scaled clip only if a taller placement appeared (shorter placements downscale via `scaled`).
         for sku in &active_skus {
             if let Some(&wanted_height) = self.heights.get(sku)
                 && wanted_height > 0
@@ -214,7 +215,7 @@ impl Cache {
                     .and_then(|c| c.as_ref())
                     .is_some_and(|clip| {
                         clip.scaled_height
-                            .is_some_and(|height| height != wanted_height)
+                            .is_some_and(|height| height < wanted_height)
                     })
             {
                 self.animations.remove(sku);
@@ -313,6 +314,13 @@ impl Cache {
         self.frames.retain(|user, frame| {
             if member_users.contains(user) && !idle.contains(user) {
                 true
+            } else if let Some(Some(view)) = self.drawn_in.get(user)
+                && reused.contains(view)
+            {
+                if !preparation.wake_views.contains(view) {
+                    preparation.wake_views.push(*view);
+                }
+                true
             } else {
                 preparation.retired.push(frame.image.clone());
                 false
@@ -325,6 +333,13 @@ impl Cache {
                 && !idle.contains(user)
                 && animations.contains_key(&plate.sku)
             {
+                true
+            } else if let Some(Some(view)) = self.drawn_in.get(user)
+                && reused.contains(view)
+            {
+                if !preparation.wake_views.contains(view) {
+                    preparation.wake_views.push(*view);
+                }
                 true
             } else {
                 preparation.retired.extend(plate.frames.values().cloned());
@@ -388,7 +403,10 @@ impl Cache {
     ) -> Option<Frame> {
         self.touched.insert(user, now_instant);
         self.seen.insert(user);
-        self.heights.insert(sku, spec.height);
+        self.heights
+            .entry(sku)
+            .and_modify(|height| *height = (*height).max(spec.height))
+            .or_insert(spec.height);
         let newly_seen = !self.visible.contains(&user);
         let frozen = self.frozen.get(&user).filter(|(known, _, _)| *known == sku);
         let index = frozen.map(|(_, index, _)| *index);
@@ -882,6 +900,9 @@ impl Root {
             .prepare(&active, &members, &reused);
         for image in preparation.retired {
             cx.drop_image(image, Some(window));
+        }
+        if !preparation.wake_views.is_empty() {
+            super::regions::wake_views(cx, &preparation.wake_views);
         }
         for sku in preparation.forgotten {
             self.requested.remove(&animation_key(sku));
@@ -1879,5 +1900,126 @@ mod tests {
         assert!(!should_animate_nameplate(
             true, true, true, true, true, false
         ));
+    }
+
+    #[test]
+    fn shared_sku_across_member_and_account_heights_never_evicts_animation() {
+        let now = Instant::now();
+        let epoch = now - std::time::Duration::from_secs(1);
+        let mut cache = Cache::with_epoch(epoch);
+        let sku = 42;
+        let encoded = animated_gif();
+        let member_spec = Spec {
+            width: 240,
+            height: 42,
+            mask_start: 0,
+            scale: 1.0f32.to_bits(),
+            tint: None,
+            hovered: true,
+            selected: false,
+            placement: Placement::MemberList,
+        };
+        let account_spec = Spec {
+            width: 280,
+            height: 56,
+            mask_start: 0,
+            scale: 1.0f32.to_bits(),
+            tint: None,
+            hovered: false,
+            selected: false,
+            placement: Placement::Account { light: false },
+        };
+        let members = [(1, sku), (ACCOUNT_PANEL_SLOT, sku)];
+        let active = [(1, sku, true), (ACCOUNT_PANEL_SLOT, sku, true)];
+
+        // Paint both placements; account panel is taller (56 vs 42).
+        cache.frame_at(1, sku, &encoded, member_spec, now).unwrap();
+        cache
+            .frame_at(ACCOUNT_PANEL_SLOT, sku, &encoded, account_spec, now)
+            .unwrap();
+        assert_eq!(cache.heights.get(&sku).copied(), Some(56));
+
+        // Decode at the taller height (56).
+        cache.encoded.insert(sku, Arc::new(encoded.clone()));
+        let work = cache.prepare_at(&active, &members, &HashSet::new(), now);
+        assert_eq!(work.decode.len(), 1);
+        assert_eq!(work.decode[0].2, 56);
+        cache.finish_decode(sku, &encoded, 56);
+
+        // Next tick builds composed frame for ACCOUNT_PANEL_SLOT.
+        cache.seen.insert(1);
+        cache.seen.insert(ACCOUNT_PANEL_SLOT);
+        let _ = cache.prepare_at(&active, &members, &HashSet::new(), now);
+        cache
+            .frame_at(ACCOUNT_PANEL_SLOT, sku, &encoded, account_spec, now)
+            .unwrap();
+        assert!(cache.composed.contains_key(&ACCOUNT_PANEL_SLOT));
+
+        // Repaint only the shorter member row (height 42); max height stays 56 and nothing is evicted.
+        cache.frame_at(1, sku, &encoded, member_spec, now).unwrap();
+        assert_eq!(cache.heights.get(&sku).copied(), Some(56));
+        cache.seen.insert(ACCOUNT_PANEL_SLOT);
+        let work = cache.prepare_at(&active, &members, &HashSet::new(), now);
+        assert!(cache.animations.contains_key(&sku));
+        assert!(cache.composed.contains_key(&ACCOUNT_PANEL_SLOT));
+        assert!(work.decode.is_empty());
+        assert!(work.retired.is_empty());
+    }
+
+    #[test]
+    fn reused_region_defers_composed_retirement_and_wakes_view() {
+        let now = Instant::now();
+        let epoch = now - std::time::Duration::from_secs(1);
+        let mut cache = Cache::with_epoch(epoch);
+        let sku = 99;
+        let encoded = animated_gif();
+        let view: EntityId = 77u64.into();
+        let spec = Spec {
+            width: 280,
+            height: 56,
+            mask_start: 0,
+            scale: 1.0f32.to_bits(),
+            tint: None,
+            hovered: true,
+            selected: false,
+            placement: Placement::Account { light: false },
+        };
+
+        cache.mark_seen(ACCOUNT_PANEL_SLOT, Some(view));
+        cache.encoded.insert(sku, Arc::new(encoded.clone()));
+        let _ = cache.prepare_at(
+            &[(ACCOUNT_PANEL_SLOT, sku, true)],
+            &[(ACCOUNT_PANEL_SLOT, sku)],
+            &HashSet::new(),
+            now,
+        );
+        cache.finish_decode(sku, &encoded, 56);
+        cache.mark_seen(ACCOUNT_PANEL_SLOT, Some(view));
+        let _ = cache.prepare_at(
+            &[(ACCOUNT_PANEL_SLOT, sku, true)],
+            &[(ACCOUNT_PANEL_SLOT, sku)],
+            &HashSet::new(),
+            now,
+        );
+        cache
+            .frame_at(ACCOUNT_PANEL_SLOT, sku, &encoded, spec, now)
+            .unwrap();
+        assert!(cache.composed.contains_key(&ACCOUNT_PANEL_SLOT));
+
+        // Plate stops playing while its region view is reused: keep GPU texture alive and wake the view.
+        let work = cache.prepare_at(
+            &[],
+            &[(ACCOUNT_PANEL_SLOT, sku)],
+            &HashSet::from([view]),
+            now,
+        );
+        assert!(work.retired.is_empty());
+        assert!(cache.composed.contains_key(&ACCOUNT_PANEL_SLOT));
+        assert_eq!(work.wake_views, vec![view]);
+
+        // Once the region is no longer reused, composed frame retires cleanly.
+        let work = cache.prepare_at(&[], &[(ACCOUNT_PANEL_SLOT, sku)], &HashSet::new(), now);
+        assert!(!work.retired.is_empty());
+        assert!(!cache.composed.contains_key(&ACCOUNT_PANEL_SLOT));
     }
 }

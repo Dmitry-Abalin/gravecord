@@ -159,9 +159,9 @@ type PaintedFrame = (Arc<RenderImage>, Option<Arc<RenderImage>>);
 #[derive(Default)]
 pub(super) struct Cache {
     decoded: HashMap<u64, Option<Arc<RgbaImage>>>,
-    frames: HashMap<(Id, Size, bool), CachedFrame>,
+    frames: HashMap<(Id, Size, bool, String), CachedFrame>,
     /// When each cached frame was last painted.
-    touched: HashMap<(Id, Size, bool), Instant>,
+    touched: HashMap<(Id, Size, bool, String), Instant>,
     expiry: Option<f64>,
     generation: u64,
 }
@@ -191,7 +191,7 @@ impl Cache {
     fn retain_at(&mut self, users: &HashSet<(Id, Size)>, now: Instant) -> Vec<Arc<RenderImage>> {
         let mut retired = Vec::new();
         let idle: HashSet<_> = idle_keys(&self.touched, now).into_iter().collect();
-        self.frames.retain(|key @ (user, size, _), frame| {
+        self.frames.retain(|key @ (user, size, _, _), frame| {
             if users.contains(&(*user, *size)) && !idle.contains(key) {
                 true
             } else {
@@ -210,6 +210,7 @@ impl Cache {
         retired
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn frame(
         &mut self,
         user: Id,
@@ -217,9 +218,20 @@ impl Cache {
         decoration: Option<&Image>,
         spec: Spec,
     ) -> Option<PaintedFrame> {
+        self.frame_in_scope(user, "", avatar, decoration, spec)
+    }
+
+    fn frame_in_scope(
+        &mut self,
+        user: Id,
+        scope: &str,
+        avatar: &Image,
+        decoration: Option<&Image>,
+        spec: Spec,
+    ) -> Option<PaintedFrame> {
         let decoration_id = decoration.map(Image::id);
-        let key = (user, spec.size, spec.status != Status::Hidden);
-        self.touched.insert(key, Instant::now());
+        let key = (user, spec.size, spec.status != Status::Hidden, scope.to_owned());
+        self.touched.insert(key.clone(), Instant::now());
         if let Some(frame) = self.frames.get(&key)
             && frame.avatar == avatar.id()
             && frame.decoration == decoration_id
@@ -1386,6 +1398,7 @@ impl Root {
             self.gif_art_pixels(&key, image, (side, side), 0., Some(post), cx)
         });
         let size = opts.size;
+        let tile_scope = opts.tile_scope.to_owned();
         div().relative().size(px(geometry.base)).flex_none().child(
             div()
                 .when(opts.probe && has_any_deco, |this| {
@@ -1413,8 +1426,9 @@ impl Root {
                                 tint,
                                 ring: speaking_ring,
                             };
-                            if let Some((image, retired)) = cache.borrow_mut().frame(
+                            if let Some((image, retired)) = cache.borrow_mut().frame_in_scope(
                                 user_id,
+                                &tile_scope,
                                 avatar,
                                 base_decoration.as_deref(),
                                 spec,
@@ -1496,7 +1510,7 @@ impl Cache {
         size: Size,
         now: Instant,
     ) -> bool {
-        let key = (user, size, true);
+        let key = (user, size, true, String::new());
         let spec = Spec {
             size,
             pixels: 8,
@@ -1505,7 +1519,7 @@ impl Cache {
             ring: None,
         };
         let decoration_id = decoration.map(Image::id);
-        self.touched.insert(key, now);
+        self.touched.insert(key.clone(), now);
         if let Some(frame) = self.frames.get(&key)
             && frame.avatar == avatar.id()
             && frame.decoration == decoration_id
@@ -1585,7 +1599,7 @@ mod tests {
         };
         for row in 0..100u64 {
             cache.frames.insert(
-                (row, Size::Member, true),
+                (row, Size::Member, true, String::new()),
                 CachedFrame {
                     avatar: row,
                     decoration: None,
@@ -1594,7 +1608,10 @@ mod tests {
                 },
             );
         }
-        cache.touched = touched.clone();
+        cache.touched = touched
+            .into_iter()
+            .map(|((row, size, shown), at)| ((row, size, shown, String::new()), at))
+            .collect();
         let users: HashSet<_> = (0..100u64).map(|row| (row, Size::Member)).collect();
         let retired = cache.retain_at(&users, now);
         assert_eq!(retired.len(), 100 - KEEP_RECENT);
@@ -2013,5 +2030,47 @@ mod tests {
         assert_eq!(rendered.get_pixel(302, 277).0, [240, 50, 50, 255]);
         // DND center bar (ax=27, ay=27 -> x=30.2, y=30.2): transparent bar hole, not painted over by the ring.
         assert_eq!(rendered.get_pixel(302, 302)[3], 0);
+    }
+
+    #[test]
+    fn different_tile_scopes_for_same_user_do_not_evict_each_other() {
+        let mut cache = Cache::default();
+        let pixels = RgbaImage::from_pixel(32, 32, Rgba([40, 80, 200, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let avatar = Image::from_bytes(gpui::ImageFormat::Png, bytes.into_inner());
+        let panel_spec = Spec {
+            size: Size::Member,
+            pixels: 40,
+            status: Status::Online,
+            tint: [69, 163, 102, 255],
+            ring: Some(SpeakingRing {
+                color: [35, 165, 90, 255],
+                backing: [20, 22, 26, 255],
+            }),
+        };
+        let member_spec = Spec {
+            ring: None,
+            ..panel_spec
+        };
+
+        let (_, retired_panel) = cache
+            .frame_in_scope(1, "user-panel", &avatar, None, panel_spec)
+            .unwrap();
+        assert!(retired_panel.is_none());
+
+        let (_, retired_member) = cache
+            .frame_in_scope(1, "member", &avatar, None, member_spec)
+            .unwrap();
+        assert!(retired_member.is_none());
+        assert_eq!(cache.frames.len(), 2);
+
+        let (_, retired_panel_again) = cache
+            .frame_in_scope(1, "user-panel", &avatar, None, panel_spec)
+            .unwrap();
+        assert!(retired_panel_again.is_none());
+        assert_eq!(cache.frames.len(), 2);
     }
 }

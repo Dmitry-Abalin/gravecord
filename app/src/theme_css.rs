@@ -53,6 +53,7 @@ pub struct TranslationReport {
     pub imports_loaded: usize,
     pub backdrop_url: Option<String>,
     pub backdrop_loaded: bool,
+    pub backdrop_shading: Option<[u8; 4]>,
     pub warnings: Vec<String>,
 }
 
@@ -327,6 +328,7 @@ struct RuntimeState {
     overrides: HashMap<String, Rgba>,
     report: Option<TranslationReport>,
     backdrop: Option<Arc<Image>>,
+    backdrop_shading: Option<Rgba>,
 }
 
 static STATE: OnceLock<RwLock<RuntimeState>> = OnceLock::new();
@@ -370,6 +372,23 @@ pub fn backdrop_image() -> Option<Arc<Image>> {
         .unwrap_or_else(|e| e.into_inner())
         .backdrop
         .clone()
+}
+
+pub fn backdrop_shading(active_theme: dc_tokens::Theme) -> Option<Rgba> {
+    {
+        let guard = state_lock().read().unwrap_or_else(|e| e.into_inner());
+        if guard.theme_mode == Some(active_theme) {
+            return guard.backdrop_shading;
+        }
+        if !guard.persisted.enabled && guard.persisted.quick_css.trim().is_empty() {
+            return None;
+        }
+    }
+    let mut guard = state_lock().write().unwrap_or_else(|e| e.into_inner());
+    if guard.theme_mode != Some(active_theme) {
+        recompute_locked(&mut guard, active_theme);
+    }
+    guard.backdrop_shading
 }
 
 pub fn overlay(name: &str, active_theme: dc_tokens::Theme) -> Option<Rgba> {
@@ -446,6 +465,7 @@ pub fn reset() {
     guard.overrides.clear();
     guard.report = None;
     guard.backdrop = None;
+    guard.backdrop_shading = None;
     guard.theme_mode = None;
     persist_locked(&guard.persisted);
     GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -454,6 +474,7 @@ pub fn reset() {
 fn recompute_locked(guard: &mut RuntimeState, active_theme: dc_tokens::Theme) {
     guard.theme_mode = Some(active_theme);
     guard.overrides.clear();
+    guard.backdrop_shading = None;
 
     let has_theme = guard.persisted.enabled && !guard.persisted.raw_css.trim().is_empty();
     let has_quick = !guard.persisted.quick_css.trim().is_empty();
@@ -481,6 +502,13 @@ fn recompute_locked(guard: &mut RuntimeState, active_theme: dc_tokens::Theme) {
     if has_theme {
         report.meta = parse_metadata(&guard.persisted.raw_css);
     }
+    guard.backdrop_shading = report.backdrop_shading.map(rgba_to_gpui).or_else(|| {
+        guard
+            .backdrop
+            .as_ref()
+            .and_then(|_| compute_backdrop_shading(&HashMap::new(), active_theme, true))
+            .map(rgba_to_gpui)
+    });
     guard.overrides = overrides;
     guard.report = Some(report);
 }
@@ -520,6 +548,12 @@ pub fn translate_for_theme(
         }
     }
 
+    let backdrop_url = extract_backdrop_url(&vars);
+    let backdrop_shading = compute_backdrop_shading(&vars, active_theme, backdrop_url.is_some());
+    let card_shading = vars
+        .get("--card-shading")
+        .and_then(|raw| parse_color(&resolve(raw, &vars, 0)));
+
     // Tier 2: Semantic / BetterDiscord / Vencord / ClearVision V7 slot mapping.
     let mut mapped = Vec::new();
     for (slot, label, candidates, targets) in SLOTS {
@@ -530,10 +564,41 @@ pub fn translate_for_theme(
             let resolved = resolve(raw, &vars, 0);
             match parse_color(&resolved) {
                 Some(c) => {
-                    let gpui_color = rgba_to_gpui(c);
-                    for target in *targets {
-                        if active_theme.has(target) {
-                            overrides.entry((*target).to_owned()).or_insert(gpui_color);
+                    if backdrop_url.is_some() && *candidate == "--background-shading" {
+                        if *slot == "bg_primary" {
+                            for target in ["--chat-background-default", "--chat-background"] {
+                                if active_theme.has(target) {
+                                    overrides.entry(target.to_owned()).or_insert(gpui::rgba(0));
+                                }
+                            }
+                            if active_theme.has("--background-base-low") {
+                                let panel_tint = card_shading.unwrap_or_else(|| {
+                                    if active_theme == dc_tokens::Theme::Light {
+                                        [255, 255, 255, 77]
+                                    } else {
+                                        [0, 0, 0, 77]
+                                    }
+                                });
+                                overrides
+                                    .entry("--background-base-low".to_owned())
+                                    .or_insert_with(|| rgba_to_gpui(panel_tint));
+                            }
+                        } else if *slot == "bg_tertiary"
+                            && let Some(card) = card_shading
+                        {
+                            let gpui_card = rgba_to_gpui(card);
+                            for target in *targets {
+                                if active_theme.has(target) {
+                                    overrides.entry((*target).to_owned()).or_insert(gpui_card);
+                                }
+                            }
+                        }
+                    } else {
+                        let gpui_color = rgba_to_gpui(c);
+                        for target in *targets {
+                            if active_theme.has(target) {
+                                overrides.entry((*target).to_owned()).or_insert(gpui_color);
+                            }
                         }
                     }
                     mapped.push(MappedSlot {
@@ -551,7 +616,6 @@ pub fn translate_for_theme(
         }
     }
 
-    let backdrop_url = extract_backdrop_url(&vars);
     let total_overrides = overrides.len();
     let report = TranslationReport {
         meta,
@@ -562,9 +626,134 @@ pub fn translate_for_theme(
         imports_loaded: 0,
         backdrop_url,
         backdrop_loaded: false,
+        backdrop_shading,
         warnings,
     };
     (overrides, report)
+}
+
+fn parse_unit_ratio(raw: &str) -> Option<f64> {
+    let s = eval_calcs(raw.trim()).to_ascii_lowercase();
+    let s = s.trim();
+    if let Some(pct) = s.strip_suffix('%') {
+        Some((pct.trim().parse::<f64>().ok()? / 100.0).clamp(0.0, 1.0))
+    } else {
+        Some(s.parse::<f64>().ok()?.clamp(0.0, 1.0))
+    }
+}
+
+fn extract_filter_brightness(vars: &HashMap<String, String>) -> Option<f64> {
+    for key in ["--background-filter", "--backdrop-filter", "--bg-filter"] {
+        let Some(raw) = vars.get(key) else {
+            continue;
+        };
+        let resolved = resolve(raw, vars, 0);
+        let lower = eval_calcs(&resolved).to_ascii_lowercase();
+        if let Some(pos) = lower.find("brightness(")
+            && let Some(end) = matching_paren(&lower, pos + "brightness(".len())
+        {
+            let inner = &lower[pos + "brightness(".len()..end];
+            if let Some(ratio) = parse_unit_ratio(inner) {
+                return Some(ratio);
+            }
+        }
+    }
+    None
+}
+
+fn composite_over(fg: [u8; 4], bg: [u8; 4]) -> [u8; 4] {
+    let fa = f64::from(fg[3]) / 255.0;
+    let ba = f64::from(bg[3]) / 255.0;
+    let out_a = fa + ba * (1.0 - fa);
+    if out_a <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let ch = |f: u8, b: u8| -> u8 {
+        ((f64::from(f) * fa + f64::from(b) * ba * (1.0 - fa)) / out_a)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        ch(fg[0], bg[0]),
+        ch(fg[1], bg[1]),
+        ch(fg[2], bg[2]),
+        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn compute_backdrop_shading(
+    vars: &HashMap<String, String>,
+    active_theme: dc_tokens::Theme,
+    has_backdrop: bool,
+) -> Option<[u8; 4]> {
+    if !has_backdrop {
+        return None;
+    }
+    let filter_brightness = extract_filter_brightness(vars);
+    let mut base = if let Some(raw) = vars.get("--background-shading")
+        && let Some(mut color) = parse_color(&resolve(raw, vars, 0))
+    {
+        if let Some(pct_raw) = vars.get("--background-shading-percent")
+            && let Some(pct) = parse_unit_ratio(&resolve(pct_raw, vars, 0))
+        {
+            color[3] = (f64::from(color[3]) * pct).round().clamp(0.0, 255.0) as u8;
+        }
+        color
+    } else if let Some(color) = [
+        "--background-overlay",
+        "--backdrop-overlay",
+        "--app-bg-overlay",
+        "--window-tint",
+        "--bg-overlay-app-frame",
+        "--bg-overlay-chat",
+    ]
+    .iter()
+    .find_map(|key| {
+        vars.get(*key)
+            .and_then(|raw| parse_color(&resolve(raw, vars, 0)))
+    }) {
+        color
+    } else if let Some(ratio) = ["--middle-brightness", "--darkness", "--background-darkness"]
+        .iter()
+        .find_map(|key| {
+            vars.get(*key)
+                .and_then(|raw| parse_unit_ratio(&resolve(raw, vars, 0)))
+        })
+    {
+        [0, 0, 0, (ratio * 255.0).round().clamp(0.0, 255.0) as u8]
+    } else if let Some(raw) = vars.get("--background-brightness")
+        && let Some(ratio) = parse_unit_ratio(&resolve(raw, vars, 0))
+    {
+        [
+            0,
+            0,
+            0,
+            ((1.0 - ratio) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]
+    } else if filter_brightness.is_some_and(|b| b < 1.0) {
+        [0, 0, 0, 0]
+    } else {
+        match active_theme {
+            dc_tokens::Theme::Light => [255, 255, 255, 77],
+            dc_tokens::Theme::Dark => [0, 0, 0, 115],
+            dc_tokens::Theme::Darker => [0, 0, 0, 153],
+            dc_tokens::Theme::Midnight => [0, 0, 0, 204],
+        }
+    };
+
+    if let Some(brightness) = filter_brightness
+        && brightness < 1.0
+    {
+        let extra = [
+            0,
+            0,
+            0,
+            ((1.0 - brightness) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ];
+        base = composite_over(extra, base);
+    }
+
+    Some(base)
 }
 
 pub fn parse_metadata(css: &str) -> ThemeMeta {
@@ -804,7 +993,12 @@ fn matches_theme_selector(selector: &str, active: dc_tokens::Theme) -> bool {
     let has_midnight = s.contains(".theme-midnight");
 
     match active {
-        dc_tokens::Theme::Light => has_light,
+        dc_tokens::Theme::Light => {
+            has_light
+                && !s.contains(".theme-light .theme-dark")
+                && !s.contains(".theme-light .theme-darker")
+                && !s.contains(".theme-light .theme-midnight")
+        }
         dc_tokens::Theme::Dark => {
             has_dark && !s.contains(".theme-dark .theme-light")
         }
@@ -1337,7 +1531,74 @@ mod tests {
         );
         assert_eq!(
             overrides.get("--chat-background-default"),
-            Some(&rgba_to_gpui([0x00, 0x00, 0x00, 153]))
+            Some(&gpui::rgba(0))
         );
+        assert_eq!(report.backdrop_shading, Some([0x00, 0x00, 0x00, 153]));
+    }
+
+    #[test]
+    fn clearvision_backdrop_shading_respects_theme_and_percent() {
+        let make_css = |pct: &str| {
+            format!(
+                r#"
+:root {{
+  --background-shading-percent: {pct};
+  --background-image: url(https://clearvision.github.io/images/sapphire.jpg);
+}}
+:is(.theme-light, .theme-dark .theme-light) {{
+  --background-shading: rgba(252, 252, 252, 0.3);
+}}
+:is(.theme-darker, .theme-light .theme-darker) {{
+  --background-shading: rgba(0, 0, 0, 0.6);
+}}
+:is(.theme-midnight, .theme-light .theme-midnight) {{
+  --background-shading: rgba(0, 0, 0, 0.8);
+}}
+"#
+            )
+        };
+        let (_, r_darker_100) = translate_for_theme(&make_css("100%"), dc_tokens::Theme::Darker);
+        assert_eq!(r_darker_100.backdrop_shading, Some([0, 0, 0, 153]));
+
+        let (_, r_darker_50) = translate_for_theme(&make_css("50%"), dc_tokens::Theme::Darker);
+        assert_eq!(r_darker_50.backdrop_shading, Some([0, 0, 0, 77]));
+
+        let (_, r_darker_0) = translate_for_theme(&make_css("0%"), dc_tokens::Theme::Darker);
+        assert_eq!(r_darker_0.backdrop_shading, Some([0, 0, 0, 0]));
+
+        let (_, r_midnight) = translate_for_theme(&make_css("100%"), dc_tokens::Theme::Midnight);
+        assert_eq!(r_midnight.backdrop_shading, Some([0, 0, 0, 204]));
+
+        let (_, r_light) = translate_for_theme(&make_css("100%"), dc_tokens::Theme::Light);
+        assert_eq!(r_light.backdrop_shading, Some([252, 252, 252, 77]));
+    }
+
+    #[test]
+    fn backdrop_shading_supports_overlay_brightness_filter_and_fallback() {
+        let overlay_css = r#"
+:root {
+  --background-image: url(https://example.com/bg.jpg);
+  --background-overlay: rgba(10, 20, 30, 0.5);
+}
+"#;
+        let (_, r_overlay) = translate_for_theme(overlay_css, dc_tokens::Theme::Darker);
+        assert_eq!(r_overlay.backdrop_shading, Some([10, 20, 30, 128]));
+
+        let filter_css = r#"
+:root {
+  --background-image: url(https://example.com/bg.jpg);
+  --background-filter: saturate(1.1) brightness(50%);
+}
+"#;
+        let (_, r_filter) = translate_for_theme(filter_css, dc_tokens::Theme::Darker);
+        assert_eq!(r_filter.backdrop_shading, Some([0, 0, 0, 128]));
+
+        let plain_bg_css = r#"
+:root {
+  --background-image: url(https://example.com/bg.jpg);
+}
+"#;
+        let (_, r_fallback) = translate_for_theme(plain_bg_css, dc_tokens::Theme::Darker);
+        assert_eq!(r_fallback.backdrop_shading, Some([0, 0, 0, 153]));
     }
 }

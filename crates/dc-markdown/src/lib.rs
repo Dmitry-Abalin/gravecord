@@ -367,7 +367,7 @@ pub fn parse(source: &str) -> Vec<Block> {
 /// Parses a message into blocks; when `fix_codeblock_gap` is true, also swallows an extra
 /// trailing newline after closing a fenced code block (FixCodeblockGap).
 pub fn parse_with(source: &str, fix_codeblock_gap: bool) -> Vec<Block> {
-    let source = source.replace("\r\n", "\n");
+    let source = source.replace("\r\n", "\n").replace('\r', "\n");
     let mut blocks = Vec::new();
     let mut rest = source.as_str();
     let mut list_ordered: Option<bool> = None;
@@ -482,7 +482,7 @@ pub fn inline_reply_nowrap(source: &str, masked_links: bool) -> Vec<Span> {
 }
 
 fn inline_reply_spans(source: &str, masked_links: bool) -> Vec<Span> {
-    let source = source.replace("\r\n", "\n");
+    let source = source.replace("\r\n", "\n").replace('\r', "\n");
     let rules = Rules {
         mentions: true,
         links: true,
@@ -1817,6 +1817,21 @@ mod tests {
             let _ = inline_reply(&text, true);
             let _ = embed_title(&text, true);
             let _ = attachment_link(&text);
+        }
+    }
+
+    #[test]
+    fn standalone_cr_splits_lines_like_lf() {
+        let blocks = parse("Dima\rDemon278546\r\nadaiin2007@gmail.com");
+        assert_eq!(blocks.len(), 3);
+        for block in &blocks {
+            if let Block::Paragraph(spans) = block {
+                for span in spans {
+                    assert!(!span.text.contains('\r'));
+                }
+            } else {
+                panic!("expected paragraph block");
+            }
         }
     }
 }

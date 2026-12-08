@@ -664,6 +664,7 @@ struct Entry {
     image: Option<Arc<RenderImage>>,
     pending: bool,
     touched: Instant,
+    owner_view: Option<EntityId>,
 }
 
 fn image_cache() -> &'static Mutex<HashMap<(u64, bool), Entry>> {
@@ -802,13 +803,23 @@ fn evict_idle(window: &mut Window, cx: &mut App) {
     if last.elapsed() < Duration::from_secs(1) {
         return;
     }
-    *last = Instant::now();
+    let reused = super::regions::reused_views_this_frame();
+    let now = Instant::now();
+    *last = now;
     let Ok(mut images) = image_cache().lock() else {
         return;
     };
+    for entry in images.values_mut() {
+        if entry
+            .owner_view
+            .is_some_and(|view| reused.contains(&view))
+        {
+            entry.touched = now;
+        }
+    }
     let idle: Vec<_> = images
         .iter()
-        .filter(|(_, entry)| !entry.pending && entry.touched.elapsed() >= IDLE_AFTER)
+        .filter(|(_, entry)| !entry.pending && now.saturating_duration_since(entry.touched) >= IDLE_AFTER)
         .map(|(key, _)| *key)
         .collect();
     for key in idle {
@@ -828,6 +839,7 @@ fn image(
     held: Option<f32>,
     spec: &raster::Spec,
     face: &Arc<Loaded>,
+    owner_view: Option<EntityId>,
     cx: &mut App,
 ) -> Option<Arc<RenderImage>> {
     // A clock held at one moment (capture) renders only that frame, under its own key.
@@ -837,8 +849,10 @@ fn image(
         image: None,
         pending: false,
         touched: Instant::now(),
+        owner_view,
     });
     entry.touched = Instant::now();
+    entry.owner_view = owner_view;
     if entry.image.is_none() && !entry.pending {
         entry.pending = true;
         let mut spec = spec.clone();
@@ -1296,9 +1310,9 @@ impl Element for NameText {
                         || (shown == Shown::AnimatedOnce && seconds < cycle))
             });
             let once_done = active_state.is_some_and(|state| state.once_done(cycle, now));
-            let resting = image(key, false, held, &spec, face, cx);
+            let resting = image(key, false, held, &spec, face, self.owner_view, cx);
             let frames = if wants_animation && !once_done && held.is_none() {
-                image(key, true, None, &spec, face, cx)
+                image(key, true, None, &spec, face, self.owner_view, cx)
             } else {
                 None
             };

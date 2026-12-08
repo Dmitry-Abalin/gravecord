@@ -79,8 +79,14 @@ impl TextBuffer {
     }
 
     fn sanitized_text<'a>(&self, text: &'a str, composing: bool) -> Cow<'a, str> {
-        if !self.single_line || !text.contains(['\r', '\n']) {
+        if !text.contains(['\r', '\n']) {
             return Cow::Borrowed(text);
+        }
+        if !self.single_line {
+            if !text.contains('\r') {
+                return Cow::Borrowed(text);
+            }
+            return Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"));
         }
         Cow::Owned(if composing {
             text.replace(['\r', '\n'], "")
@@ -694,5 +700,15 @@ mod tests {
             TextBuffer::utf16_range_in("日本", &(1..2)),
             "日".len().."日本".len()
         );
+    }
+
+    #[test]
+    fn multiline_normalizes_crlf_and_standalone_cr_to_lf() {
+        let mut buffer = TextBuffer::default();
+        buffer.insert("Dima\r\nDemon278546\radaiin2007@gmail.com");
+        assert_eq!(buffer.text(), "Dima\nDemon278546\nadaiin2007@gmail.com");
+        buffer.set_caret("Dima\n".len());
+        buffer.backspace();
+        assert_eq!(buffer.text(), "DimaDemon278546\nadaiin2007@gmail.com");
     }
 }

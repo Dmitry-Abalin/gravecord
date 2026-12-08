@@ -1667,6 +1667,8 @@ fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, 
     for (index, paragraph) in text.split('\n').enumerate() {
         let shown = if editor.masked {
             paragraph.chars().map(|_| MASK).collect::<String>()
+        } else if paragraph.contains(['\r', '\u{000B}', '\u{000C}']) {
+            paragraph.replace(['\r', '\u{000B}', '\u{000C}'], " ")
         } else {
             paragraph.to_owned()
         };

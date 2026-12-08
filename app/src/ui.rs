@@ -2937,14 +2937,9 @@ impl Root {
                 {
                     self.sync_window_scroll_state(ch);
                 }
-                if name == "MESSAGE_UPDATE"
-                    && affects_open_channel
-                    && let Some(id) = data["id"].as_str().and_then(|s| s.parse::<Id>().ok())
-                {
-                    self.row_heights.remove(&RowKey::Message { id, head: true });
-                    self.row_heights
-                        .remove(&RowKey::Message { id, head: false });
-                }
+                let updated_message_id = (name == "MESSAGE_UPDATE" && affects_open_channel)
+                    .then(|| data["id"].as_str().and_then(|s| s.parse::<Id>().ok()))
+                    .flatten();
                 // Nothing on screen reads what this event changes: the stores take it without a redraw.
                 let unseen = self.dispatch_unseen(&name, &data);
                 self.stores.dispatch(&name, &data);
@@ -3365,7 +3360,7 @@ impl Root {
                     self.read_current_channel_live();
                 }
                 if rebuild_messages {
-                    self.rebuild_rows();
+                    self.rebuild_rows_invalidating(updated_message_id);
                     self.restore_scroll_anchor(message_anchor);
                     if matches!(name.as_str(), "MESSAGE_CREATE" | "MESSAGE_UPDATE")
                         && let Some(id) = data["id"].as_str().and_then(|id| id.parse::<Id>().ok())
@@ -7128,12 +7123,21 @@ impl Root {
     }
 
     fn rebuild_rows(&mut self) {
+        self.rebuild_rows_invalidating(None);
+    }
+
+    fn rebuild_rows_invalidating(&mut self, invalidate_message: Option<Id>) {
         let epoch = self.row_height_epoch();
         if self.row_heights_epoch != Some(epoch) {
             self.row_heights.clear();
             self.row_heights_epoch = Some(epoch);
         } else {
             self.snapshot_row_heights();
+            if let Some(id) = invalidate_message {
+                self.row_heights.remove(&RowKey::Message { id, head: true });
+                self.row_heights
+                    .remove(&RowKey::Message { id, head: false });
+            }
         }
         self.rebuild_rows_only();
         self.refresh_row_keys();
@@ -14842,8 +14846,12 @@ impl Root {
                                 // the content with its additions in the separated diff view
                                 // (`plugin_hooks/message_logger.rs`).
                                 let earlier = self.message_logger_edits_above(message, cx);
-                                self.compact_lead
-                                    .set(lead.clone().map(compact_header::indent));
+                                self.compact_lead.set(
+                                    earlier
+                                        .is_none()
+                                        .then(|| lead.clone().map(compact_header::indent))
+                                        .flatten(),
+                                );
                                 let content = match self.message_logger_content(message, cx) {
                                     Some(content) => content,
                                     None => self.content_in(message, cx),
