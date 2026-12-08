@@ -249,7 +249,7 @@ const GRAVECORD_SECTION: (Option<&str>, &[Entry]) = (
         entry(Page::Mods, "Gravecord", "mods"),
         entry(Page::Plugins, "Plugins", "plugins"),
         entry(Page::Backup, "Backup & Restore", "backup"),
-        entry(Page::Themes, "Themes", "appearance"),
+        entry(Page::Themes, "Themes", "themes"),
         entry(Page::Proxy, "Proxy", "proxy"),
         entry(Page::Updates, "Updates", "updates"),
         entry(Page::ReportBug, "Report a Bug", "report_bug"),
