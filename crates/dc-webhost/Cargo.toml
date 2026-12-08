@@ -14,6 +14,8 @@ rand.workspace = true
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
+# Proxy settings shared with the rest of the client so WebView2 surfaces (captcha, embeds) follow the active proxy.
+dc-http.workspace = true
 # A share of the screen hears the web view's browser process (`screen::EmbeddedProcess`).
 dc-media.workspace = true
 # The system webview (WebView2), pinned exactly: a child surface of the app window for web-only content. Elsewhere the

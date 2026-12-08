@@ -2256,6 +2256,7 @@ dependencies = [
 name = "dc-webhost"
 version = "0.1.0"
 dependencies = [
+ "dc-http",
  "dc-media",
  "rand 0.9.5",
  "raw-window-handle",

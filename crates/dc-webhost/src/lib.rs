@@ -1502,6 +1502,30 @@ fn run(
         }))
         .with_transparent(background.is_none())
         .with_autoplay(true);
+    let builder = {
+        let proxy = dc_http::proxy::get();
+        let host = proxy.host.trim();
+        if proxy.enabled && !host.is_empty() && proxy.port != 0 {
+            let formatted_host = if host.starts_with('[') && host.ends_with(']') {
+                host.to_owned()
+            } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+            let endpoint = wry::ProxyEndpoint {
+                host: formatted_host,
+                port: proxy.port.to_string(),
+            };
+            let wry_proxy = match proxy.scheme {
+                dc_http::proxy::ProxyScheme::Socks5 => wry::ProxyConfig::Socks5(endpoint),
+                dc_http::proxy::ProxyScheme::Http => wry::ProxyConfig::Http(endpoint),
+            };
+            builder.with_proxy_config(wry_proxy)
+        } else {
+            builder
+        }
+    };
     let discord_html = match &page {
         Page::ActivityRelay { html, .. } => Some((ACTIVITY_RELAY_URL, html.clone(), "activity relay")),
         Page::Captcha { html, .. } => Some((CAPTCHA_URL, html.clone(), "captcha")),
