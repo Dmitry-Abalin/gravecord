@@ -42,6 +42,7 @@ pub(super) mod proxy;
 mod render;
 mod scroll_spring;
 mod search;
+pub(super) mod themes;
 mod search_terms;
 mod server_boost_page;
 mod soundboard;
@@ -61,6 +62,7 @@ pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
 pub(super) use keybinds::Source as KeybindSource;
 pub(super) use proxy::ProxySettingsState;
+pub(super) use themes::ThemesSettingsState;
 pub(super) use voice::{
     Profile, RawModifierTrack, VoiceState, set_soundboard_volume, set_soundmoji_volume,
     soundboard_volume, soundmoji_volume,
@@ -114,6 +116,7 @@ pub(super) enum Page {
     Mods,
     Plugins,
     Backup,
+    Themes,
     Proxy,
     /// The Gravecord group (`tester.rs`): the updater and bug reports, not in the pinned client.
     Updates,
@@ -246,6 +249,7 @@ const GRAVECORD_SECTION: (Option<&str>, &[Entry]) = (
         entry(Page::Mods, "Gravecord", "mods"),
         entry(Page::Plugins, "Plugins", "plugins"),
         entry(Page::Backup, "Backup & Restore", "backup"),
+        entry(Page::Themes, "Themes", "appearance"),
         entry(Page::Proxy, "Proxy", "proxy"),
         entry(Page::Updates, "Updates", "updates"),
         entry(Page::ReportBug, "Report a Bug", "report_bug"),
@@ -1456,6 +1460,8 @@ impl Root {
             false,
         )
         .relative()
+        .w_full()
+        .overflow_hidden()
         .h(px(36.))
         .p(px(8.))
         .rounded(px(8.))
@@ -1524,6 +1530,9 @@ impl Root {
         }))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -1542,6 +1551,11 @@ impl Root {
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
@@ -1802,17 +1816,25 @@ impl Root {
         .child(
             div()
                 .size(px(48.))
+                .flex_none()
                 .rounded_full()
                 .overflow_hidden()
                 .children(avatar.map(|image| img(image).size(px(48.)).rounded_full())),
         )
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(
                     div()
+                        .w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
@@ -1821,14 +1843,25 @@ impl Root {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .gap(px(4.))
                         .text_size(px(14.))
                         .line_height(px(18.))
-                        .child(dc_intl::tr("Edit Profiles"))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(dc_intl::tr("Edit Profiles")),
+                        )
                         .child(
                             mask_icon("settings_edit_pencil", 12., "--text-muted")
+                                .flex_none()
                                 .group_hover("settings-edit-profiles", |style| {
                                     style.text_color(color("--text-strong"))
                                 }),
@@ -2769,6 +2802,7 @@ impl Root {
                 Page::Mods => self.mods_page(cx),
                 Page::Plugins => unreachable!(),
                 Page::Backup => self.backup_page(cx),
+                Page::Themes => self.themes_page(window, cx),
                 Page::Proxy => self.proxy_page(window, cx),
                 Page::Updates => self.updates_page(cx),
                 Page::ReportBug => self.report_bug_page(cx),

@@ -48,6 +48,7 @@ mod send_policy;
 mod shell;
 mod sounds;
 mod speech;
+pub(crate) mod theme_css;
 mod spellcheck;
 mod spinner;
 mod spotify;
@@ -701,6 +702,7 @@ fn run() -> Result<()> {
         dc_http::chromium::keep_tls_profile_in(dir.join("tls_profile.json"));
     }
     proxy_store::load_and_apply();
+    theme_css::load_and_apply();
     if let Some(error) = instance_error {
         tracing::warn!(%error, "single-instance claim unavailable");
     }

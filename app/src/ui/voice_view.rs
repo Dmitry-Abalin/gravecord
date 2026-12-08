@@ -521,6 +521,8 @@ pub(super) struct State {
     pub notices: super::notice_bar::State,
     /// Dominant colour of an avatar by its image key, computed off the UI thread once the image is ready.
     colors: RefCell<HashMap<String, TileColor>>,
+    /// `(user_id, guild_id)` pairs whose guild member profile was requested for voice tile theming.
+    requested_guild_profiles: RefCell<HashSet<(Id, Id)>>,
     /// Module 987933 (`SOUNDBOARD_DESKTOP_NUX = 805`): preview override for capture/QA.
     pub soundboard_nux_preview: bool,
     /// Module 533978: since when the call bar has offered the Soundboard tip (`ex` waits 300ms after that).
@@ -568,6 +570,7 @@ impl Default for State {
             tile_menu: None,
             notices: Default::default(),
             colors: RefCell::new(HashMap::new()),
+            requested_guild_profiles: RefCell::new(HashSet::new()),
             soundboard_nux_preview: false,
             soundboard_nux_since: std::cell::Cell::new(None),
             soundboard_nux_timer: std::cell::Cell::new(false),
@@ -1393,11 +1396,42 @@ impl Root {
             .unwrap_or_default()
     }
 
+    fn voice_tile_guild(&self) -> Option<Id> {
+        self.call
+            .as_ref()
+            .map(|call| call.guild)
+            .filter(|guild| *guild != 0)
+            .or(self.guild)
+    }
+
+    fn ensure_voice_guild_profile(&self, user_id: Id, guild: Option<Id>) {
+        let Some(guild) = guild else { return };
+        let key = format!("profile:{user_id}");
+        let guild_str = guild.to_string();
+        let has_guild = self.fetched.get(&key).is_some_and(|body| {
+            body["guild_member_profile"]["guild_id"].as_str() == Some(guild_str.as_str())
+        });
+        if has_guild {
+            return;
+        }
+        if self
+            .vv
+            .requested_guild_profiles
+            .borrow_mut()
+            .insert((user_id, guild))
+        {
+            let route = format!(
+                "/users/{user_id}/profile?type=popout&with_mutual_guilds=false&with_mutual_friends=false&guild_id={guild}"
+            );
+            let _ = self.requests.send(crate::net::Request::Fetch { key, route });
+        }
+    }
+
     /// `useAvatarColor` (module 654107): the avatar's dominant colour, computed off the UI thread once the avatar has
     /// loaded (never caching a miss before the picture arrives), scaled by `desaturateUserColors`, falling back to
     /// `--primary-800` while pending.
-    pub(super) fn tile_color(&self, user: &User, cx: &mut Context<Self>) -> Rgba {
-        let (key, url) = super::avatar_source(user);
+    pub(super) fn tile_color(&self, user: &User, guild: Option<Id>, cx: &mut Context<Self>) -> Rgba {
+        let (key, url) = self.guild_avatar_source_in(user, guild);
         let cached = self.vv.colors.borrow().get(&key).copied();
         let rgb = match cached {
             Some(TileColor::Ready(rgb)) => rgb,
@@ -1446,10 +1480,22 @@ impl Root {
     }
 
     /// Nitro profile theme gradient for voice/video tiles (modules 697682 and 991988 `VIDEO_TILE_BACKGROUND`):
-    /// `linear-gradient(mix(primary 20%, modal_bg), mix(secondary 60%, modal_bg))`.
-    fn tile_theme_gradient(&self, user: &User) -> Option<gpui::Background> {
+    /// prefers `guild_member_profile.theme_colors` when viewing a server call, falling back to `user_profile`.
+    fn tile_theme_gradient(&self, user: &User, guild: Option<Id>) -> Option<gpui::Background> {
+        if super::plugin_hooks::no_profile_themes::blocks(
+            user.id,
+            self.stores.current_user.as_ref().map(|me| me.id),
+        ) {
+            return None;
+        }
         let body = self.fetched.get(&format!("profile:{}", user.id))?;
-        let colors = body["user_profile"]["theme_colors"].as_array()?;
+        let for_guild = guild.is_some_and(|g| {
+            body["guild_member_profile"]["guild_id"].as_str() == Some(g.to_string().as_str())
+        });
+        let colors = for_guild
+            .then(|| body["guild_member_profile"]["theme_colors"].as_array())
+            .flatten()
+            .or_else(|| body["user_profile"]["theme_colors"].as_array())?;
         let primary = colors.first()?.as_u64()? as u32;
         let secondary = colors.get(1)?.as_u64()? as u32;
         let (top, bottom) = video_tile_theme_stops(primary, secondary, mid("--modal-background"));
@@ -1659,7 +1705,7 @@ impl Root {
             },
             avatar: self
                 .images
-                .get(&super::avatar_source(&person.user).0)
+                .get(&self.guild_avatar_source_in(&person.user, self.voice_tile_guild()).0)
                 .cloned(),
             stream,
             quality: stream
@@ -1670,11 +1716,12 @@ impl Root {
                 .then(|| self.video_stream_of(person.user.id))
                 .flatten()
                 .map(|info| {
+                    let guild = self.voice_tile_guild();
                     info.viewer_ids
                         .into_iter()
                         .map(|id| {
                             self.images
-                                .get(&super::avatar_source(&self.user_of(id)).0)
+                                .get(&self.guild_avatar_source_in(&self.user_of(id), guild).0)
                                 .cloned()
                         })
                         .collect()
@@ -2656,13 +2703,17 @@ impl Root {
             }
             failed
         };
+        let guild = self.voice_tile_guild();
+        if !stream_tile {
+            self.ensure_voice_guild_profile(user_id, guild);
+        }
         let (background, theme_gradient) = if stream_tile || video_tiles::shows_video(&person.tile)
         {
             (mid("--primary-700"), None)
         } else {
             (
-                self.tile_color(&person.user, cx),
-                self.tile_theme_gradient(&person.user),
+                self.tile_color(&person.user, guild, cx),
+                self.tile_theme_gradient(&person.user, guild),
             )
         };
         // Not in the pinned client: USRBG's banner behind a tile without video (`plugin_hooks/usrbg.rs`).
@@ -2913,7 +2964,7 @@ impl Root {
                 ))
             })
             .when(!person.hidden && !person.ended, |this| {
-                this.child(self.tile_media(media, person, layout))
+                this.child(self.tile_media(media, person, layout, cx))
             })
             .when(person.hidden, |this| {
                 // `selected` is the strip's copy of the focused participant (module 163432); the focused tile
@@ -3109,16 +3160,18 @@ impl Root {
     }
 
     /// The tile's picture.
-    fn tile_media(&self, media: TileMedia, person: &Participant, layout: GridLayout) -> AnyElement {
+    fn tile_media(
+        &self,
+        media: TileMedia,
+        person: &Participant,
+        layout: GridLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match media {
             TileMedia::None => div().into_any_element(),
             TileMedia::Avatar => {
                 // Not in the pinned client: FullVCPFP fills the tile with the avatar (`plugin_hooks/full_vc_pfp.rs`).
-                let guild = self
-                    .call
-                    .as_ref()
-                    .map(|call| call.guild)
-                    .filter(|guild| *guild != 0);
+                let guild = self.voice_tile_guild();
                 if let Some(full) = self.full_vc_avatar(
                     &person.user,
                     guild,
@@ -3126,30 +3179,13 @@ impl Root {
                 ) {
                     return full;
                 }
-                let (key, url) = super::avatar_source(&person.user);
-                let picture = self.images.get(&key).cloned();
-                if picture.is_none() {
-                    self.images.want(key, url);
-                }
-                let inner = match picture {
-                    Some(picture) => img(picture).size(px(80.)).rounded_full().into_any_element(),
-                    None => div()
-                        .size(px(80.))
-                        .rounded_full()
-                        .bg(color("--background-mod-strong"))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon("sb_discord", 40., "--text-muted"))
-                        .into_any_element(),
-                };
                 div()
                     .absolute()
                     .inset_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(inner)
+                    .child(self.voice_tile_avatar(&person.user, guild, cx))
                     .into_any_element()
             }
             TileMedia::Video(key) if self.video.nv12.contains_key(&key) => {

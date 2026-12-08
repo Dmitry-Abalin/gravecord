@@ -112,7 +112,7 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .rounded(px(TILE_RADIUS))
-                    .bg(self.tile_color(&person, cx))
+                    .bg(self.tile_color(&person, None, cx))
                     .children(avatar.map(|avatar| img(avatar).size(px(side)).rounded_full()))
                     .into_any_element()
             }

@@ -644,7 +644,8 @@ fn desaturated(colour: Rgba, factor: f32) -> Rgba {
 pub(crate) fn color(name: &str) -> Rgba {
     // Not in the pinned client: a plugin's colour scope (MessageLogger's deleted text, `plugin_hooks/message_logger.rs`).
     let name = plugin_hooks::scoped_token(name).unwrap_or(name);
-    let colour = settings::client_theme::overlay(name)
+    let colour = crate::theme_css::overlay(name, theme())
+        .or_else(|| settings::client_theme::overlay(name))
         .or_else(|| plugin_hooks::client_theme::overlay(name, theme()))
         .or_else(|| settings::client_theme::high_contrast(name, theme()))
         .unwrap_or_else(|| rgba(theme().color(name)));
@@ -1725,6 +1726,7 @@ pub struct Root {
     /// Dialogs and fetched state of the settings pages' buttons and account-route switches.
     settings_extra: settings::ActionsState,
     proxy_settings: Option<settings::ProxySettingsState>,
+    theme_css_settings: Option<settings::ThemesSettingsState>,
     /// The width the gift cards of the last frame were laid out in (`withSize` of module 456412).
     gift_embed_width: Rc<std::cell::Cell<f32>>,
     /// Voice & Video's stored choices, microphone preview, Mic Test, keybind recorder and slider drags.
@@ -2412,6 +2414,7 @@ impl Root {
             setting_choices,
             settings_extra: settings::ActionsState::default(),
             proxy_settings: None,
+            theme_css_settings: None,
             gift_embed_width: Rc::new(std::cell::Cell::new(0.)),
             voice,
             clips: settings::ClipsState::restore(),
@@ -4803,6 +4806,7 @@ impl Root {
             }
             Update::Spinner(clip) => self.splash_clip(clip),
             Update::ProxyTestResult(result) => self.handle_proxy_test_result(result, cx),
+            Update::CssThemeLoaded(result) => self.handle_css_theme_loaded(result, cx),
             Update::Images(images) => {
                 for (key, bytes) in images {
                     self.emoji_cells.mark_loaded(&key);
@@ -17961,6 +17965,7 @@ impl Render for Root {
                 ),
                 (
                     crate::plugins::revision(),
+                    crate::theme_css::generation(),
                     self.pref_index("appearance_ui_density", 1),
                     self.member_list_width().to_bits(),
                     self.user_panel_height.map(|h| f32::from(h).to_bits()),
@@ -19097,7 +19102,7 @@ impl Render for Root {
             .text_size(px(16.))
             .line_height(px(22.))
             .text_color(color("--text-default"))
-            .bg(if settings::client_theme::active().is_some() {
+            .bg(if settings::client_theme::active().is_some() || crate::theme_css::has_backdrop() {
                 gpui::rgba(0)
             } else {
                 color("--background-base-lowest")

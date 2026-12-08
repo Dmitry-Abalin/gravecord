@@ -1020,6 +1020,32 @@ impl Root {
         .parity("profile-avatar")
     }
 
+    /// A voice/video call tile's 80px avatar (`Size::Profile`) with per-server avatar & decoration.
+    pub(super) fn voice_tile_avatar(
+        &self,
+        user: &User,
+        guild: Option<Id>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        self.decorated_avatar_custom(
+            user,
+            AvatarOptions {
+                guild,
+                status: HIDDEN_STATUS,
+                size: Size::Profile,
+                probe: false,
+                hovered: true,
+                only_animate_decoration_on_hover: false,
+                typing: false,
+                avatar_override: None,
+                decoration_override: None,
+                speaking_ring: None,
+                tile_scope: "voice-tile",
+            },
+            cx,
+        )
+    }
+
     /// The full profile modal's 120px avatar (`SIZE_120`, 144px decoration art, 24px status with 8px stroke/offset).
     pub(super) fn modal_avatar(
         &self,

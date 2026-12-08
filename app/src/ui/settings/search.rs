@@ -94,6 +94,20 @@ pub(super) fn page_matches(page: Page, label: &str, query: &str) -> bool {
     if page == Page::Account {
         return matches_any(query, ACCOUNT_TITLES);
     }
+    if page == Page::Themes {
+        return matches_any(
+            query,
+            &[
+                "Themes",
+                "CSS",
+                "QuickCSS",
+                "BetterDiscord",
+                "Vencord",
+                "ClearVision",
+                "Темы",
+            ],
+        );
+    }
     if page == Page::Proxy {
         return matches_any(
             query,
