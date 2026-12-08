@@ -38,6 +38,7 @@ pub(in crate::ui) mod phone_countries;
 pub(super) mod prefs;
 mod preview;
 mod privacy;
+pub(super) mod proxy;
 mod render;
 mod scroll_spring;
 mod search;
@@ -59,6 +60,7 @@ pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
 pub(super) use keybinds::Source as KeybindSource;
+pub(super) use proxy::ProxySettingsState;
 pub(super) use voice::{
     Profile, RawModifierTrack, VoiceState, set_soundboard_volume, set_soundmoji_volume,
     soundboard_volume, soundmoji_volume,
@@ -112,6 +114,7 @@ pub(super) enum Page {
     Mods,
     Plugins,
     Backup,
+    Proxy,
     /// The Gravecord group (`tester.rs`): the updater and bug reports, not in the pinned client.
     Updates,
     ReportBug,
@@ -243,6 +246,7 @@ const GRAVECORD_SECTION: (Option<&str>, &[Entry]) = (
         entry(Page::Mods, "Gravecord", "mods"),
         entry(Page::Plugins, "Plugins", "plugins"),
         entry(Page::Backup, "Backup & Restore", "backup"),
+        entry(Page::Proxy, "Proxy", "proxy"),
         entry(Page::Updates, "Updates", "updates"),
         entry(Page::ReportBug, "Report a Bug", "report_bug"),
     ],
@@ -2765,6 +2769,7 @@ impl Root {
                 Page::Mods => self.mods_page(cx),
                 Page::Plugins => unreachable!(),
                 Page::Backup => self.backup_page(cx),
+                Page::Proxy => self.proxy_page(window, cx),
                 Page::Updates => self.updates_page(cx),
                 Page::ReportBug => self.report_bug_page(cx),
                 page => {

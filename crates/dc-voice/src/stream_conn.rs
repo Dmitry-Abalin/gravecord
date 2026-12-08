@@ -46,8 +46,8 @@ use std::{
     },
     time::Duration,
 };
+use crate::udp::VoiceUdpSocket;
 use tokio::{
-    net::UdpSocket,
     sync::{mpsc, watch},
     time::{Instant, timeout},
 };
@@ -571,7 +571,7 @@ impl Drop for ForgetAudio {
 
 /// Applies or clears Windows qWAVE `QosFlow::voice` on the Go Live UDP socket to match `wanted`.
 fn sync_stream_qos(
-    udp: Option<&UdpSocket>,
+    udp: Option<&VoiceUdpSocket>,
     qos_flow: &mut Option<dc_winaudio::QosFlow>,
     qos_wanted: &mut Option<bool>,
     wanted: bool,
@@ -587,7 +587,6 @@ fn sync_stream_qos(
         dc_winaudio::Plan::Add => {
             #[cfg(windows)]
             {
-                use std::os::windows::io::AsRawSocket;
                 match dc_winaudio::QosFlow::voice(socket.as_raw_socket()) {
                     Ok(flow) => {
                         debug!("stream packets marked as high priority");
@@ -667,11 +666,12 @@ pub(crate) async fn run(
     let mut mode: Option<Mode> = None;
     let mut transport: Option<Transport> = None;
     let mut secured_at: Option<Instant> = None;
-    let mut udp: Option<UdpSocket> = None;
+    let mut udp: Option<VoiceUdpSocket> = None;
     // Dropped before `udp` so `QOSRemoveSocketFromFlow` sees a still-open socket handle.
     let mut qos_flow: Option<dc_winaudio::QosFlow> = None;
     let mut qos_wanted: Option<bool> = None;
     let mut udp_peer: Option<SocketAddr> = None;
+    let mut udp_rebind_at: Option<Instant> = None;
     let mut udp_failures = UdpFailures::default();
     let mut next_udp_ping = Instant::now();
     let mut udp_ping_sequence = 0u32;
@@ -1023,6 +1023,27 @@ pub(crate) async fn run(
                     if now >= discovery_retry_at && let Some(socket) = &udp {
                         udp_failures.send_best_effort(socket, &rtp::discovery_request(ssrc));
                         discovery_retry_at = now + DISCOVERY_RETRY;
+                    }
+                }
+                if let Some(peer) = udp_peer
+                    && (udp_rebind_at.is_some_and(|at| now >= at)
+                        || udp.as_ref().is_some_and(|s| s.proxy_gen() != dc_http::proxy::generation()))
+                {
+                    if let Some(fresh_udp) = rebind_udp(peer).await {
+                        debug!("stream UDP socket rebound");
+                        qos_flow = None;
+                        qos_wanted = None;
+                        udp_rebind_at = None;
+                        if discovering {
+                            let _ = fresh_udp.try_send(&rtp::discovery_request(ssrc));
+                        } else {
+                            udp_ping_sequence = udp_ping_sequence.wrapping_add(1);
+                            let _ = fresh_udp.try_send(&rtp::keepalive(udp_ping_sequence));
+                        }
+                        udp = Some(fresh_udp);
+                        udp_failures.reset();
+                    } else if udp_rebind_at.is_some() {
+                        udp_rebind_at = Some(now + dc_http::proxy::get().reconnect_interval());
                     }
                 }
                 if !discovering && now >= next_udp_ping && let Some(socket) = &udp {
@@ -1774,6 +1795,23 @@ pub(crate) async fn run(
                     stats_at = now + Duration::from_millis(250);
                 }
             },
+            _ = async { match &udp { Some(socket) => socket.control_closed().await, None => std::future::pending().await } } => {
+                warn!("SOCKS5 UDP control channel closed; reconnecting stream UDP association");
+                qos_flow = None;
+                qos_wanted = None;
+                udp = None;
+                udp_failures.reset();
+                if let Some(peer) = udp_peer {
+                    if let Some(fresh_udp) = rebind_udp(peer).await {
+                        udp_ping_sequence = udp_ping_sequence.wrapping_add(1);
+                        let _ = fresh_udp.try_send(&rtp::keepalive(udp_ping_sequence));
+                        udp = Some(fresh_udp);
+                        udp_rebind_at = None;
+                    } else {
+                        udp_rebind_at = Some(Instant::now() + dc_http::proxy::get().reconnect_interval());
+                    }
+                }
+            },
             result = async { match &udp { Some(socket) => socket.recv(&mut packet).await, None => std::future::pending().await } } => {
                 let length = match result {
                     Ok(length) => length,
@@ -2046,16 +2084,12 @@ pub(crate) async fn run(
                                     text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::backend_version()).await?;
                                 }
                                 let peer = SocketAddr::new(ready.ip, ready.port);
-                                let socket = UdpSocket::bind(if ready.ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
-                                    .await
-                                    .map_err(|_| "Could not bind stream UDP socket")?;
-                                crate::session::tune_udp_socket(&socket);
-                                socket
-                                    .connect(peer)
+                                let socket = VoiceUdpSocket::connect(peer)
                                     .await
                                     .map_err(|_| "Could not connect stream UDP socket")?;
                                 let _ = socket.try_send(&rtp::discovery_request(ssrc));
                                 udp_peer = Some(peer);
+                                udp_rebind_at = None;
                                 qos_flow = None;
                                 qos_wanted = None;
                                 udp = Some(socket);

@@ -20,7 +20,7 @@ impl Client {
             pin::API_BASE
         );
         // A plain client: the account client carries a browser identity, which a webhook refuses (50067).
-        let plain = reqwest::Client::builder()
+        let plain = crate::plain::builder()
             .user_agent("gravecord-fixture")
             .build()
             .map_err(|error| Error::Transport(super::Transport::Plain(error.without_url())))?;

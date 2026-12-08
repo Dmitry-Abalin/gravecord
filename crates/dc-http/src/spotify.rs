@@ -639,7 +639,6 @@ impl Spotify {
     fn http_client(https_only: bool) -> Result<reqwest::Client, Error> {
         crate::plain::builder()
             .https_only(https_only)
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(5))

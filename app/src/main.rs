@@ -39,6 +39,7 @@ mod perf;
 mod plugins;
 mod power;
 mod provenance;
+mod proxy_store;
 mod relaunch;
 mod release_key;
 mod rive;
@@ -699,6 +700,7 @@ fn run() -> Result<()> {
     {
         dc_http::chromium::keep_tls_profile_in(dir.join("tls_profile.json"));
     }
+    proxy_store::load_and_apply();
     if let Some(error) = instance_error {
         tracing::warn!(%error, "single-instance claim unavailable");
     }

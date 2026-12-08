@@ -123,6 +123,8 @@ pub enum Command {
     SetToken(Token),
     /// The network came or went, the machine woke, the app became active.
     System(SystemEvent),
+    /// Proxy settings changed: reconnect immediately to pick up the new transport.
+    Reconnect,
     Shutdown,
 }
 
@@ -290,6 +292,11 @@ impl Session {
                             self.backoff.succeed();
                             return Next::ReconnectNow;
                         }
+                    }
+                    Some(Command::Reconnect) => {
+                        info!("gateway reconnecting after proxy change");
+                        self.backoff.succeed();
+                        return Next::ReconnectNow;
                     }
                 },
             }
@@ -523,6 +530,11 @@ impl Session {
                         } else if self.send(&mut socket, op, data).await.is_err() {
                             return Next::Reconnect;
                         }
+                    }
+                    Some(Command::Reconnect) => {
+                        info!("gateway reconnecting after proxy change");
+                        self.backoff.succeed();
+                        return Next::ReconnectNow;
                     }
                 },
                 frame = socket.next() => {

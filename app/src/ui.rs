@@ -1724,6 +1724,7 @@ pub struct Root {
     setting_choices: HashMap<&'static str, settings::Choice>,
     /// Dialogs and fetched state of the settings pages' buttons and account-route switches.
     settings_extra: settings::ActionsState,
+    proxy_settings: Option<settings::ProxySettingsState>,
     /// The width the gift cards of the last frame were laid out in (`withSize` of module 456412).
     gift_embed_width: Rc<std::cell::Cell<f32>>,
     /// Voice & Video's stored choices, microphone preview, Mic Test, keybind recorder and slider drags.
@@ -2410,6 +2411,7 @@ impl Root {
             settings: None,
             setting_choices,
             settings_extra: settings::ActionsState::default(),
+            proxy_settings: None,
             gift_embed_width: Rc::new(std::cell::Cell::new(0.)),
             voice,
             clips: settings::ClipsState::restore(),
@@ -4800,6 +4802,7 @@ impl Root {
                 }
             }
             Update::Spinner(clip) => self.splash_clip(clip),
+            Update::ProxyTestResult(result) => self.handle_proxy_test_result(result, cx),
             Update::Images(images) => {
                 for (key, bytes) in images {
                     self.emoji_cells.mark_loaded(&key);

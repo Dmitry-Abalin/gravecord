@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 /// What the screen reports to the shell.
 pub enum LoginEvent {
     Success(Token),
+    ProxyChanged,
 }
 
 impl EventEmitter<LoginEvent> for LoginView {}
@@ -117,6 +118,21 @@ enum Dialog {
     /// Code 70007: the account wants a phone verification this client cannot do natively.
     PhoneVerification,
     Suspended,
+    Proxy(ProxyModal),
+}
+
+struct ProxyModal {
+    enabled: bool,
+    scheme: dc_http::proxy::ProxyScheme,
+    fallback_to_direct: bool,
+    show_password: bool,
+    host: Entity<Editor>,
+    port: Entity<Editor>,
+    username: Entity<Editor>,
+    password: Entity<Editor>,
+    error: Option<String>,
+    testing: bool,
+    test_status: Option<(bool, String)>,
 }
 
 pub struct LoginView {
@@ -182,6 +198,7 @@ pub struct LoginView {
     country_query: Entity<Editor>,
     /// Drawn inside the Add Account dialog (module 365225) instead of as the page.
     embedded: bool,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 /// Module 916226 / `628387.Vl`: detects phone-like login input (`len >= 3 && /^[-() \d]+$/`).
@@ -420,6 +437,7 @@ impl LoginView {
             country_popout_open: false,
             country_query,
             embedded: false,
+            runtime: None,
         };
         this.send(Command::StartQr);
         cx.spawn(async move |this, cx| {
@@ -466,6 +484,10 @@ impl LoginView {
     /// Multi-Factor slide, a disabled account) take the dialog's place, and nothing of the page is drawn.
     pub fn embed(&mut self) {
         self.embedded = true;
+    }
+
+    pub fn set_runtime(&mut self, handle: tokio::runtime::Handle) {
+        self.runtime = Some(handle);
     }
 
     /// The Add Account dialog shows its title and buttons round the form: false while a step of its own (the
@@ -1423,6 +1445,11 @@ impl LoginView {
     }
 
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Dialog::Proxy(_)) {
+            self.dialog = Dialog::None;
+            cx.notify();
+            return;
+        }
         if matches!(self.dialog, Dialog::Captcha(_)) {
             self.send(Command::CaptchaDismissed);
             self.captcha_for_qr = false;
@@ -2976,6 +3003,541 @@ impl LoginView {
             )
             .into_any_element()
     }
+
+    fn open_proxy_dialog(&mut self, cx: &mut Context<Self>) {
+        let cfg = dc_http::proxy::get();
+        let make_editor = |text: String, masked: bool, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut editor = Editor::new(editor_style(), cx);
+                editor.set_keeps_text(true);
+                editor.set_masked(masked);
+                editor.set_single_line(true);
+                editor.set_tab_stop(true, cx);
+                editor.set_text(&text);
+                editor
+            })
+        };
+        let host = make_editor(cfg.host, false, cx);
+        let port = make_editor(cfg.port.to_string(), false, cx);
+        let username = make_editor(cfg.username, false, cx);
+        let password = make_editor(cfg.password, true, cx);
+        let modal = ProxyModal {
+            enabled: cfg.enabled,
+            scheme: cfg.scheme,
+            fallback_to_direct: cfg.fallback_to_direct,
+            show_password: false,
+            host,
+            port,
+            username,
+            password,
+            error: None,
+            testing: false,
+            test_status: None,
+        };
+        self.dialog = Dialog::Proxy(modal);
+        cx.notify();
+    }
+
+    fn draft_proxy_config(&self, cx: &gpui::App) -> Result<dc_http::proxy::ProxyConfig, String> {
+        let Dialog::Proxy(modal) = &self.dialog else {
+            return Err("Proxy dialog is not open".to_owned());
+        };
+        let current = dc_http::proxy::get();
+        let host = modal.host.read(cx).text().trim().to_owned();
+        let port_raw = modal.port.read(cx).text().trim().to_owned();
+        let port = port_raw
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| "Port must be a number between 1 and 65535".to_owned())?;
+        let cfg = dc_http::proxy::ProxyConfig {
+            enabled: modal.enabled,
+            scheme: modal.scheme,
+            host,
+            port,
+            username: modal.username.read(cx).text().trim().to_owned(),
+            password: modal.password.read(cx).text().to_owned(),
+            fallback_to_direct: modal.fallback_to_direct,
+            connect_timeout_ms: current.connect_timeout_ms,
+            reconnect_interval_ms: current.reconnect_interval_ms,
+        };
+        cfg.validate().map_err(str::to_owned)?;
+        Ok(cfg)
+    }
+
+    fn save_proxy_dialog(&mut self, cx: &mut Context<Self>) {
+        let cfg = match self.draft_proxy_config(cx) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                if let Dialog::Proxy(modal) = &mut self.dialog {
+                    modal.error = Some(err);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        crate::proxy_store::save_and_apply(cfg);
+        self.send(Command::ProxyChanged);
+        self.qr = QrState::Initializing;
+        self.qr_notice = None;
+        cx.emit(LoginEvent::ProxyChanged);
+        self.dialog = Dialog::None;
+        cx.notify();
+    }
+
+    fn test_proxy_dialog(&mut self, cx: &mut Context<Self>) {
+        let cfg = match self.draft_proxy_config(cx) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                if let Dialog::Proxy(modal) = &mut self.dialog {
+                    modal.error = Some(err);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some(handle) = self.runtime.clone() else {
+            if let Dialog::Proxy(modal) = &mut self.dialog {
+                modal.error = Some("Background runtime unavailable".to_owned());
+            }
+            cx.notify();
+            return;
+        };
+        if let Dialog::Proxy(modal) = &mut self.dialog {
+            modal.error = None;
+            modal.testing = true;
+            modal.test_status = None;
+        }
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let res = dc_http::proxy::test_connection(cfg).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Dialog::Proxy(modal) = &mut this.dialog {
+                    modal.testing = false;
+                    let tcp_part = if res.tcp_ok {
+                        format!("TCP OK ({} ms)", res.tcp_ms.unwrap_or(0))
+                    } else {
+                        format!("TCP failed: {}", res.tcp_error.as_deref().unwrap_or("error"))
+                    };
+                    let msg = match res.udp_ok {
+                        Some(true) => format!("{tcp_part}  •  UDP OK"),
+                        Some(false) => format!(
+                            "{tcp_part}  •  UDP failed: {}",
+                            res.udp_error.as_deref().unwrap_or("error")
+                        ),
+                        None => tcp_part,
+                    };
+                    let all_ok = res.tcp_ok && res.udp_ok != Some(false);
+                    modal.test_status = Some((all_ok, msg));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn proxy_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let cfg = dc_http::proxy::get();
+        let label = if cfg.enabled {
+            format!("Proxy: {}", cfg.scheme.label())
+        } else {
+            "Proxy".to_owned()
+        };
+        let dot_color = if cfg.enabled {
+            color("--status-positive")
+        } else {
+            color("--text-muted")
+        };
+        div()
+            .id("login-proxy-btn")
+            .absolute()
+            .top(px(48.))
+            .right(px(48.))
+            .h(px(36.))
+            .px(px(14.))
+            .rounded(px(8.))
+            .bg(color("--background-surface-high"))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .hover(|s| s.bg(color("--background-mod-subtle")))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::hsla(0., 0., 0., 0.2),
+                offset: gpui::point(px(0.), px(2.)),
+                blur_radius: px(8.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .on_click(cx.listener(|this, _, _, cx| this.open_proxy_dialog(cx)))
+            .child(div().size(px(8.)).rounded(px(4.)).bg(dot_color))
+            .child(
+                gpui::svg()
+                    .path("icons/access_globe.svg")
+                    .size(px(16.))
+                    .text_color(color("--text-strong")),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-strong"))
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
+    fn proxy_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Dialog::Proxy(modal) = &self.dialog else {
+            return div().into_any_element();
+        };
+        let host_focused = modal.host.focus_handle(cx).is_focused(window);
+        let port_focused = modal.port.focus_handle(cx).is_focused(window);
+        let user_focused = modal.username.focus_handle(cx).is_focused(window);
+        let pass_focused = modal.password.focus_handle(cx).is_focused(window);
+        let show_pass = modal.show_password;
+        modal.password.update(cx, |e, _| e.set_masked(!show_pass));
+
+        let toggle_pill = |id: &'static str, on: bool| {
+            div()
+                .id(id)
+                .w(px(40.))
+                .h(px(24.))
+                .rounded(px(12.))
+                .p(px(3.))
+                .bg(if on {
+                    color("--control-primary-background-default")
+                } else {
+                    color("--background-mod-strong")
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .when(on, |d| d.justify_end())
+                .child(div().size(px(18.)).rounded(px(9.)).bg(color("--white")))
+        };
+
+        let scheme_btn = |id: &'static str, text: &'static str, active: bool| {
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(34.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if active {
+                    color("--control-primary-border-default")
+                } else {
+                    color("--border-subtle")
+                })
+                .bg(if active {
+                    color("--control-primary-background-default")
+                } else {
+                    color("--input-background-default")
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight(600.))
+                .text_color(if active {
+                    color("--white")
+                } else {
+                    color("--text-default")
+                })
+                .child(text)
+        };
+
+        div()
+            .id("login-proxy-dialog")
+            .occlude()
+            .w(px(480.))
+            .p(px(24.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(color("--background-surface-high"))
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::hsla(0., 0., 0., 0.35),
+                offset: gpui::point(px(0.), px(12.)),
+                blur_radius: px(28.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-strong"))
+                            .child("Proxy Settings"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(color("--text-muted"))
+                            .child("Route chat, media, and voice (TCP + UDP) through SOCKS5 or HTTP."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-strong"))
+                            .child("Use Proxy"),
+                    )
+                    .child(
+                        toggle_pill("proxy-modal-enable", modal.enabled).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Dialog::Proxy(modal) = &mut this.dialog {
+                                    modal.enabled = !modal.enabled;
+                                    modal.error = None;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(label("Protocol", false))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                scheme_btn(
+                                    "proxy-modal-socks5",
+                                    "SOCKS5 (TCP + UDP)",
+                                    modal.scheme == dc_http::proxy::ProxyScheme::Socks5,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Dialog::Proxy(modal) = &mut this.dialog {
+                                        modal.scheme = dc_http::proxy::ProxyScheme::Socks5;
+                                        modal.test_status = None;
+                                        cx.notify();
+                                    }
+                                })),
+                            )
+                            .child(
+                                scheme_btn(
+                                    "proxy-modal-http",
+                                    "HTTP (TCP only)",
+                                    modal.scheme == dc_http::proxy::ProxyScheme::Http,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Dialog::Proxy(modal) = &mut this.dialog {
+                                        modal.scheme = dc_http::proxy::ProxyScheme::Http;
+                                        modal.test_status = None;
+                                        cx.notify();
+                                    }
+                                })),
+                            ),
+                    )
+                    .when(modal.scheme == dc_http::proxy::ProxyScheme::Http, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(color("--text-feedback-warning"))
+                                .child("Voice calls and screen sharing require SOCKS5 with UDP support."),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(label("Host", true))
+                            .child(self.input_box(&modal.host, 38., 10., host_focused, false, "--text-link")),
+                    )
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(label("Port", true))
+                            .child(self.input_box(&modal.port, 38., 10., port_focused, false, "--text-link")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(label("Username (optional)", false))
+                            .child(self.input_box(&modal.username, 38., 10., user_focused, false, "--text-link")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(label("Password (optional)", false))
+                            .child(
+                                self.input_box(&modal.password, 38., 10., pass_focused, false, "--text-link")
+                                    .child(
+                                        div()
+                                            .id("proxy-modal-eye")
+                                            .absolute()
+                                            .right(px(4.))
+                                            .top(px(4.))
+                                            .size(px(30.))
+                                            .rounded(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .child(icon(
+                                                if show_pass { "eye_slash" } else { "login_eye" },
+                                                16.,
+                                                "--text-strong",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Dialog::Proxy(modal) = &mut this.dialog {
+                                                    modal.show_password = !modal.show_password;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--text-strong"))
+                                    .child("Fall back to direct connection"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(color("--text-muted"))
+                                    .child("Try connecting directly if proxy is unreachable (e.g. for Zapret)."),
+                            ),
+                    )
+                    .child(
+                        toggle_pill("proxy-modal-fallback", modal.fallback_to_direct).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Dialog::Proxy(modal) = &mut this.dialog {
+                                    modal.fallback_to_direct = !modal.fallback_to_direct;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            )
+            .children(modal.error.as_deref().map(|err| {
+                div()
+                    .text_size(px(13.))
+                    .text_color(color("--text-feedback-critical"))
+                    .child(err.to_owned())
+            }))
+            .children(modal.test_status.as_ref().map(|(ok, msg)| {
+                div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(color("--background-base-low"))
+                    .border_1()
+                    .border_color(if *ok {
+                        color("--status-positive")
+                    } else {
+                        color("--border-feedback-critical")
+                    })
+                    .text_size(px(13.))
+                    .text_color(if *ok {
+                        color("--status-positive")
+                    } else {
+                        color("--text-feedback-critical")
+                    })
+                    .child(msg.clone())
+            }))
+            .child(
+                div()
+                    .pt(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().w(px(120.)).child(
+                            button(
+                                "proxy-modal-test",
+                                if modal.testing { "Testing..." } else { "Test" },
+                                Look::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.test_proxy_dialog(cx);
+                            })),
+                        ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div().w(px(90.)).child(
+                            button("proxy-modal-cancel", "Cancel", Look::Secondary)
+                                .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                        ),
+                    )
+                    .child(
+                        div().w(px(130.)).child(
+                            button("proxy-modal-save", "Save & Apply", Look::Primary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_proxy_dialog(cx);
+                                })),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for LoginView {
@@ -3047,6 +3609,10 @@ impl Render for LoginView {
                     cx,
                 );
                 (self.card(window, cx), Some(note))
+            }
+            Dialog::Proxy(_) => {
+                let card = self.card(window, cx);
+                (card, Some(self.proxy_dialog(window, cx)))
             }
         };
         if self.embedded {
@@ -3141,6 +3707,9 @@ impl Render for LoginView {
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(div().absolute().top_0().right_0().child(window_controls()))
+            .when(!self.frozen, |this| {
+                this.child(self.proxy_button(cx))
+            })
             .into_any_element()
     }
 }

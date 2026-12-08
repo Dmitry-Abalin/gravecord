@@ -1,0 +1,93 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.5.3-proxy)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/dist/
+          key: ${{ runner.os }}-gravecord-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gravecord-
+
+      - name: Clone vendor/zed and apply gpui.patch
+        shell: pwsh
+        run: |
+          $readme = Get-Content README.md -Raw
+          if ($readme -match 'git -C vendor/zed checkout ([0-9a-f]{40})') {
+            $zedRev = $Matches[1]
+          } else {
+            $zedRev = "b5cd310b3b54dfc659fcc06453e6358843dfe216"
+          }
+          git clone --filter=blob:none https://github.com/zed-industries/zed vendor/zed
+          git -C vendor/zed checkout $zedRev
+          git -C vendor/zed apply ..\..\patches\gpui.patch
+
+      - name: Configure release signing key
+        shell: pwsh
+        env:
+          RELEASE_SEED: ${{ secrets.GRAVECORD_RELEASE_SEED }}
+        run: |
+          $keysDir = Join-Path $env:USERPROFILE "gravecord-release-keys"
+          New-Item -ItemType Directory -Path $keysDir -Force | Out-Null
+          if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_SEED)) {
+            Set-Content -Path (Join-Path $keysDir "gravecord-release-ed25519.seed") -Value $env:RELEASE_SEED.Trim() -NoNewline
+          } else {
+            Write-Warning "GRAVECORD_RELEASE_SEED secret is not set; xtask will generate an ephemeral key."
+          }
+
+      - name: Build signed installer and portable zip
+        shell: pwsh
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+          GRAVECORD_UPDATE_REPOSITORY: https://github.com/${{ github.repository }}
+        run: |
+          cargo xtask package --allow-dirty
+          $dist = Join-Path (Split-Path $PWD -Parent) "gravecord-dist"
+          $zipOut = Join-Path $PWD "gravecord-portable.zip"
+          Compress-Archive -Path (Join-Path $dist "gravecord.exe"), (Join-Path $dist "app") -DestinationPath $zipOut -CompressionLevel Optimal
+          Copy-Item (Join-Path $dist "gravecord-setup.exe") (Join-Path $PWD "gravecord-setup.exe") -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Gravecord ${{ inputs.tag || github.ref_name }}
+          files: |
+            gravecord-setup.exe
+            gravecord-portable.zip
+          generate_release_notes: true

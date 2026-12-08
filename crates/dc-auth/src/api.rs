@@ -243,7 +243,7 @@ fn format_identity_log(
 }
 
 pub struct AuthApi {
-    http: wreq::Client,
+    http: std::sync::Mutex<(wreq::Client, u64)>,
     base: String,
     identity: Identity,
     bootstrap: Mutex<Bootstrap>,
@@ -262,15 +262,25 @@ fn token_of(body: &Value) -> Option<Token> {
 }
 
 impl AuthApi {
+    fn build_http(identity: &Identity, use_proxy: bool) -> Result<wreq::Client, dc_http::Error> {
+        let base = if use_proxy {
+            dc_http::chromium::builder()
+        } else {
+            dc_http::chromium::builder_for_direct(dc_http::chromium::compact_tls_active())
+        };
+        Ok(base
+            .default_headers(dc_http::fixed_headers(identity)?)
+            .retry(wreq::retry::Policy::never())
+            .build()?)
+    }
+
     /// `base` is the REST root, `pin::API_BASE` outside tests.
     pub fn new(base: impl Into<String>, identity: Identity) -> Result<Self, dc_http::Error> {
         // The Discord client's handshake, header order and cookies (`dc_http::chromium`), with the header set every
         // request of the page carries.
         // Never sent twice by the client itself: a captcha answer is good for one request only.
-        let http = dc_http::chromium::builder()
-            .default_headers(dc_http::fixed_headers(&identity)?)
-            .retry(wreq::retry::Policy::never())
-            .build()?;
+        let http = Self::build_http(&identity, true)?;
+        let pgen = dc_http::proxy::generation();
         let base = base.into().trim_end_matches('/').to_owned();
         let page = if base.starts_with(LOGGED_OUT_ORIGIN) {
             LOGGED_OUT_ORIGIN
@@ -278,13 +288,33 @@ impl AuthApi {
             pin::WEBAPP_ORIGIN
         };
         Ok(Self {
-            http,
+            http: std::sync::Mutex::new((http, pgen)),
             base,
             identity,
             bootstrap: Mutex::new(Bootstrap::Pending),
             captcha_context: std::sync::Mutex::new(HashMap::new()),
             page,
         })
+    }
+
+    fn client(&self) -> wreq::Client {
+        let mut guard = self.http.lock().unwrap_or_else(|e| e.into_inner());
+        let pgen = dc_http::proxy::generation();
+        if guard.1 != pgen
+            && let Ok(fresh) = Self::build_http(&self.identity, true)
+        {
+            *guard = (fresh, pgen);
+        }
+        guard.0.clone()
+    }
+
+    pub async fn reset_for_proxy_change(&self) {
+        *self.bootstrap.lock().await = Bootstrap::Pending;
+        self.captcha_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let _ = self.client();
     }
 
     pub fn pinned(identity: Identity) -> Result<Self, dc_http::Error> {
@@ -310,14 +340,14 @@ impl AuthApi {
     /// A request of the logged-out page (module 596339's `prepareRequest`): `X-Super-Properties` without a heartbeat
     /// session, `X-Fingerprint` and `X-Installation-ID` from `identity`, the page's `Origin` (not on a `GET`) and the
     /// login page as its `Referer`.
-    fn request_with(
+    fn request_on_client(
         &self,
+        client: &wreq::Client,
         method: Method,
         url: String,
         identity: &IdentitySnapshot,
     ) -> wreq::RequestBuilder {
-        let mut request = self
-            .http
+        let mut request = client
             .request(method.clone(), url)
             .header("x-super-properties", &identity.super_properties)
             .header("referer", format!("{}{LOGIN_PAGE}", self.page));
@@ -335,6 +365,15 @@ impl AuthApi {
             request = request.header("origin", self.page);
         }
         request
+    }
+
+    fn request_with(
+        &self,
+        method: Method,
+        url: String,
+        identity: &IdentitySnapshot,
+    ) -> wreq::RequestBuilder {
+        self.request_on_client(&self.client(), method, url, identity)
     }
 
     /// Runs the logged-out page's initial `/experiments` request (and `/apex/experiments?surface=2` when no
@@ -520,14 +559,30 @@ impl AuthApi {
         if let Some(token) = token {
             put("authorization", token.expose());
         }
-        let mut request = self
-            .request_with(Method::POST, url, &identity_headers)
-            .headers(headers);
-        // `Value::Null` is a request with no body at all, as the page sends one without `body`.
-        if !body.is_null() {
-            request = request.json(body);
-        }
-        let answer = request.send().await.map_err(|_| Failure::Network)?;
+        let build_req = |client: &wreq::Client| {
+            let mut request = self
+                .request_on_client(client, Method::POST, url.clone(), &identity_headers)
+                .headers(headers.clone());
+            // `Value::Null` is a request with no body at all, as the page sends one without `body`.
+            if !body.is_null() {
+                request = request.json(body);
+            }
+            request
+        };
+        let answer = match build_req(&self.client()).send().await {
+            Ok(answer) => answer,
+            Err(err)
+                if (err.is_connect() || err.is_timeout())
+                    && dc_http::proxy::is_enabled()
+                    && dc_http::proxy::fallback_to_direct()
+                    && !dc_http::proxy::is_loopback_url(&url) =>
+            {
+                tracing::warn!(%err, "auth proxy request failed; falling back to direct connection");
+                let direct = Self::build_http(&self.identity, false).map_err(|_| Failure::Network)?;
+                build_req(&direct).send().await.map_err(|_| Failure::Network)?
+            }
+            Err(_) => return Err(Failure::Network),
+        };
         let status = answer.status().as_u16();
         dc_http::chromium::save_cookies();
         let text = answer.text().await.map_err(|_| Failure::Network)?;

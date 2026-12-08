@@ -94,6 +94,22 @@ pub(super) fn page_matches(page: Page, label: &str, query: &str) -> bool {
     if page == Page::Account {
         return matches_any(query, ACCOUNT_TITLES);
     }
+    if page == Page::Proxy {
+        return matches_any(
+            query,
+            &[
+                "Proxy",
+                "SOCKS5",
+                "HTTP",
+                "UDP",
+                "Voice",
+                "Direct",
+                "Fallback",
+                "Network",
+                "Прокси",
+            ],
+        );
+    }
     pages::nodes(page)
         .iter()
         .any(|node| node_matches(node, query))

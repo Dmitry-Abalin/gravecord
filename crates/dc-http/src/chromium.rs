@@ -354,32 +354,65 @@ pub fn redirects(limit: usize) -> wreq::redirect::Policy {
 /// The `Accept-Encoding` Chromium sends (`TRAFFIC/identify.json`); wreq's own lists the same codings in another order.
 pub const ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 
-/// A builder for a client that talks to Discord with a chosen [`wreq::Emulation`] profile: the header order, the
-/// pinned user agent and `Accept-Encoding`, the shared cookie store, redirects kept on Discord, and a connect timeout
-/// that covers TCP and TLS. Callers add their own headers, timeouts and pool settings.
-pub fn builder_with(emulation: wreq::Emulation) -> wreq::ClientBuilder {
+/// Applies the global proxy configuration if `use_proxy` is true and a proxy is enabled; otherwise forces direct
+/// connections (`.no_proxy()`).
+pub(crate) fn apply_proxy(builder: wreq::ClientBuilder, use_proxy: bool) -> wreq::ClientBuilder {
+    if use_proxy {
+        let cfg = crate::proxy::get();
+        if let Some(proxy) = cfg.wreq_proxy() {
+            return builder.proxy(proxy).connect_timeout(cfg.connect_timeout());
+        }
+    }
+    builder.no_proxy()
+}
+
+fn builder_with_mode(emulation: wreq::Emulation, use_proxy: bool) -> wreq::ClientBuilder {
     let mut headers = wreq::header::HeaderMap::new();
     headers.insert(
         wreq::header::ACCEPT_ENCODING,
         HeaderValue::from_static(ACCEPT_ENCODING),
     );
-    wreq::Client::builder()
+    let builder = wreq::Client::builder()
         .emulation(emulation)
         .orig_headers(fetch_order())
         .default_headers(headers)
         .user_agent(pin::USER_AGENT)
         .cookie_provider(cookies())
         .redirect(redirects(10))
-        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT);
+    apply_proxy(builder, use_proxy)
+}
+
+/// A builder for a client that talks to Discord with a chosen [`wreq::Emulation`] profile: the header order, the
+/// pinned user agent and `Accept-Encoding`, the shared cookie store, redirects kept on Discord, and a connect timeout
+/// that covers TCP and TLS. Callers add their own headers, timeouts and pool settings.
+pub fn builder_with(emulation: wreq::Emulation) -> wreq::ClientBuilder {
+    builder_with_mode(emulation, true)
+}
+
+pub(crate) fn builder_with_direct(emulation: wreq::Emulation) -> wreq::ClientBuilder {
+    builder_with_mode(emulation, false)
 }
 
 /// A builder for a client that talks to Discord, choosing either the single-packet compact TLS + IPv4-first profile
 /// (`compact = true`) or the default Chromium TLS profile.
 pub fn builder_for(compact: bool) -> wreq::ClientBuilder {
     if compact {
-        builder_with(emulation_compact()).dns_resolver(CompactDnsResolver)
+        let mut builder = builder_with(emulation_compact());
+        if !crate::proxy::is_enabled() {
+            builder = builder.dns_resolver(CompactDnsResolver);
+        }
+        builder
     } else {
         builder_with(chrome_152_emulation())
+    }
+}
+
+pub fn builder_for_direct(compact: bool) -> wreq::ClientBuilder {
+    if compact {
+        builder_with_direct(emulation_compact()).dns_resolver(CompactDnsResolver)
+    } else {
+        builder_with_direct(chrome_152_emulation())
     }
 }
 
@@ -390,29 +423,45 @@ pub fn builder() -> wreq::ClientBuilder {
     builder_for(compact_tls_active())
 }
 
+/// Builds a one-off client for testing a candidate proxy configuration.
+pub(crate) fn test_client(config: &crate::proxy::ProxyConfig) -> Result<wreq::Client, wreq::Error> {
+    let mut builder = wreq::Client::builder()
+        .emulation(emulation())
+        .connect_timeout(config.connect_timeout())
+        .timeout(Duration::from_secs(8));
+    if let Some(proxy) = config.wreq_proxy() {
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
 const SHARED_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The shared client for a file from a Discord host outside the API routes (an attachment, a sound, a video).
 pub fn client() -> wreq::Client {
-    static CLIENT: OnceLock<Mutex<(wreq::Client, bool)>> = OnceLock::new();
+    static CLIENT: OnceLock<Mutex<(wreq::Client, bool, u64)>> = OnceLock::new();
     let cache = CLIENT.get_or_init(|| {
         let compact = compact_tls_active();
+        let pgen = crate::proxy::generation();
         let built = builder_for(compact)
             .pool_idle_timeout(SHARED_POOL_IDLE_TIMEOUT)
             .pool_max_idle_per_host(8)
             .build()
             .unwrap_or_else(|_| wreq::Client::new());
-        Mutex::new((built, compact))
+        Mutex::new((built, compact, pgen))
     });
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.1
-        && compact_tls_active()
-        && let Ok(fresh) = builder_for(true)
+    let current_pgen = crate::proxy::generation();
+    let target_compact = guard.1 || compact_tls_active();
+    if (guard.2 != current_pgen || (!guard.1 && target_compact))
+        && let Ok(fresh) = builder_for(target_compact)
             .pool_idle_timeout(SHARED_POOL_IDLE_TIMEOUT)
             .pool_max_idle_per_host(8)
             .build()
     {
-        *guard = (fresh, true);
+        *guard = (fresh, target_compact, current_pgen);
     }
     guard.0.clone()
 }
@@ -468,6 +517,7 @@ async fn open_with(
     config: WebSocketConfig,
     resolved: Option<(&str, &[std::net::SocketAddr])>,
     compact: bool,
+    use_proxy: bool,
 ) -> Result<WebSocketStream<wreq::Upgraded>, SocketError> {
     let mut casing = OrigHeaderMap::new();
     for name in WEBSOCKET_ORDER {
@@ -480,15 +530,18 @@ async fn open_with(
     };
     let mut builder = wreq::Client::builder()
         .emulation(emulation)
-        .no_proxy()
         .tcp_nodelay(true)
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(wreq::redirect::Policy::none())
         .retry(wreq::retry::Policy::never());
-    if let Some((host, addrs)) = resolved {
-        builder = builder.resolve_to_addrs(host.to_owned(), addrs.iter().copied());
-    } else if compact {
-        builder = builder.dns_resolver(CompactDnsResolver);
+    let proxied = use_proxy && !crate::proxy::is_loopback_url(url) && crate::proxy::is_enabled();
+    builder = apply_proxy(builder, proxied);
+    if !proxied {
+        if let Some((host, addrs)) = resolved {
+            builder = builder.resolve_to_addrs(host.to_owned(), addrs.iter().copied());
+        } else if compact {
+            builder = builder.dns_resolver(CompactDnsResolver);
+        }
     }
     let mut request = builder
         .build()?
@@ -516,8 +569,30 @@ async fn open(
     resolved: Option<(&str, &[std::net::SocketAddr])>,
 ) -> Result<WebSocketStream<wreq::Upgraded>, SocketError> {
     let primary_compact = compact_tls_active();
+    if crate::proxy::is_enabled() && !crate::proxy::is_loopback_url(url) {
+        match open_with(url, origin, accept_language, config.clone(), resolved, primary_compact, true).await {
+            Ok(sock) => return Ok(sock),
+            Err(err)
+                if (err.is_connect() || err.is_timeout()) && crate::proxy::fallback_to_direct() =>
+            {
+                tracing::warn!(%err, "proxy websocket failed; falling back to direct connection");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    open_direct(url, origin, accept_language, config, resolved).await
+}
+
+async fn open_direct(
+    url: &str,
+    origin: &str,
+    accept_language: &str,
+    config: WebSocketConfig,
+    resolved: Option<(&str, &[std::net::SocketAddr])>,
+) -> Result<WebSocketStream<wreq::Upgraded>, SocketError> {
+    let primary_compact = compact_tls_active();
     if !url.starts_with("wss://") {
-        return open_with(url, origin, accept_language, config, resolved, primary_compact).await;
+        return open_with(url, origin, accept_language, config, resolved, primary_compact, false).await;
     }
     let hedge_after = if primary_compact {
         WS_RETRY_HEDGE_AFTER
@@ -529,13 +604,13 @@ async fn open(
             enable_compact_tls_fallback();
         }
     };
-    let first = open_with(url, origin, accept_language, config, resolved, primary_compact);
+    let first = open_with(url, origin, accept_language, config, resolved, primary_compact, false);
     tokio::pin!(first);
     tokio::select! {
         res = &mut first => match res {
             Ok(sock) => Ok(sock),
             Err(err) if err.is_connect() || err.is_timeout() => {
-                match open_with(url, origin, accept_language, config, resolved, true).await {
+                match open_with(url, origin, accept_language, config, resolved, true, false).await {
                     Ok(sock) => {
                         promote_compact();
                         Ok(sock)
@@ -546,7 +621,7 @@ async fn open(
             Err(err) => Err(err),
         },
         () = tokio::time::sleep(hedge_after) => {
-            let second = open_with(url, origin, accept_language, config, resolved, true);
+            let second = open_with(url, origin, accept_language, config, resolved, true, false);
             tokio::pin!(second);
             tokio::select! {
                 res = &mut first => match res {

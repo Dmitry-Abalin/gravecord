@@ -339,8 +339,13 @@ impl Shell {
         login.update(cx, |login, cx| login.focus_first(window, cx));
         self._subscriptions =
             vec![
-                cx.subscribe_in(&login, window, |this, _, event, window, cx| match event {
+                cx.subscribe_in(&login, window, |this, login, event, window, cx| match event {
                     LoginEvent::Success(token) => this.signed_in(token.clone(), window, cx),
+                    LoginEvent::ProxyChanged => {
+                        if !login.read(cx).has_art() {
+                            this.load_art(&login, cx);
+                        }
+                    }
                 }),
             ];
         self.load_art(&login, cx);
@@ -405,7 +410,12 @@ impl Shell {
                 }
             });
         }
-        cx.new(|cx| LoginView::new(commands, events, Some((avatar_request_tx, avatar_rx)), cx))
+        let handle = self.handle.clone();
+        cx.new(|cx| {
+            let mut view = LoginView::new(commands, events, Some((avatar_request_tx, avatar_rx)), cx);
+            view.set_runtime(handle);
+            view
+        })
     }
 
     /// The Add Account dialog opened (module 365225): a login screen drawn inside it. Its success switches to the new
@@ -423,6 +433,7 @@ impl Shell {
         self._subscriptions.push(
             cx.subscribe_in(&login, window, |this, _, event, window, cx| match event {
                 LoginEvent::Success(token) => this.added_account(token.clone(), window, cx),
+                LoginEvent::ProxyChanged => {}
             }),
         );
         root.update(cx, |root, cx| root.set_add_account_login(login, cx));

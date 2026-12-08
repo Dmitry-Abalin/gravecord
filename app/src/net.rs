@@ -52,6 +52,8 @@ pub enum Update {
     },
     /// The connecting screen's spinner, fetched and decoded.
     Spinner(Arc<crate::spinner::Clip>),
+    /// Result of testing a proxy configuration from Settings > Proxy.
+    ProxyTestResult(dc_http::proxy::TestResult),
     /// `None` resets from the channel's interval; a value sets the server's remaining cooldown.
     Slowmode {
         channel: u64,
@@ -183,6 +185,10 @@ pub enum Request {
     Spotify(crate::spotify::Command),
     /// A system event for the gateway socket (expedited heartbeat or backoff reset).
     System(dc_gateway::SystemEvent),
+    /// Proxy settings changed: reconnect the gateway immediately.
+    ProxyChanged,
+    /// Test a candidate proxy configuration from Settings > Proxy.
+    TestProxy(dc_http::proxy::ProxyConfig),
     /// Op 3 `PRESENCE_UPDATE` with the account's status and activities (`presenceUpdate` in module 868). Refused in
     /// a harness run (`games::presence_refused`).
     Presence {
@@ -1498,6 +1504,8 @@ impl Request {
         match self {
             Request::Spotify(_) => "Spotify",
             Request::System(_) => "System",
+            Request::ProxyChanged => "ProxyChanged",
+            Request::TestProxy(_) => "TestProxy",
             Request::Presence { .. } => "Presence",
             Request::VoiceState { .. } => "VoiceState",
             Request::StreamOp { .. } => "StreamOp",
@@ -1627,6 +1635,7 @@ impl Request {
                 }
             }
             Request::System(_) => Inert::Allow,
+            Request::ProxyChanged | Request::TestProxy(_) => Inert::Allow,
             // Not in the pinned client: a plugin service's reads pass; its writes and the token trade do not.
             Request::PluginService {
                 method, exchange, ..
@@ -4844,6 +4853,16 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             }
             Request::System(event) => {
                 let _ = commands.send(Command::System(event));
+            }
+            Request::ProxyChanged => {
+                let _ = commands.send(Command::Reconnect);
+            }
+            Request::TestProxy(config) => {
+                let updates = updates.clone();
+                tokio::spawn(async move {
+                    let result = dc_http::proxy::test_connection(config).await;
+                    let _ = updates.send(Update::ProxyTestResult(result));
+                });
             }
             Request::Presence {
                 status,

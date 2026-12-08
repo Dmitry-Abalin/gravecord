@@ -14,6 +14,7 @@ use tracing::{debug, warn};
 pub mod chromium;
 pub mod download;
 pub mod plain;
+pub mod proxy;
 pub mod redact;
 pub mod spotify;
 mod upload;
@@ -271,6 +272,7 @@ const LIVE_POOL_PROTECT: Duration = Duration::from_secs(5);
 struct PoolSlot {
     client: wreq::Client,
     generation: u64,
+    proxy_gen: u64,
     compact_tls: bool,
     warm: bool,
     warming: bool,
@@ -288,6 +290,7 @@ impl PoolSlot {
         Self {
             client,
             generation: 0,
+            proxy_gen: proxy::generation(),
             compact_tls,
             warm: false,
             warming: false,
@@ -304,6 +307,7 @@ impl PoolSlot {
         self.client = fresh;
         self.compact_tls = compact_tls;
         self.generation = self.generation.saturating_add(1);
+        self.proxy_gen = proxy::generation();
         self.warm = warm_now;
         self.warming = false;
         self.last_ok = warm_now.then(std::time::Instant::now);
@@ -316,11 +320,12 @@ impl PoolSlot {
         identity: &Identity,
         profile: PoolProfile,
     ) -> (wreq::Client, u64, bool, bool) {
-        if chromium::compact_tls_active()
-            && !self.compact_tls
-            && let Ok(fresh) = build_pool(identity, profile, true)
+        let current_pgen = proxy::generation();
+        let target_compact = self.compact_tls || chromium::compact_tls_active();
+        if (self.proxy_gen != current_pgen || (target_compact && !self.compact_tls))
+            && let Ok(fresh) = build_pool(identity, profile, target_compact)
         {
-            self.replace_client(fresh, true, false);
+            self.replace_client(fresh, target_compact, false);
         }
         (
             self.client.clone(),
@@ -607,10 +612,11 @@ fn pool_with(identity: &Identity, retry: wreq::retry::Policy) -> Result<wreq::Cl
     )
 }
 
-fn pool_builder_with(
+fn pool_builder_with_mode(
     identity: &Identity,
     profile: PoolProfile,
     compact: bool,
+    use_proxy: bool,
 ) -> Result<wreq::ClientBuilder, Error> {
     let compact = compact || chromium::compact_tls_active();
     let mut emulation = if compact {
@@ -623,15 +629,38 @@ fn pool_builder_with(
         http2.keep_alive_timeout = profile.keep_alive_timeout;
         http2.keep_alive_while_idle = true;
     }
-    let mut builder = chromium::builder_with(emulation)
+    let base = if use_proxy {
+        chromium::builder_with(emulation)
+    } else {
+        chromium::builder_with_direct(emulation)
+    };
+    let mut builder = base
         .default_headers(fixed_headers(identity)?)
         .tcp_nodelay(true)
         .pool_idle_timeout(profile.idle_timeout)
         .pool_max_idle_per_host(profile.max_idle_per_host);
-    if compact {
+    if compact && (!use_proxy || !proxy::is_enabled()) {
         builder = builder.dns_resolver(chromium::compact_dns_resolver());
     }
     Ok(builder)
+}
+
+fn pool_builder_with(
+    identity: &Identity,
+    profile: PoolProfile,
+    compact: bool,
+) -> Result<wreq::ClientBuilder, Error> {
+    pool_builder_with_mode(identity, profile, compact, true)
+}
+
+fn build_direct_pool(
+    identity: &Identity,
+    profile: PoolProfile,
+    compact: bool,
+) -> Result<wreq::Client, Error> {
+    pool_builder_with_mode(identity, profile, compact, false)
+        .map(|builder| builder.build())?
+        .map_err(Into::into)
 }
 
 fn cdn_host(url: &str) -> String {
@@ -1047,20 +1076,40 @@ impl Client {
         let is_https = dc_proto::replay::rewrite(&url).starts_with("https://");
         let _leader = acquire_cold_gate(&self.api_pool, is_https).await;
         let label = format!("GET {}", log_path(route));
-        self.race_slot_hedged(
-            &self.api_pool,
-            API_POOL,
-            is_https,
-            after,
-            &label,
-            |http| async move {
-                self.request_on(&http, Method::GET, route, None, None, None)
+        match self
+            .race_slot_hedged(
+                &self.api_pool,
+                API_POOL,
+                is_https,
+                after,
+                &label,
+                |http| async move {
+                    self.request_on(&http, Method::GET, route, None, None, None)
+                        .await
+                },
+                is_retryable_transport,
+                is_http_reply_error,
+            )
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(err)
+                if is_connect_or_timeout_transport(&err)
+                    && proxy::is_enabled()
+                    && proxy::fallback_to_direct()
+                    && !proxy::is_loopback_url(&url) =>
+            {
+                warn!(
+                    "GET {} proxy connect failed ({}), falling back to direct connection",
+                    log_path(route),
+                    error_chain(&err)
+                );
+                let direct = build_direct_pool(&self.identity, API_POOL, chromium::compact_tls_active())?;
+                self.request_on(&direct, Method::GET, route, None, None, None)
                     .await
-            },
-            is_retryable_transport,
-            is_http_reply_error,
-        )
-        .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Replaces every pool after disconnects or gateway reconnects, debounced to at most once every 5s per slot.
@@ -1294,65 +1343,18 @@ impl Client {
         let hedge_on_cold_get = matches!(*method, Method::GET | Method::HEAD)
             && is_https
             && (!was_warm || should_hedge_compact_https(is_https, primary_compact));
-        if hedge_on_cold_get {
+        let res = if hedge_on_cold_get {
             let label = format!("{method} {}", log_path(route));
             let never_http_reply = |_: &Error| false;
-            return self
-                .race_slot_hedged(
-                    &self.api_pool,
-                    API_POOL,
-                    is_https,
-                    COLD_API_HEDGE_AFTER,
-                    &label,
-                    |http| async move {
-                        self.send_on(
-                            Some(&http),
-                            method,
-                            route,
-                            body,
-                            context,
-                            captcha,
-                            super_properties,
-                        )
-                        .await
-                    },
-                    is_connect_or_timeout_transport,
-                    never_http_reply,
-                )
-                .await;
-        }
-        match self
-            .send_on(
-                Some(&primary),
-                method,
-                route,
-                body,
-                context,
-                captcha,
-                super_properties,
-            )
-            .await
-        {
-            Ok(response) => {
-                self.mark_slot_ok(&self.api_pool, generation);
-                Ok(response)
-            }
-            Err(error) if is_connect_or_timeout_transport(&error) => {
-                debug!(
-                    "{method} {} connect failed ({}), retrying on fresh connection",
-                    log_path(route),
-                    error_chain(&error)
-                );
-                let want_compact = should_hedge_compact_https(is_https, primary_compact);
-                let Ok((hedge, hedge_compact)) =
-                    self.slot_hedge(&self.api_pool, API_POOL, generation, want_compact)
-                else {
-                    self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
-                    return Err(error);
-                };
-                match self
-                    .send_on(
-                        Some(&hedge),
+            self.race_slot_hedged(
+                &self.api_pool,
+                API_POOL,
+                is_https,
+                COLD_API_HEDGE_AFTER,
+                &label,
+                |http| async move {
+                    self.send_on(
+                        Some(&http),
                         method,
                         route,
                         body,
@@ -1361,23 +1363,97 @@ impl Client {
                         super_properties,
                     )
                     .await
-                {
-                    Ok(response) => {
-                        self.promote_slot(
-                            &self.api_pool,
-                            generation,
-                            hedge,
-                            hedge_compact,
-                            primary_compact,
-                            is_https,
-                        );
-                        Ok(response)
-                    }
-                    Err(_) => {
+                },
+                is_connect_or_timeout_transport,
+                never_http_reply,
+            )
+            .await
+        } else {
+            match self
+                .send_on(
+                    Some(&primary),
+                    method,
+                    route,
+                    body,
+                    context,
+                    captcha,
+                    super_properties,
+                )
+                .await
+            {
+                Ok(response) => {
+                    self.mark_slot_ok(&self.api_pool, generation);
+                    Ok(response)
+                }
+                Err(error) if is_connect_or_timeout_transport(&error) => {
+                    debug!(
+                        "{method} {} connect failed ({}), retrying on fresh connection",
+                        log_path(route),
+                        error_chain(&error)
+                    );
+                    let want_compact = should_hedge_compact_https(is_https, primary_compact);
+                    let Ok((hedge, hedge_compact)) =
+                        self.slot_hedge(&self.api_pool, API_POOL, generation, want_compact)
+                    else {
                         self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
-                        Err(error)
+                        return Err(error);
+                    };
+                    match self
+                        .send_on(
+                            Some(&hedge),
+                            method,
+                            route,
+                            body,
+                            context,
+                            captcha,
+                            super_properties,
+                        )
+                        .await
+                    {
+                        Ok(response) => {
+                            self.promote_slot(
+                                &self.api_pool,
+                                generation,
+                                hedge,
+                                hedge_compact,
+                                primary_compact,
+                                is_https,
+                            );
+                            Ok(response)
+                        }
+                        Err(_) => {
+                            self.reset_slot_if_gen(&self.api_pool, API_POOL, generation);
+                            Err(error)
+                        }
                     }
                 }
+                Err(error) => Err(error),
+            }
+        };
+        match res {
+            Ok(response) => Ok(response),
+            Err(error)
+                if is_connect_or_timeout_transport(&error)
+                    && proxy::is_enabled()
+                    && proxy::fallback_to_direct()
+                    && !proxy::is_loopback_url(&url) =>
+            {
+                warn!(
+                    "{method} {} proxy connect failed ({}), falling back to direct connection",
+                    log_path(route),
+                    error_chain(&error)
+                );
+                let direct = build_direct_pool(&self.identity, API_POOL, chromium::compact_tls_active())?;
+                self.send_on(
+                    Some(&direct),
+                    method,
+                    route,
+                    body,
+                    context,
+                    captcha,
+                    super_properties,
+                )
+                .await
             }
             Err(error) => Err(error),
         }

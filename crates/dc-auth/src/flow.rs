@@ -46,6 +46,8 @@ pub enum Command {
     PasskeyCredential(String),
     /// The system prompt closed without a credential: the ticket is forgotten.
     PasskeyCancelled,
+    /// Proxy settings changed on the login screen: refresh HTTP client, warm-up, and QR socket.
+    ProxyChanged,
 }
 
 /// Names the command and nothing it carries: a typed login, password or code never reaches a log or a panic message
@@ -67,6 +69,7 @@ impl std::fmt::Debug for Command {
             Self::RestartQr => "Command::RestartQr",
             Self::StopQr => "Command::StopQr",
             Self::Reset => "Command::Reset",
+            Self::ProxyChanged => "Command::ProxyChanged",
         })
     }
 }
@@ -283,6 +286,18 @@ impl Controller {
                 None => self.emit(Event::PasskeyFailed),
             },
             Command::PasskeyCancelled => self.passkey_ticket = None,
+            Command::ProxyChanged => {
+                self.api.reset_for_proxy_change().await;
+                let warm = self.api.clone();
+                tokio::spawn(async move {
+                    warm.warm().await;
+                });
+                if let Some(remote) = &self.remote {
+                    remote.restart();
+                } else {
+                    self.start_qr();
+                }
+            }
         }
     }
 

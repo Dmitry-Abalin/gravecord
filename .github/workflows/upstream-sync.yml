@@ -1,0 +1,78 @@
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Specific upstream tag to sync (optional, defaults to latest v*)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream tags
+        run: |
+          git remote add upstream https://github.com/LoreanXavier/gravecord.git || true
+          git fetch upstream --tags
+
+      - name: Merge latest upstream release
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          CURRENT=$(tr -d '[:space:]' < .upstream-version)
+          if [ -n "$INPUT_TAG" ]; then
+            TARGET="$INPUT_TAG"
+          else
+            TARGET=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+          fi
+          echo "Current: $CURRENT | Target: $TARGET"
+          if [ -z "$TARGET" ] || [ "$CURRENT" = "$TARGET" ]; then
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git merge --no-edit "$TARGET"; then
+            echo "$TARGET" > .upstream-version
+            git add .upstream-version
+            git commit -m "chore: sync upstream $TARGET"
+            RELEASE_TAG="${TARGET}-proxy"
+            git tag -f "$RELEASE_TAG"
+            git push origin main
+            git push origin "$RELEASE_TAG" --force
+            echo "synced=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort || true
+            gh issue create \
+              --title "Upstream sync conflict on $TARGET" \
+              --body "Automatic merge of \`LoreanXavier/gravecord@$TARGET\` into \`main\` hit conflicts. Please merge \`$TARGET\` locally, resolve conflicts, update \`.upstream-version\`, and push." || true
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Trigger release workflow
+        if: steps.merge.outputs.synced == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run release.yml -f tag="${{ steps.merge.outputs.release_tag }}"

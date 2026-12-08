@@ -44,6 +44,7 @@ use std::{
     },
     time::Duration,
 };
+use crate::udp::VoiceUdpSocket;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, watch},
@@ -161,16 +162,8 @@ pub(crate) fn tune_udp_socket(socket: &UdpSocket) {
 
 /// `fastUdpReconnect` (`921747.js` `_handleResuming`): rebinds and reconnects the local UDP socket
 /// after a network/route blip while keeping the existing SRTP/AEAD transport key and DAVE epoch intact.
-pub(crate) async fn rebind_udp(peer: SocketAddr) -> Option<UdpSocket> {
-    let bind_addr = if peer.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket = UdpSocket::bind(bind_addr).await.ok()?;
-    tune_udp_socket(&socket);
-    socket.connect(peer).await.ok()?;
-    Some(socket)
+pub(crate) async fn rebind_udp(peer: SocketAddr) -> Option<VoiceUdpSocket> {
+    VoiceUdpSocket::connect(peer).await.ok()
 }
 
 pub(crate) struct Credentials {
@@ -455,68 +448,83 @@ pub(crate) async fn open_with_stages(
     let (host, port) = ws_target(url)?;
     let opened_at = Instant::now();
 
-    let dns_start = Instant::now();
-    let addrs: Vec<SocketAddr> = match timeout(
-        Duration::from_secs(10),
-        tokio::net::lookup_host((host.as_str(), port)),
-    )
-    .await
-    {
-        Ok(Ok(iter)) => {
-            let list: Vec<_> = iter.collect();
-            let elapsed_ms = dns_start.elapsed().as_millis() as u64;
-            if list.is_empty() {
-                log_ws_stage_err(kind, "dns", &host, port, elapsed_ms, "empty");
-                return Err("Voice DNS resolution failed");
-            }
-            log_ws_stage_ok(kind, "dns", &host, port, elapsed_ms, None);
-            list
-        }
-        Ok(Err(err)) => {
-            log_ws_stage_err(
-                kind,
-                "dns",
-                &host,
-                port,
-                dns_start.elapsed().as_millis() as u64,
-                &format!("io:{:?}", err.kind()),
-            );
-            return Err("Voice DNS resolution failed");
-        }
-        Err(_) => {
-            log_ws_stage_err(
-                kind,
-                "dns",
-                &host,
-                port,
-                dns_start.elapsed().as_millis() as u64,
-                "timed_out",
-            );
-            return Err("Voice connection timed out");
-        }
-    };
-
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SIGNAL))
         .max_frame_size(Some(MAX_SIGNAL))
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_SIGNAL * 2);
 
-    // TCP, TLS and the upgrade in one stage: the page's socket with Chromium's handshake (`dc_http::chromium`), to
-    // the addresses looked up above. The negotiated TLS version is not exposed by that connection.
     let tls_start = Instant::now();
-    let ws = match timeout(
-        Duration::from_secs(22),
-        dc_http::chromium::websocket_to(
-            url,
-            (&host, &addrs),
-            dc_proto::pin::WEBAPP_ORIGIN,
-            system_locale(),
-            config,
-        ),
-    )
-    .await
-    {
+    let ws_res = if dc_http::proxy::is_enabled() && !dc_http::proxy::is_loopback_url(url) {
+        log_ws_stage_ok(kind, "dns_proxy", &host, port, 0, None);
+        timeout(
+            Duration::from_secs(22),
+            dc_http::chromium::websocket(
+                url,
+                dc_proto::pin::WEBAPP_ORIGIN,
+                system_locale(),
+                config,
+            ),
+        )
+        .await
+    } else {
+        let dns_start = Instant::now();
+        let addrs: Vec<SocketAddr> = match timeout(
+            Duration::from_secs(10),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => {
+                let list: Vec<_> = iter.collect();
+                let elapsed_ms = dns_start.elapsed().as_millis() as u64;
+                if list.is_empty() {
+                    log_ws_stage_err(kind, "dns", &host, port, elapsed_ms, "empty");
+                    return Err("Voice DNS resolution failed");
+                }
+                log_ws_stage_ok(kind, "dns", &host, port, elapsed_ms, None);
+                list
+            }
+            Ok(Err(err)) => {
+                log_ws_stage_err(
+                    kind,
+                    "dns",
+                    &host,
+                    port,
+                    dns_start.elapsed().as_millis() as u64,
+                    &format!("io:{:?}", err.kind()),
+                );
+                return Err("Voice DNS resolution failed");
+            }
+            Err(_) => {
+                log_ws_stage_err(
+                    kind,
+                    "dns",
+                    &host,
+                    port,
+                    dns_start.elapsed().as_millis() as u64,
+                    "timed_out",
+                );
+                return Err("Voice connection timed out");
+            }
+        };
+
+        // TCP, TLS and the upgrade in one stage: the page's socket with Chromium's handshake (`dc_http::chromium`), to
+        // the addresses looked up above. The negotiated TLS version is not exposed by that connection.
+        timeout(
+            Duration::from_secs(22),
+            dc_http::chromium::websocket_to(
+                url,
+                (&host, &addrs),
+                dc_proto::pin::WEBAPP_ORIGIN,
+                system_locale(),
+                config,
+            ),
+        )
+        .await
+    };
+
+    let ws = match ws_res {
         Ok(Ok(ws)) => ws,
         Ok(Err(err)) => {
             log_ws_stage_err(
@@ -571,7 +579,7 @@ pub(crate) struct UdpFailures {
 impl UdpFailures {
     /// Best-effort datagram send (RTCP feedback, keepalives, discovery retransmits): never kills
     /// the call on transient routing/interface errors.
-    pub(crate) fn send_best_effort(&mut self, socket: &UdpSocket, data: &[u8]) -> bool {
+    pub(crate) fn send_best_effort(&mut self, socket: &VoiceUdpSocket, data: &[u8]) -> bool {
         if socket.try_send(data).is_ok() {
             self.since = None;
             self.consecutive = 0;
@@ -585,7 +593,7 @@ impl UdpFailures {
 
     pub(crate) fn send(
         &mut self,
-        socket: &UdpSocket,
+        socket: &VoiceUdpSocket,
         data: &[u8],
         outage: &'static str,
     ) -> Result<(), &'static str> {
@@ -760,8 +768,9 @@ pub(crate) async fn run(
     let mut last_audio: HashMap<u32, (u16, Instant)> = HashMap::new();
     let mut arrival_gap_max = Duration::ZERO;
     let mut tally_at = Instant::now() + Duration::from_secs(5);
-    let mut udp: Option<UdpSocket> = None;
+    let mut udp: Option<VoiceUdpSocket> = None;
     let mut udp_peer: Option<SocketAddr> = None;
+    let mut udp_rebind_at: Option<Instant> = None;
     // Declared after `udp`, so the flow is taken out of qWAVE before the socket closes.
     let mut qos_flow: Option<dc_winaudio::QosFlow> = None;
     let mut qos_wanted: Option<bool> = None;
@@ -1097,6 +1106,27 @@ pub(crate) async fn run(
                     udp_failures.send_best_effort(socket, &rtp::keepalive(udp_ping_sequence));
                     next_udp_ping = now + UDP_KEEPALIVE;
                 }
+                if let Some(peer) = udp_peer
+                    && (udp_rebind_at.is_some_and(|at| now >= at)
+                        || udp.as_ref().is_some_and(|s| s.proxy_gen() != dc_http::proxy::generation()))
+                {
+                    if let Some(fresh_udp) = rebind_udp(peer).await {
+                        debug!("voice UDP socket rebound");
+                        qos_flow = None;
+                        qos_wanted = None;
+                        udp_rebind_at = None;
+                        if discovering {
+                            let _ = fresh_udp.try_send(&rtp::discovery_request(ssrc));
+                        } else {
+                            udp_ping_sequence = udp_ping_sequence.wrapping_add(1);
+                            let _ = fresh_udp.try_send(&rtp::keepalive(udp_ping_sequence));
+                        }
+                        udp = Some(fresh_udp);
+                        udp_failures.reset();
+                    } else if udp_rebind_at.is_some() {
+                        udp_rebind_at = Some(now + dc_http::proxy::get().reconnect_interval());
+                    }
+                }
                 if transport.is_some() && !discovering && udp.is_some() && now.duration_since(last_inbound_at) >= UDP_RECONNECT_INTERVAL {
                     last_inbound_at = now;
                     if let Some(peer) = udp_peer
@@ -1173,7 +1203,6 @@ pub(crate) async fn run(
                         dc_winaudio::Plan::Add => {
                             #[cfg(windows)]
                             {
-                                use std::os::windows::io::AsRawSocket;
                                 match dc_winaudio::QosFlow::voice(socket.as_raw_socket()) {
                                     Ok(flow) => {
                                         debug!("voice packets marked as high priority");
@@ -1833,6 +1862,23 @@ pub(crate) async fn run(
                     stats_at = now + Duration::from_millis(250);
                 }
             },
+            _ = async { match &udp { Some(socket) => socket.control_closed().await, None => std::future::pending().await } } => {
+                warn!("SOCKS5 UDP control channel closed; reconnecting voice UDP association");
+                qos_flow = None;
+                qos_wanted = None;
+                udp = None;
+                udp_failures.reset();
+                if let Some(peer) = udp_peer {
+                    if let Some(fresh_udp) = rebind_udp(peer).await {
+                        udp_ping_sequence = udp_ping_sequence.wrapping_add(1);
+                        let _ = fresh_udp.try_send(&rtp::keepalive(udp_ping_sequence));
+                        udp = Some(fresh_udp);
+                        udp_rebind_at = None;
+                    } else {
+                        udp_rebind_at = Some(Instant::now() + dc_http::proxy::get().reconnect_interval());
+                    }
+                }
+            },
             result = async { match &udp { Some(socket) => socket.recv(&mut packet).await, None => std::future::pending().await } } => {
                 let length = match result {
                     Ok(length) => length,
@@ -2107,16 +2153,12 @@ pub(crate) async fn run(
                                 }
                                 emit(&events, Event::State(RtcState::RtcConnecting));
                                 let peer = SocketAddr::new(ready.ip, ready.port);
-                                let socket = UdpSocket::bind(if ready.ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
-                                    .await
-                                    .map_err(|_| "Could not bind voice UDP socket")?;
-                                tune_udp_socket(&socket);
-                                socket
-                                    .connect(peer)
+                                let socket = VoiceUdpSocket::connect(peer)
                                     .await
                                     .map_err(|_| "Could not connect voice UDP socket")?;
                                 let _ = socket.try_send(&rtp::discovery_request(ssrc));
                                 udp_peer = Some(peer);
+                                udp_rebind_at = None;
                                 udp = Some(socket);
                                 discovering = true;
                                 discovery_started = Instant::now();
