@@ -27,6 +27,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config merge.ours.driver true
 
       - name: Fetch upstream tags
         run: |
@@ -52,6 +53,11 @@ jobs:
           fi
 
           if git merge --no-edit "$TARGET"; then
+            ZED_REV=$(git show "$TARGET:README.md" 2>/dev/null | grep -oE 'git -C vendor/zed checkout [0-9a-f]{40}' | awk '{print $NF}' | head -n 1 || true)
+            if [ -n "$ZED_REV" ]; then
+              echo "$ZED_REV" > .zed-rev
+              git add .zed-rev
+            fi
             echo "$TARGET" > .upstream-version
             git add .upstream-version
             git commit -m "chore: sync upstream $TARGET"
