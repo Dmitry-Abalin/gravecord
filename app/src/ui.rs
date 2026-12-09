@@ -645,7 +645,7 @@ fn desaturated(colour: Rgba, factor: f32) -> Rgba {
 pub(crate) fn color(name: &str) -> Rgba {
     // Not in the pinned client: a plugin's colour scope (MessageLogger's deleted text, `plugin_hooks/message_logger.rs`).
     let name = plugin_hooks::scoped_token(name).unwrap_or(name);
-    let colour = crate::theme_css::overlay(name, theme())
+    let colour = crate::themes::color_override(name, theme())
         .or_else(|| settings::client_theme::overlay(name))
         .or_else(|| plugin_hooks::client_theme::overlay(name, theme()))
         .or_else(|| settings::client_theme::high_contrast(name, theme()))
@@ -1525,6 +1525,7 @@ pub struct Root {
     favorite_nickname: Option<favorite_nickname::Dialog>,
     group_edit: Option<group_manage::Edit>,
     group_leave: Option<group_manage::Leave>,
+    group_transfer_owner: Option<group_manage::TransferOwner>,
     /// Kick, Ban, Timeout and Remove Timeout of a member's menu.
     member_action: Option<member_actions::Dialog>,
     quick_switcher: Option<quickswitcher::QuickSwitcher>,
@@ -1732,7 +1733,6 @@ pub struct Root {
     /// Dialogs and fetched state of the settings pages' buttons and account-route switches.
     settings_extra: settings::ActionsState,
     proxy_settings: Option<settings::ProxySettingsState>,
-    theme_css_settings: Option<settings::ThemesSettingsState>,
     /// The width the gift cards of the last frame were laid out in (`withSize` of module 456412).
     gift_embed_width: Rc<std::cell::Cell<f32>>,
     /// Voice & Video's stored choices, microphone preview, Mic Test, keybind recorder and slider drags.
@@ -1824,11 +1824,21 @@ impl Root {
         // `beforeunload` (module 84046): quitting saves the open channel's text at once.
         cx.on_app_quit(|this, cx| {
             this.flush_draft(cx);
-            async {}
+            this.flush_audio_sync();
+            crate::storage::flush();
+            let requests = this.requests.clone();
+            let executor = cx.background_executor().clone();
+            async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                while requests.settings_writes_pending() && std::time::Instant::now() < deadline {
+                    executor.timer(std::time::Duration::from_millis(25)).await;
+                }
+            }
         })
         .detach();
         cx.on_release(|this, cx| {
             this.flush_draft(cx);
+            this.flush_audio_sync();
             this.release_nameplates(cx);
             this.release_member_avatars(cx);
             this.release_inline_videos(cx);
@@ -2289,6 +2299,7 @@ impl Root {
             favorite_nickname: None,
             group_edit: None,
             group_leave: None,
+            group_transfer_owner: None,
             member_action: None,
             quick_switcher: None,
             activity_shelf: None,
@@ -2425,7 +2436,6 @@ impl Root {
             setting_choices,
             settings_extra: settings::ActionsState::default(),
             proxy_settings: None,
-            theme_css_settings: None,
             gift_embed_width: Rc::new(std::cell::Cell::new(0.)),
             voice,
             clips: settings::ClipsState::restore(),
@@ -3061,8 +3071,9 @@ impl Root {
                 self.channel_info_check();
                 // Another session changed the status or the custom status: the account's own presence follows.
                 if name == "USER_SETTINGS_PROTO_UPDATE" {
-                    // Another session's change (`nC(!0)`); the answer to our own write (`wasSaved`) is ours already.
-                    if data["wasSaved"] != true {
+                    // Another session's change (`nC(!0)`); the answer to our own write (`wasSaved`) is ours already,
+                    // and partial updates without field 16 (`audio_context_settings`) must not prune local volumes.
+                    if local_audio::proto_update_should_sync_audio(&data) {
                         self.account_audio_changed(true);
                     }
                     self.keep_settings_for_start();
@@ -3563,16 +3574,17 @@ impl Root {
             Update::SettingsWritten(answer) => {
                 // The last write was answered: what the server holds now, the changes of other sessions that were
                 // left out in between included. Merged, since everything this app wrote is in it already.
-                if let Some(proto) = answer
-                    && !self.requests.settings_writes_pending()
-                {
-                    self.apply_update(
-                        Update::Dispatch {
-                            name: "USER_SETTINGS_PROTO_UPDATE".to_owned(),
-                            data: serde_json::json!({"settings": {"type": 1, "proto": proto}, "partial": true, "wasSaved": true}),
-                        },
-                        cx,
-                    );
+                if !self.requests.settings_writes_pending() {
+                    self.audio_writes_settled();
+                    if let Some(proto) = answer {
+                        self.apply_update(
+                            Update::Dispatch {
+                                name: "USER_SETTINGS_PROTO_UPDATE".to_owned(),
+                                data: serde_json::json!({"settings": {"type": 1, "proto": proto}, "partial": true, "wasSaved": true}),
+                            },
+                            cx,
+                        );
+                    }
                 }
             }
             Update::Fetched { key, body } => {
@@ -3747,6 +3759,7 @@ impl Root {
                     || self.review_db_fetched(&key, &body, cx)
                     || self.dragify_fetched(&key, &body, cx)
                     || self.font_loader_fetched(&key, &body, cx)
+                    || self.themes_fetched(&key, &body, cx)
                     || self.keyboard_navigation_fetched(&key, &body, cx)
                     || self.rich_presence_fetched(&key, &body, cx)
                     || self.shiki_fetched(&key, &body, cx)
@@ -4825,7 +4838,6 @@ impl Root {
             }
             Update::Spinner(clip) => self.splash_clip(clip),
             Update::ProxyTestResult(result) => self.handle_proxy_test_result(result, cx),
-            Update::CssThemeLoaded(result) => self.handle_css_theme_loaded(result, cx),
             Update::Images(images) => {
                 for (key, bytes) in images {
                     self.emoji_cells.mark_loaded(&key);
@@ -10785,11 +10797,12 @@ impl Root {
         // Module 993382 draws `useMicrophoneLottie(muted ? "unmute" : "mute")` and
         // `useDeafenLottie(deafened ? "undeafen" : "deafen")` (348858), the hover events on the button.
         let ptt_indicator = self.call.is_some() && self.kb_push_to_talk();
-        let self_speaking = self
-            .stores
-            .current_user
-            .as_ref()
-            .is_some_and(|me| self.speaking.contains(&me.id));
+        let self_speaking = !self.engine_mute()
+            && self
+                .stores
+                .current_user
+                .as_ref()
+                .is_some_and(|me| self.speaking.contains(&me.id));
         let toggle = |anim: lottie_icon::Anim,
                       state: &'static str,
                       muted: bool,
@@ -17920,6 +17933,7 @@ impl Render for Root {
         // Not in the pinned client: VoiceStats follows its own switch (`plugin_hooks/voice_stats.rs`).
         self.voice_stats_observe(cx);
         self.font_loader_ensure_registered(window);
+        self.themes_sync_runtime(window, cx);
         self.shiki_ensure_custom_theme();
         self.rich_presence_ensure_poller(cx);
         dc_gateway::set_json_encoding(equi_tweaks_json_gateway());
@@ -18146,7 +18160,7 @@ impl Render for Root {
                 ),
                 (
                     crate::plugins::revision(),
-                    crate::theme_css::generation(),
+                    crate::themes::generation(),
                     self.pref_index("appearance_ui_density", 1),
                     self.member_list_width().to_bits(),
                     self.user_panel_height.map(|h| f32::from(h).to_bits()),
@@ -19100,12 +19114,14 @@ impl Render for Root {
                         || this.favorite_nickname.is_some()
                         || this.group_edit.is_some()
                         || this.group_leave.is_some()
+                        || this.group_transfer_owner.is_some()
                         || this.member_action.is_some())
                 {
                     if this.group_edit.is_some() {
                         this.request_close_group_edit(cx);
                     }
                     this.group_leave = None;
+                    this.group_transfer_owner = None;
                     this.friend_menu = None;
                     this.confirm_remove_friend = None;
                     this.friend_nickname = None;
@@ -19285,7 +19301,9 @@ impl Render for Root {
             .flex()
             .flex_col()
             .font_family(
-                plugin_hooks::font_loader::active_ui_font().unwrap_or_else(|| SANS.to_owned()),
+                crate::themes::active_ui_font(theme())
+                    .or_else(plugin_hooks::font_loader::active_ui_font)
+                    .unwrap_or_else(|| SANS.to_owned()),
             )
             // The locale's `--font-primary` after gg sans (`crate::intl`).
             .map(|mut root| {
@@ -19296,7 +19314,7 @@ impl Render for Root {
             .text_size(px(16.))
             .line_height(px(22.))
             .text_color(color("--text-default"))
-            .bg(if settings::client_theme::active().is_some() || crate::theme_css::has_backdrop() {
+            .bg(if settings::client_theme::active().is_some() || crate::themes::has_backdrop() {
                 gpui::rgba(0)
             } else {
                 color("--background-base-lowest")
@@ -20283,6 +20301,7 @@ impl Render for Root {
             .children(self.group_edit_layer(window, cx))
             .children(self.chat_alert_modal_at(true, cx))
             .children(self.group_leave_layer(cx))
+            .children(self.group_transfer_owner_layer(cx))
             .children(self.member_action_layer(window, cx))
             .children(self.member_action_delete_select_layer(cx))
             .children(self.inventory_about_layer(cx))
@@ -20294,6 +20313,7 @@ impl Render for Root {
             .children(self.activity_dialog_layer(cx))
             .children(self.update_dialog_layer(cx))
             .children(self.oauth_layer(window, cx))
+            .children(self.frame_activity_stage_layer(cx))
             .children(self.activity_pip_layer(window, cx))
             .children(self.video_pip_layer(window, cx))
             .children(self.notify_menu(window, cx))

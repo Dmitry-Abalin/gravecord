@@ -458,7 +458,7 @@ impl Root {
                         username: format!("Speaker {}", state.user_id),
                         ..Default::default()
                     });
-                speakers.push((user, self.speaking.contains(&state.user_id)));
+                speakers.push((user, self.voice_member_speaking(state)));
             }
         }
         let speaker_names: Vec<String> = speakers

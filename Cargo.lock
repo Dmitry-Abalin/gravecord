@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "gravecord"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3935,6 +3935,7 @@ dependencies = [
  "dc-release",
  "dc-rpc",
  "dc-state",
+ "dc-themes",
  "dc-tokens",
  "dc-voice",
  "dc-webauthn",

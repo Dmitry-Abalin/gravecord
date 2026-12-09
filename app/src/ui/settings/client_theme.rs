@@ -1148,21 +1148,34 @@ impl Root {
         self.theme_frame();
     }
 
-    /// The gradient or custom CSS wallpaper behind the app, painted first in the window.
+    /// The gradient or CSS theme wallpaper behind the app, painted first in the window.
     pub(in crate::ui) fn theme_backdrop(&self, width: f32, height: f32) -> Option<AnyElement> {
-        if let Some(css_image) = crate::theme_css::backdrop_image() {
+        if let Some((picture, bg)) = crate::themes::backdrop_image(theme()) {
             let mut backdrop = div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .size_full()
-                .child(img(css_image).size_full().object_fit(gpui::ObjectFit::Cover));
-            if let Some(shading) = crate::theme_css::backdrop_shading(theme())
-                && shading.a > 0.
-            {
-                backdrop = backdrop.child(div().absolute().inset_0().bg(shading));
+                .bg(rgba(theme().color("--background-base-lowest")))
+                .child(
+                    img(picture)
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .opacity(bg.opacity),
+                );
+            if let Some(shading) = bg.shading {
+                backdrop = backdrop.child(div().absolute().inset_0().bg(rgba(shading)));
             }
             return Some(backdrop.into_any_element());
+        }
+        if crate::themes::has_backdrop() {
+            return Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(theme().color("--background-base-lowest")))
+                    .into_any_element(),
+            );
         }
         let swatch = active()?;
         let picture = backdrop_for(swatch, width, height);

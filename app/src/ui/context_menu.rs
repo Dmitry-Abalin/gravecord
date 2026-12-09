@@ -632,13 +632,17 @@ pub(super) enum Act {
     ThreadJumpToTop,
     /// Open a docked Voice, Stage, or `GUILD_APP` channel chat panel in Full View (`IxVmZi`, module 108926).
     OpenChannelFullView,
+    /// Group DM user menu (`GroupDMUserContextMenu`, module 183245 `remove`): "Remove From Group" (`n5zMI+`).
+    RemoveFromGroup,
+    /// Group DM user menu (`GroupDMUserContextMenu`, module 183245 `make-dm-owner`): "Make Group Owner" (`6t3CyN`).
+    MakeGroupOwner,
 }
 
 impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 260] = [
+    pub(super) const ALL: [Act; 262] = [
         Act::InventoryAbout,
         Act::InventoryHide,
         Act::ReportApp,
@@ -899,6 +903,8 @@ impl Act {
         Act::ThreadPins,
         Act::ThreadJumpToTop,
         Act::OpenChannelFullView,
+        Act::RemoveFromGroup,
+        Act::MakeGroupOwner,
     ];
 
     #[cfg(test)]
@@ -1164,6 +1170,8 @@ impl Act {
             Act::ThreadPins => 257,
             Act::ThreadJumpToTop => 258,
             Act::OpenChannelFullView => 259,
+            Act::RemoveFromGroup => 260,
+            Act::MakeGroupOwner => 261,
         }
     }
 }
@@ -1372,6 +1380,8 @@ pub(super) fn status(act: Act) -> Status {
         | Act::EditGroup
         | Act::Invites
         | Act::LeaveGroup
+        | Act::RemoveFromGroup
+        | Act::MakeGroupOwner
         | Act::Timeout
         | Act::Kick
         | Act::Ban
@@ -3502,6 +3512,10 @@ pub(super) struct UserFacts {
     pub omit_mention: bool,
     /// Module 107632 Group 1 (`106401` / `237749`): Stage speaker/audience actions before `Profile`.
     pub stage_acts: Vec<Act>,
+    /// Module 183245 (`GroupDMUserContextMenu`): owner of an unmanaged Group DM may remove another recipient.
+    pub can_remove_from_group: bool,
+    /// Module 183245 (`GroupDMUserContextMenu`): owner of a Group DM may transfer ownership to another recipient.
+    pub can_make_group_owner: bool,
 }
 
 /// `GuildMemberFlags.BYPASSES_VERIFICATION` (module 340837).
@@ -4170,6 +4184,19 @@ pub(super) fn user_items(facts: &UserFacts) -> Vec<Entry> {
         rows[0].caret = false;
         out.push(Entry::Separator);
         out.extend(rows.into_iter().map(Entry::Row));
+    }
+    if facts.dm.is_none() && !facts.me {
+        // Module 183245 (`GroupDMUserContextMenu`): Remove From Group (`n5zMI+`) & Make Group Owner (`6t3CyN`).
+        let mut group_dm_mod = Vec::new();
+        if facts.can_remove_from_group {
+            group_dm_mod.push(Row::new(Act::RemoveFromGroup, dc_intl::t!("n5zMI+")).danger());
+        }
+        if facts.can_make_group_owner {
+            group_dm_mod.push(Row::new(Act::MakeGroupOwner, dc_intl::t!("6t3CyN")).danger());
+        }
+        if !group_dm_mod.is_empty() {
+            group(&mut out, group_dm_mod);
+        }
     }
     let mut mid = Vec::new();
     if facts.dm.is_none() && facts.in_guild && (facts.me || facts.can_nick) {
@@ -6465,6 +6492,17 @@ impl Root {
                         && self.outranks(guild, user)
                         && !self.member_is_admin(guild, user)
                 });
+                let group_dm_owner_target = guild.is_none()
+                    && !me
+                    && self.current_dm().is_some_and(|dm| {
+                        dm.kind == 3
+                            && dm.owner_id.is_some()
+                            && dm.owner_id == self.stores.current_user.as_ref().map(|cur| cur.id)
+                            && dm.recipients.contains(&user)
+                    });
+                let group_dm_managed = self
+                    .current_dm()
+                    .is_some_and(|dm| dm.kind == 3 && dm.application_id.is_some());
                 let facts = UserFacts {
                     name: display_username,
                     me,
@@ -6536,6 +6574,8 @@ impl Root {
                     stage_acts: guild.map_or_else(Vec::new, |guild| {
                         self.stage_user_acts(guild, user, stage_channel_items)
                     }),
+                    can_remove_from_group: group_dm_owner_target && !group_dm_managed,
+                    can_make_group_owner: group_dm_owner_target,
                 };
                 let mut rows = user_items(&facts);
                 // Module 468389 (`useActivityMenuItems`): append Join / Ask to Join / Invite / Spotify items.
@@ -8818,6 +8858,36 @@ impl Root {
             }
             (Act::LeaveGroup, Target::Dm(channel) | Target::OverlayDm(channel)) => {
                 self.open_group_leave(channel, false, cx)
+            }
+            (
+                Act::RemoveFromGroup,
+                Target::User {
+                    user,
+                    guild: None,
+                },
+            ) => {
+                if let Some(channel) = self
+                    .current_dm()
+                    .filter(|dm| dm.kind == 3)
+                    .map(|dm| dm.id)
+                {
+                    self.remove_group_dm_recipient(channel, user, cx);
+                }
+            }
+            (
+                Act::MakeGroupOwner,
+                Target::User {
+                    user,
+                    guild: None,
+                },
+            ) => {
+                if let Some(channel) = self
+                    .current_dm()
+                    .filter(|dm| dm.kind == 3)
+                    .map(|dm| dm.id)
+                {
+                    self.open_group_transfer_owner(channel, user, cx);
+                }
             }
             (
                 Act::VoiceMute | Act::VoiceDeafen,
@@ -12098,6 +12168,53 @@ mod tests {
         assert!(shown.contains(&"Close DM".to_owned()));
         assert!(shown.contains(&"Mute @ann".to_owned()));
         assert!(shown.contains(&"Invite to Server".to_owned()));
+    }
+
+    #[test]
+    fn group_dm_owner_sees_remove_from_group_and_make_group_owner() {
+        let facts = UserFacts {
+            name: "ann".to_owned(),
+            can_remove_from_group: true,
+            can_make_group_owner: true,
+            ..UserFacts::default()
+        };
+        let items = user_items(&facts);
+        let remove = items
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Row(row) if row.act == Act::RemoveFromGroup => Some(row),
+                _ => None,
+            })
+            .expect("Remove From Group row");
+        assert_eq!(remove.label, "Remove From Group");
+        assert!(remove.danger);
+
+        let owner = items
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Row(row) if row.act == Act::MakeGroupOwner => Some(row),
+                _ => None,
+            })
+            .expect("Make Group Owner row");
+        assert_eq!(owner.label, "Make Group Owner");
+        assert!(owner.danger);
+
+        // Managed group DM: Make Group Owner is still shown, Remove From Group is omitted.
+        let managed = user_items(&UserFacts {
+            can_remove_from_group: false,
+            ..facts.clone()
+        });
+        assert!(!labels(&managed).contains(&"Remove From Group".to_owned()));
+        assert!(labels(&managed).contains(&"Make Group Owner".to_owned()));
+
+        // Non-owner or self: neither action appears.
+        let non_owner = user_items(&UserFacts {
+            can_remove_from_group: false,
+            can_make_group_owner: false,
+            ..facts
+        });
+        assert!(!labels(&non_owner).contains(&"Remove From Group".to_owned()));
+        assert!(!labels(&non_owner).contains(&"Make Group Owner".to_owned()));
     }
 
     #[test]

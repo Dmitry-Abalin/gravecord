@@ -1532,8 +1532,8 @@ impl Root {
                 .get(&state.user_id)
                 .is_some_and(|mix| mix.1);
             let marks = super::voice_marks::Marks::of(state, local_mute);
-            let speaking = self.speaking.contains(&state.user_id);
-            let playing_soundboard = self.soundboard.user_playing(state.user_id);
+            let speaking = self.voice_member_speaking(state);
+            let playing_soundboard = self.voice_member_soundboard_playing(state.user_id);
             let tile = Candidate {
                 user: state.user_id,
                 kind: TileKind::User,

@@ -54,8 +54,6 @@ pub enum Update {
     Spinner(Arc<crate::spinner::Clip>),
     /// Result of testing a proxy configuration from Settings > Proxy.
     ProxyTestResult(dc_http::proxy::TestResult),
-    /// Result of loading a BetterDiscord / Vencord CSS theme from Settings > Themes.
-    CssThemeLoaded(Result<crate::theme_css::LoadedThemeBundle, String>),
     /// `None` resets from the channel's interval; a value sets the server's remaining cooldown.
     Slowmode {
         channel: u64,
@@ -191,8 +189,6 @@ pub enum Request {
     ProxyChanged,
     /// Test a candidate proxy configuration from Settings > Proxy.
     TestProxy(dc_http::proxy::ProxyConfig),
-    /// Load and resolve a BetterDiscord / Vencord CSS theme from a file path or HTTPS URL.
-    LoadCssTheme(String),
     /// Op 3 `PRESENCE_UPDATE` with the account's status and activities (`presenceUpdate` in module 868). Refused in
     /// a harness run (`games::presence_refused`).
     Presence {
@@ -1510,7 +1506,6 @@ impl Request {
             Request::System(_) => "System",
             Request::ProxyChanged => "ProxyChanged",
             Request::TestProxy(_) => "TestProxy",
-            Request::LoadCssTheme(_) => "LoadCssTheme",
             Request::Presence { .. } => "Presence",
             Request::VoiceState { .. } => "VoiceState",
             Request::StreamOp { .. } => "StreamOp",
@@ -1640,7 +1635,7 @@ impl Request {
                 }
             }
             Request::System(_) => Inert::Allow,
-            Request::ProxyChanged | Request::TestProxy(_) | Request::LoadCssTheme(_) => Inert::Allow,
+            Request::ProxyChanged | Request::TestProxy(_) => Inert::Allow,
             // Not in the pinned client: a plugin service's reads pass; its writes and the token trade do not.
             Request::PluginService {
                 method, exchange, ..
@@ -4867,13 +4862,6 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 tokio::spawn(async move {
                     let result = dc_http::proxy::test_connection(config).await;
                     let _ = updates.send(Update::ProxyTestResult(result));
-                });
-            }
-            Request::LoadCssTheme(source) => {
-                let updates = updates.clone();
-                tokio::spawn(async move {
-                    let result = crate::theme_css::fetch_and_resolve(source).await;
-                    let _ = updates.send(Update::CssThemeLoaded(result));
                 });
             }
             Request::Presence {

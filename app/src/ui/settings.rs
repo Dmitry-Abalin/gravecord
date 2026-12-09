@@ -42,7 +42,7 @@ pub(super) mod proxy;
 mod render;
 mod scroll_spring;
 mod search;
-pub(super) mod themes;
+mod themes;
 mod search_terms;
 mod server_boost_page;
 mod soundboard;
@@ -62,7 +62,6 @@ pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;
 pub(super) use keybinds::Source as KeybindSource;
 pub(super) use proxy::ProxySettingsState;
-pub(super) use themes::ThemesSettingsState;
 pub(super) use voice::{
     Profile, RawModifierTrack, VoiceState, set_soundboard_volume, set_soundmoji_volume,
     soundboard_volume, soundmoji_volume,
@@ -2812,7 +2811,7 @@ impl Root {
                 Page::Mods => self.mods_page(cx),
                 Page::Plugins => unreachable!(),
                 Page::Backup => self.backup_page(cx),
-                Page::Themes => self.themes_page(window, cx),
+                Page::Themes => self.themes_page(cx),
                 Page::Proxy => self.proxy_page(window, cx),
                 Page::Updates => self.updates_page(cx),
                 Page::ReportBug => self.report_bug_page(cx),

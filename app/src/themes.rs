@@ -230,8 +230,80 @@ fn ensure_loaded_locked(rt: &mut ThemeRuntime) {
     {
         rt.config = cfg;
     }
+    if !rt.config.has_any_active()
+        && let Some(legacy_val) = crate::storage::get("css_theme")
+        && let Ok(legacy) = serde_json::from_value::<LegacyCssTheme>(legacy_val)
+        && migrate_legacy_css_theme_into(&legacy, &mut rt.config, themes_dir().as_deref())
+    {
+        persist_locked(rt);
+        crate::storage::set("css_theme", serde_json::Value::Null);
+    }
     rescan_local_locked(rt);
     sync_flags_locked(rt);
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LegacyCssTheme {
+    enabled: bool,
+    source: String,
+    raw_css: String,
+    quick_css: String,
+}
+
+fn migrate_legacy_css_theme_into(
+    legacy: &LegacyCssTheme,
+    cfg: &mut ThemesConfig,
+    themes_dir: Option<&Path>,
+) -> bool {
+    let quick = legacy.quick_css.trim();
+    let has_theme = legacy.enabled && (!legacy.source.trim().is_empty() || !legacy.raw_css.trim().is_empty());
+    if !has_theme && quick.is_empty() {
+        return false;
+    }
+    if has_theme {
+        let source = legacy.source.trim();
+        if is_safe_https_url(source) {
+            if !cfg.online_urls.iter().any(|u| u == source) {
+                cfg.online_urls.push(source.to_owned());
+            }
+        } else if !legacy.raw_css.trim().is_empty()
+            && let Some(dir) = themes_dir
+        {
+            let _ = std::fs::create_dir_all(dir);
+            let raw_name = Path::new(source)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| s.ends_with(".css"))
+                .unwrap_or("migrated.theme.css");
+            let sanitized: String = raw_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let filename = if sanitized.is_empty() || sanitized.starts_with('.') {
+                "migrated.theme.css".to_owned()
+            } else {
+                sanitized
+            };
+            if write_atomic(&dir.join(&filename), legacy.raw_css.as_bytes()).is_ok()
+                && !cfg.enabled_files.iter().any(|f| f == &filename)
+            {
+                cfg.enabled_files.push(filename);
+            }
+        }
+    }
+    if !quick.is_empty() {
+        cfg.quick_css = legacy.quick_css.clone();
+        cfg.quick_css_enabled = true;
+    }
+    cfg.enabled = true;
+    true
 }
 
 fn persist_locked(rt: &ThemeRuntime) {
@@ -1254,5 +1326,44 @@ mod tests {
         };
         let img = build_gradient_render_image(&grad);
         assert!(img.is_some());
+    }
+
+    #[test]
+    fn migrates_legacy_css_theme_url_and_quick_css() {
+        let legacy = LegacyCssTheme {
+            enabled: true,
+            source: "https://clearvision.github.io/ClearVision-v7/ClearVision_v7.theme.css".into(),
+            raw_css: String::new(),
+            quick_css: ":root { --main-color: #ff0000; }".into(),
+        };
+        let mut cfg = ThemesConfig::default();
+        assert!(migrate_legacy_css_theme_into(&legacy, &mut cfg, None));
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.online_urls,
+            vec!["https://clearvision.github.io/ClearVision-v7/ClearVision_v7.theme.css"]
+        );
+        assert!(cfg.quick_css_enabled);
+        assert_eq!(cfg.quick_css, ":root { --main-color: #ff0000; }");
+    }
+
+    #[test]
+    fn migrates_legacy_local_css_theme_to_themes_dir() {
+        let dir = std::env::temp_dir().join(format!("gc-legacy-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let legacy = LegacyCssTheme {
+            enabled: true,
+            source: r"C:\Users\Test\ClearVision.theme.css".into(),
+            raw_css: ":root { --main-color: #2780e6; }".into(),
+            quick_css: String::new(),
+        };
+        let mut cfg = ThemesConfig::default();
+        assert!(migrate_legacy_css_theme_into(&legacy, &mut cfg, Some(&dir)));
+        assert_eq!(cfg.enabled_files, vec!["ClearVision.theme.css"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ClearVision.theme.css")).unwrap(),
+            ":root { --main-color: #2780e6; }"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

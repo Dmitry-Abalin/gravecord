@@ -48,7 +48,6 @@ mod send_policy;
 mod shell;
 mod sounds;
 mod speech;
-pub(crate) mod theme_css;
 mod spellcheck;
 mod spinner;
 mod spotify;
@@ -56,6 +55,7 @@ mod start_trace;
 mod storage;
 mod system_events;
 mod text_buffer;
+mod themes;
 mod tray;
 mod ui;
 mod updater;
@@ -696,13 +696,13 @@ fn run() -> Result<()> {
         logging::start_tester_file(&dir.join("logs"));
         tracing::info!(version = %updater::current_version(), "tester build");
     }
+    proxy_store::load_and_apply();
     if !storage::is_capture_run()
         && let Some(dir) = storage::data_dir()
     {
         dc_http::chromium::keep_tls_profile_in(dir.join("tls_profile.json"));
+        themes::init();
     }
-    proxy_store::load_and_apply();
-    theme_css::load_and_apply();
     if let Some(error) = instance_error {
         tracing::warn!(%error, "single-instance claim unavailable");
     }

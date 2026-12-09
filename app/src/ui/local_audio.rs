@@ -213,9 +213,19 @@ struct Outbox {
     /// The PATCH value to send, built from the account's settings with every pending change in.
     patch: Option<String>,
     pending: HashMap<Id, Change>,
+    /// Users whose audio settings PATCH has been dispatched to the network worker and not yet settled.
+    in_flight: HashSet<Id>,
     /// When the debounced write goes, and whether a thread is waiting for it.
     due: Option<Instant>,
     waiting: bool,
+}
+
+impl Outbox {
+    /// Moves pending users into `in_flight` and takes the encoded PATCH ready to send.
+    fn take_patch_in_flight(&mut self) -> Option<String> {
+        self.in_flight.extend(self.pending.drain().map(|(id, _)| id));
+        self.patch.take()
+    }
 }
 
 /// The writes of this module on their way to the account.
@@ -284,14 +294,50 @@ impl Debounced {
             }
         });
     }
+    fn flush(&self, requests: &crate::net::Requests) {
+        let Ok(mut state) = self.shared.lock() else {
+            return;
+        };
+        state.due = None;
+        if let Some(patch) = state.patch.take() {
+            send_patch(requests, patch);
+        }
+    }
 }
 
 impl AudioSync {
     fn pending(&self) -> HashSet<Id> {
         self.outbox
             .lock()
-            .map(|outbox| outbox.pending.keys().copied().collect())
+            .map(|outbox| {
+                outbox
+                    .pending
+                    .keys()
+                    .chain(outbox.in_flight.iter())
+                    .copied()
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    pub(super) fn settle_in_flight(&self) {
+        if let Ok(mut outbox) = self.outbox.lock() {
+            outbox.in_flight.clear();
+        }
+    }
+
+    pub(super) fn flush(&self, requests: &crate::net::Requests) -> bool {
+        let mut flushed = false;
+        if let Ok(mut outbox) = self.outbox.lock() {
+            outbox.due = None;
+            if let Some(patch) = outbox.take_patch_in_flight() {
+                send_patch(requests, patch);
+                flushed = true;
+            }
+        }
+        self.soundboard.flush(requests);
+        self.soundmoji.flush(requests);
+        flushed
     }
 }
 
@@ -323,6 +369,18 @@ impl super::context_menu::State {
 impl Root {
     fn audio_me(&self) -> Option<Id> {
         self.stores.current_user.as_ref().map(|user| user.id)
+    }
+
+    /// Flushes any debounced audio settings writes immediately (e.g. on app quit so a recent 0% volume is synced).
+    pub(super) fn flush_audio_sync(&mut self) {
+        if self.context.audio_sync.flush(&self.requests) {
+            self.keep_settings_for_start();
+        }
+    }
+
+    /// Marks in-flight audio settings writes as settled once all queued settings PATCHes have completed.
+    pub(super) fn audio_writes_settled(&self) {
+        self.context.audio_sync.settle_in_flight();
     }
 
     /// A person's volume or local mute changed here (`set_user_mix`): kept on this machine at once, and in the account
@@ -378,8 +436,7 @@ impl Root {
         outbox.patch = Some(patch);
         if now {
             outbox.due = None;
-            outbox.pending.clear();
-            if let Some(patch) = outbox.patch.take() {
+            if let Some(patch) = outbox.take_patch_in_flight() {
                 send_patch(&self.requests, patch);
             }
             return;
@@ -405,8 +462,7 @@ impl Root {
                         Some(_) => {
                             outbox.due = None;
                             outbox.waiting = false;
-                            outbox.pending.clear();
-                            if let Some(patch) = outbox.patch.take() {
+                            if let Some(patch) = outbox.take_patch_in_flight() {
                                 send_patch(&requests, patch);
                             }
                             return;
@@ -439,8 +495,7 @@ impl Root {
         outbox.patch = Some(patch);
         if outbox.due.is_none() && !outbox.waiting {
             // Changed before the settings arrived: sent now that they have.
-            outbox.pending.clear();
-            if let Some(patch) = outbox.patch.take() {
+            if let Some(patch) = outbox.take_patch_in_flight() {
                 send_patch(&self.requests, patch);
             }
         }
@@ -569,6 +624,21 @@ impl Root {
     }
 }
 
+/// Whether a `USER_SETTINGS_PROTO_UPDATE` dispatch should prune and sync `audio_context_settings`:
+/// ignores our own saved echo (`wasSaved`), non-preloaded protos, and partial updates that did not carry field 16
+/// (so unrelated theme/status/folder updates never wipe local 0% overrides that have not synced yet).
+pub(super) fn proto_update_should_sync_audio(data: &Value) -> bool {
+    if data["wasSaved"] == true || data["settings"]["type"].as_u64() != Some(1) {
+        return false;
+    }
+    if data["partial"] != true {
+        return true;
+    }
+    data["settings"]["proto"]
+        .as_str()
+        .is_some_and(|proto| dc_proto::settings::audio_context::present(&dc_proto::settings::decode(proto)))
+}
+
 /// The volume the voice engine takes: the VolumeBooster plugin's top, else 2 as the pinned client.
 fn engine_volume(volume: f32) -> f32 {
     let cap = super::plugin_hooks::user_volume_cap();
@@ -689,5 +759,83 @@ mod tests {
         let after_person = with_person(updated, 42, 1.0, false);
         assert_eq!(self_voice_from(&after_person), (false, true));
         assert!(mix_from(&after_person).is_empty());
+    }
+
+    #[test]
+    fn zero_volume_survives_storage_proto_and_in_flight_sync_races() {
+        // Storage round-trip keeps 0% volume explicitly (distinct from default 100%).
+        let stored = with_person(Value::Null, 99, 0.0, false);
+        assert_eq!(mix_from(&stored).get(&99), Some(&(0.0, false)));
+
+        // Proto round-trip encodes and decodes 0% volume cleanly even though proto3 omits float 0.0 on the wire.
+        let pending: HashMap<Id, Change> = [(
+            99,
+            Change {
+                volume: Some(0.0),
+                ..Change::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+        let written = with_pending(AudioContextSettings::default(), &pending, 12345);
+        let (_, encoded_settings) = dc_proto::settings::audio_context::write(&[], &written);
+        let decoded = dc_proto::settings::audio_context::read(&encoded_settings);
+        let entry = decoded.get(AudioContext::User, 99).expect("0% entry retained");
+        assert_eq!(entry.volume, 0.0);
+        assert!(!entry.muted);
+
+        let local: Mix = [(99, (0.0, false))].into_iter().collect();
+        let synced = mix_with_account(&local, &decoded, &HashSet::new(), true);
+        assert_eq!(synced.get(&99), Some(&(0.0, false)));
+
+        // In-flight writes stay protected against racing prune updates until settled.
+        let sync = AudioSync::default();
+        {
+            let mut outbox = sync.outbox.lock().unwrap();
+            outbox.in_flight.insert(99);
+        }
+        let protected = mix_with_account(&local, &AudioContextSettings::default(), &sync.pending(), true);
+        assert_eq!(protected.get(&99), Some(&(0.0, false)));
+        sync.settle_in_flight();
+        let pruned = mix_with_account(&local, &AudioContextSettings::default(), &sync.pending(), true);
+        assert_eq!(pruned.get(&99), None);
+    }
+
+    #[test]
+    fn partial_proto_update_without_audio_context_does_not_prune_local_volumes() {
+        use base64::Engine as _;
+        // Empty partial type-1 proto (e.g., unrelated theme/status field only) must NOT trigger audio prune.
+        let no_audio = json!({
+            "settings": { "type": 1, "proto": "" },
+            "partial": true
+        });
+        assert!(!proto_update_should_sync_audio(&no_audio));
+
+        // Partial type-1 proto carrying field 16 (audio_context_settings) DOES sync.
+        let (patch, _) =
+            dc_proto::settings::audio_context::write(&[], &account(&[(99, 0.0, false, false)]));
+        let with_audio = json!({
+            "settings": { "type": 1, "proto": patch },
+            "partial": true
+        });
+        assert!(proto_update_should_sync_audio(&with_audio));
+
+        // Non-partial type-1 proto syncs, whereas our own `wasSaved: true` echo and type 2 do not.
+        let full_empty = json!({
+            "settings": { "type": 1, "proto": base64::engine::general_purpose::STANDARD.encode([]) },
+            "partial": false
+        });
+        assert!(proto_update_should_sync_audio(&full_empty));
+        let own_echo = json!({
+            "settings": { "type": 1, "proto": patch },
+            "partial": true,
+            "wasSaved": true
+        });
+        assert!(!proto_update_should_sync_audio(&own_echo));
+        let frecency = json!({
+            "settings": { "type": 2, "proto": "" },
+            "partial": false
+        });
+        assert!(!proto_update_should_sync_audio(&frecency));
     }
 }

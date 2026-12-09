@@ -1208,15 +1208,50 @@ fn extract_background(
         "--bg-overlay",
     ] {
         if let Some(val) = vars.get(key) {
-            if let Some(c) = parse_color(val) {
+            if let Some(mut c) = parse_color(val) {
+                if key == "--background-shading"
+                    && let Some(pct_val) = vars.get("--background-shading-percent")
+                    && let Some((num, pct)) = eval_numeric(pct_val)
+                {
+                    let ratio = (if pct { num / 100.0 } else { num }).clamp(0.0, 1.0);
+                    let a_byte = ((c & 0xff) as f32 * ratio).round().clamp(0.0, 255.0) as u32;
+                    c = (c & 0xffff_ff00) | a_byte;
+                }
                 bg.shading = Some(c);
                 break;
             }
             if let Some((num, pct)) = eval_numeric(val) {
-                let alpha = (if pct { num / 100.0 } else { num }).clamp(0.0, 0.95);
+                let mut alpha = (if pct { num / 100.0 } else { num }).clamp(0.0, 0.95);
+                if key == "--background-shading"
+                    && let Some(pct_val) = vars.get("--background-shading-percent")
+                    && let Some((p_num, p_pct)) = eval_numeric(pct_val)
+                {
+                    let ratio = (if p_pct { p_num / 100.0 } else { p_num }).clamp(0.0, 1.0);
+                    alpha *= ratio;
+                }
                 let a_byte = (alpha * 255.0).round() as u32;
                 bg.shading = Some(a_byte); // black with `a_byte` alpha
                 break;
+            }
+        }
+    }
+    if bg.shading.is_none() {
+        for key in ["--background-filter", "--backdrop-filter"] {
+            if let Some(val) = vars.get(key) {
+                let lower = val.to_ascii_lowercase();
+                if let Some(pos) = lower.find("brightness(") {
+                    let after = &lower[pos + "brightness(".len()..];
+                    if let Some(end) = after.find(')')
+                        && let Some((num, pct)) = eval_numeric(after[..end].trim())
+                    {
+                        let ratio = (if pct { num / 100.0 } else { num }).clamp(0.0, 1.0);
+                        if ratio < 0.99 {
+                            let a_byte = ((1.0 - ratio) * 255.0).round().clamp(0.0, 255.0) as u32;
+                            bg.shading = Some(a_byte);
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1409,6 +1444,29 @@ body {
         let grad = parse_linear_gradient("linear-gradient(135deg, #1e1e2e 0%, #313244 100%)").unwrap();
         assert_eq!(grad.angle_deg, 135.0);
         assert_eq!(grad.stops.len(), 2);
+    }
+
+    #[test]
+    fn shading_percent_and_filter_brightness_dim_wallpaper() {
+        let css_pct = r#"
+:root {
+    --background-image: url('https://example.com/bg.png');
+    --background-shading: rgba(0, 0, 0, 0.6);
+    --background-shading-percent: 50%;
+}
+"#;
+        let res_pct = compile_stylesheets(&[css_pct], Theme::Darker);
+        // 0.6 * 255 = 153; 50% of 153 = 77 (0x4d).
+        assert_eq!(res_pct.background.shading, Some(0x0000_004d));
+
+        let css_filter = r#"
+:root {
+    --background-image: url('https://example.com/bg.png');
+    --background-filter: saturate(1.1) brightness(50%);
+}
+"#;
+        let res_filter = compile_stylesheets(&[css_filter], Theme::Darker);
+        assert_eq!(res_filter.background.shading, Some(0x0000_0080));
     }
 
     #[test]
