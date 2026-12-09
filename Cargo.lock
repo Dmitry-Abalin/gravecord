@@ -2194,6 +2194,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-themes"
+version = "0.0.0"
+dependencies = [
+ "cssparser",
+ "dc-tokens",
+ "serde",
+]
+
+[[package]]
 name = "dc-tokens"
 version = "0.0.0"
 dependencies = [
@@ -3905,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "gravecord"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

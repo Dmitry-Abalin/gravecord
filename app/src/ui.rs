@@ -82,6 +82,7 @@ mod channel_status;
 mod chat_notices;
 mod chat_skeleton;
 mod checkpoint;
+mod checkpoint_data;
 mod clips;
 mod code_copy;
 mod command_feedback;
@@ -976,6 +977,9 @@ pub struct Root {
     guild_guide_scroll: gpui::ScrollHandle,
     rail_scroll: gpui::ScrollHandle,
     sidebar_scroll: sidebar_scroll::SidebarScrollbar,
+    /// Channel id to scroll into view in the left channel list on the next sidebar render (e.g. clicking the active
+    /// voice channel name in the bottom-left Voice Connected panel).
+    pending_sidebar_scroll_channel: std::cell::Cell<Option<Id>>,
     dm_scroll: sidebar_scroll::SidebarScrollbar,
     /// The full-window Server Boost page (`boost_page.rs`).
     boost_page: Option<boost_page::BoostPage>,
@@ -1314,8 +1318,10 @@ pub struct Root {
     conjure_workspace: Option<conjure_workspace::ConjureWorkspaceState>,
     /// Server-driven Nitro Announcement Modal Variant 1 (module 962263).
     premium_announcement_modal: Option<premium_announcement_modal::PremiumAnnouncementModalState>,
-    /// Checkpoint 2026 full-screen interactive overlay (module 925433).
+    /// Checkpoint 2026 full-screen interactive overlay (module 925433 / 103254).
     checkpoint_2026: Option<checkpoint::CheckpointState>,
+    /// Avatar relaunch coachmark (`BUILD_A_BEAR_RELAUNCH_COACHMARK = 913`) shown after closing Checkpoint.
+    checkpoint_relaunch_coachmark: bool,
     /// Game Server Created / Updated celebratory success modal (module 978084).
     game_server_success_modal: Option<shop::game_server_success::GameServerSuccessModal>,
     /// Stream Privacy Code modal (module 773262, DAVE MLS stream epoch authenticator).
@@ -1777,6 +1783,8 @@ pub struct Root {
     /// Friend currently followed by FollowVoiceUser.
     followed_voice_user: Option<crate::plugins::follow_voice_user::FollowedTarget>,
     pub ready: bool,
+    /// Bounded automatic retry count per channel after `Update::MessagesFailed`.
+    messages_retry_attempts: HashMap<Id, u8>,
     hydrated_from_cache: bool,
     /// Members the start cache brought (server, user): asked for again once the gateway is up, so none stays as the
     /// last run knew it.
@@ -1877,6 +1885,7 @@ impl Root {
         })
         .detach();
         let persisted_full_view = voice_view::PersistedFullView::load();
+        let (self_mute, self_deaf) = local_audio::load_self_voice();
         Self {
             stores: {
                 let mut stores = Stores::default();
@@ -1927,6 +1936,7 @@ impl Root {
             guild_guide_scroll: gpui::ScrollHandle::new(),
             rail_scroll: gpui::ScrollHandle::new(),
             sidebar_scroll: Default::default(),
+            pending_sidebar_scroll_channel: std::cell::Cell::new(None),
             dm_scroll: sidebar_scroll::SidebarScrollbar::with_handle(home::home_sidebar_scroll()),
             boost_page: None,
             boost_apply: None,
@@ -2133,6 +2143,7 @@ impl Root {
             conjure_workspace: None,
             premium_announcement_modal: None,
             checkpoint_2026: None,
+            checkpoint_relaunch_coachmark: false,
             game_server_success_modal: None,
             stream_privacy_code_modal: None,
             quest_bar_bounty: None,
@@ -2394,8 +2405,8 @@ impl Root {
             modifier_record_tap: None,
             raw_modifiers: settings::RawModifierTrack::default(),
             ptt_down: false,
-            self_mute: false,
-            self_deaf: false,
+            self_mute,
+            self_deaf,
             vad: vad_permission::VadState::default(),
             speaking: HashSet::new(),
             texts: HashMap::new(),
@@ -2446,6 +2457,7 @@ impl Root {
             copied_file_attachment: None,
             followed_voice_user: None,
             ready: false,
+            messages_retry_attempts: HashMap::new(),
             hydrated_from_cache: false,
             start_members: Vec::new(),
             start_member_list: None,
@@ -3039,6 +3051,9 @@ impl Root {
                 ) {
                     self.call_timer_observe(cx);
                 }
+                if matches!(name.as_str(), "READY" | "STATE_UPDATE") {
+                    self.prefetch_checkpoint_coachmark(cx);
+                }
                 self.official_messages.dispatch(&name, &data);
                 self.birthday_dispatch(&name, &data);
                 self.tutorial_tips.dispatch(&name, &data);
@@ -3471,6 +3486,7 @@ impl Root {
                 let hooked = self.plugins_loaded_page(channel, true, false, &page);
                 let for_open = Some(channel) == self.channel;
                 let anchor = for_open.then(|| self.scroll_anchor()).flatten();
+                self.messages_retry_attempts.remove(&channel);
                 self.stores.load_messages_since(
                     channel,
                     hooked.as_ref().unwrap_or(&page),
@@ -3501,13 +3517,18 @@ impl Root {
                 }
                 self.kb_sync_hooks();
             }
-            Update::MessagesLoaded { spec, page } => self.window_loaded(spec, page, cx),
+            Update::MessagesLoaded { spec, page } => {
+                self.messages_retry_attempts.remove(&spec.channel);
+                self.window_loaded(spec, page, cx);
+            }
             Update::MessagesFailed { channel } => {
                 self.stores.messages_failed(channel);
                 // The open channel's first page failed: the first content is as in as it will get, so the
                 // connecting screen ends (`splash_check` runs after every update).
                 if Some(channel) == self.channel {
                     self.ready = true;
+                    regions::wake_kinds(cx, &[regions::Kind::Messages]);
+                    self.schedule_messages_retry(channel, cx);
                 }
                 cx.notify();
             }
@@ -3837,6 +3858,9 @@ impl Root {
                     return;
                 }
                 if self.handle_game_gift_redeem_response(&key, &body, cx) {
+                    return;
+                }
+                if self.handle_checkpoint_response(&key, &body, cx) {
                     return;
                 }
                 if key == billing_address::BILLING_INVOICE_KEY {
@@ -7122,6 +7146,132 @@ impl Root {
         )
     }
 
+    /// Schedules a bounded automatic retry (`2s`, `5s`, `12s`) when loading the currently open channel's first page
+    /// fails, so transient network/TLS hiccups recover without stranding the chat on a blank pane.
+    fn schedule_messages_retry(&mut self, channel: Id, cx: &mut Context<Self>) {
+        if cfg!(test) || crate::storage::is_capture_run() {
+            return;
+        }
+        if self
+            .stores
+            .messages
+            .get(&channel)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return;
+        }
+        const DELAYS_SECS: [u64; 3] = [2, 5, 12];
+        let attempt = self.messages_retry_attempts.entry(channel).or_insert(0);
+        let Some(&delay_secs) = DELAYS_SECS.get(usize::from(*attempt)) else {
+            return;
+        };
+        *attempt = attempt.saturating_add(1);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(delay_secs))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.channel != Some(channel) {
+                    return;
+                }
+                let still_empty = this
+                    .stores
+                    .messages
+                    .get(&channel)
+                    .is_none_or(Vec::is_empty);
+                let still_failed = this
+                    .stores
+                    .windows
+                    .get(&channel)
+                    .is_some_and(|window| window.error && !window.loading_more);
+                if still_empty && still_failed {
+                    this.begin_messages_retry(channel, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn begin_messages_retry(&mut self, channel: Id, cx: &mut Context<Self>) {
+        let window = self.stores.windows.entry(channel).or_default();
+        window.error = false;
+        window.loading_more = true;
+        let _ = self.requests.send(Request::LoadMessages { channel });
+        regions::wake_kinds(cx, &[regions::Kind::Messages]);
+        cx.notify();
+    }
+
+    /// Manual "Try again" action from the message load error state.
+    pub(super) fn retry_load_messages(&mut self, channel: Id, cx: &mut Context<Self>) {
+        self.messages_retry_attempts.remove(&channel);
+        self.begin_messages_retry(channel, cx);
+    }
+
+    /// Centered load-error state with a Retry button shown when a channel's initial message page failed and no
+    /// messages are loaded, so the message pane never stays an unrecoverable blank area.
+    pub(super) fn messages_load_error(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let channel = self.channel?;
+        let window = self.stores.windows.get(&channel)?;
+        if !window.error || window.loading_more {
+            return None;
+        }
+        if self
+            .stores
+            .messages
+            .get(&channel)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return None;
+        }
+        Some(
+            div()
+                .parity("messages-load-error")
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .px(px(24.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(color("--text-default"))
+                        .child(dc_intl::t("1zUvlw")),
+                )
+                .child(
+                    div()
+                        .id(gpui::SharedString::from(format!(
+                            "messages-load-retry-{channel}"
+                        )))
+                        .h(px(36.))
+                        .px(px(16.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(color("--control-secondary-border-default"))
+                        .bg(color("--control-secondary-background-default"))
+                        .hover(|style| style.bg(color("--control-secondary-background-hover")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(14.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--control-secondary-text-default"))
+                        .child(dc_intl::t("hxmQ/e"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.retry_load_messages(channel, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn rebuild_rows(&mut self) {
         self.rebuild_rows_invalidating(None);
     }
@@ -8988,6 +9138,7 @@ impl Root {
                 .children(self.server_search_button(cx))
                 .children(self.ghosted_rail_indicator(cx))
                 .children(self.favorites_tile(cx))
+                .children(self.checkpoint_rail_tile(cx))
                 .children(self.unread_dm_rail(cx))
                 .child(
                     div()
@@ -9824,6 +9975,8 @@ impl Root {
             top_content_height -= SECTION_DIVIDER_HEIGHT;
         }
         let mut sidebar_items: Vec<(f32, f32, bool, bool)> = Vec::new();
+        let pending_scroll = self.pending_sidebar_scroll_channel.get();
+        let mut pending_scroll_span: Option<(f32, f32)> = None;
         self.tutorial_sidebar_begin();
         let rows: Vec<AnyElement> = guild
             .map(|guild| {
@@ -9914,6 +10067,9 @@ impl Root {
                         if unread || mentions > 0 {
                             sidebar_items.push((y, y + h, unread, mentions > 0));
                         }
+                        if pending_scroll == Some(row.id) {
+                            pending_scroll_span = Some((y, y + h));
+                        }
                         y += h;
                     }
                     if row.kind == ChannelKind::Text || row.is_forum() {
@@ -9977,6 +10133,23 @@ impl Root {
             .unwrap_or_default();
         let view_h = f32::from(self.sidebar_scroll.handle.bounds().size.height);
         let max_scroll = f32::from(self.sidebar_scroll.handle.max_offset().y);
+        if view_h > 1. {
+            if let Some((row_top, row_bottom)) = pending_scroll_span {
+                self.pending_sidebar_scroll_channel.set(None);
+                if let Some(target_y) = voice_panel::sidebar_channel_scroll_target(
+                    row_top,
+                    row_bottom,
+                    raw_scroll_y,
+                    view_h,
+                ) {
+                    self.sidebar_scroll
+                        .handle
+                        .set_offset(gpui::point(px(0.), px(-target_y)));
+                }
+            } else if pending_scroll.is_some() {
+                self.pending_sidebar_scroll_channel.set(None);
+            }
+        }
         let (top_bar, bottom_bar) = if view_h > 1. && max_scroll > 0.5 {
             let scroll_y = raw_scroll_y.clamp(0., max_scroll);
             let mut top_mentions = false;
@@ -18411,6 +18584,19 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
+                // Topmost link/download confirmation dialogs ("Leaving Discord", "Dangerous Website Ahead",
+                // "Potential Dangerous Download") sit above profiles, popouts, settings, and shop modals,
+                // so Escape must close them first before dismissing anything underneath.
+                if keys.key == "escape" && this.leaving.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.key == "escape" && this.graphic_dialog_escape() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if keys.key == "escape" && this.incoming_escape(cx) {
                     cx.stop_propagation();
                     return;
@@ -20120,7 +20306,7 @@ impl Render for Root {
             .children(self.remediation_modal(cx))
             .children(self.report_modal(cx))
             .children(self.custom_reminder_modal(cx))
-            .children(self.interaction_modal(cx))
+            .children(self.interaction_modal(window, cx))
             .children(self.interaction_iframe_modal(window, cx))
             .children(self.status_popout_layer(window, cx))
             .children(self.custom_status_modal(cx))
@@ -20206,6 +20392,8 @@ impl Render for Root {
             .children(self.powerup_coachmark_layer(cx))
             .children(self.safety_flows_modal_layer(cx))
             .children(self.conjure_workspace_layer(cx))
+            .children(self.checkpoint_coachmark_layer(cx))
+            .children(self.checkpoint_relaunch_coachmark_layer(cx))
             .children(self.checkpoint_2026_layer(cx))
             .children(self.game_server_success_modal_layer(cx))
             .children(self.spotify_premium_layer(cx))

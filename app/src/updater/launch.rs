@@ -21,9 +21,9 @@
 //! the app starts again still at the old version, the update is left to the title bar's button.
 
 use super::{
-    Asset, CHECK_REQUESTS, Channel, Manifest, Policy, READY, Ready, Source, State, Version,
-    build_client, configured_feed, decode_hash, final_name, install_staged, is_offer, refresh,
-    set_state, verify_file, verify_signed,
+    Asset, CHECK_REQUESTS, Channel, Check, Manifest, Policy, READY, Ready, Source, State, Version,
+    build_client, check_offer, configured_feed, decode_hash, final_name, install_staged, is_offer,
+    is_update, refresh, set_state, verify_file, verify_signed,
 };
 use anyhow::{Context, Result};
 use reqwest::Url;
@@ -588,6 +588,74 @@ pub enum Start {
     },
 }
 
+/// How long a launch with a staged setup waits to check whether an even newer build has already been published.
+/// Fast enough to stay invisible on healthy connections while letting offline launches install the staged build
+/// immediately.
+const STAGED_FRESHNESS_DEADLINE: Duration = Duration::from_millis(1500);
+
+/// Checks whether the feed already advertises a build strictly newer than the staged setup on disk, bounded by
+/// `deadline`. Returning `true` lets launch download and install the latest build directly instead of installing
+/// a stale nightly only to restart a second time immediately afterwards.
+pub(super) async fn staged_superseded_with(
+    dir: &Path,
+    current: &Version,
+    channel: Channel,
+    client: &reqwest::Client,
+    feed: &Url,
+    policy: Policy,
+    deadline: Duration,
+) -> bool {
+    let Some(record) = read_json::<StagedRecord>(&dir.join(STAGED_RECORD)) else {
+        return false;
+    };
+    let Ok(staged_version) = Version::parse(&record.version) else {
+        return false;
+    };
+    if record.channel != channel.key() {
+        return false;
+    }
+    let attempt: Option<AttemptRecord> = read_json(&dir.join(ATTEMPT_RECORD));
+    let accept = |offered: &Version| {
+        is_update(&staged_version, offered) && !attempted(attempt.as_ref(), current, offered)
+    };
+    let Ok(Ok(Check::Available(manifest))) = tokio::time::timeout(
+        deadline,
+        check_offer(client, feed, policy, Asset::Setup, &accept),
+    )
+    .await
+    else {
+        return false;
+    };
+    if channel == Channel::Stable && manifest.prerelease {
+        return false;
+    }
+    tracing::info!(
+        staged = %staged_version,
+        newer = %manifest.version,
+        "launch update: a newer build is already published; downloading it instead of installing the stale staged setup"
+    );
+    true
+}
+
+async fn staged_superseded_by_feed(dir: &Path, current: &Version, channel: Channel) -> bool {
+    let Ok(feed) = configured_feed() else {
+        return false;
+    };
+    let Ok(client) = build_client(&feed, Policy::STRICT) else {
+        return false;
+    };
+    staged_superseded_with(
+        dir,
+        current,
+        channel,
+        &client,
+        &feed,
+        Policy::STRICT,
+        STAGED_FRESHNESS_DEADLINE,
+    )
+    .await
+}
+
 /// Cheap metadata-only check: whether `staged.json` points to an installable update so interactive
 /// launches can show the updater splash immediately while verifying SHA-256 and spawning `dc-setup`
 /// on the background thread (instead of blocking silently before any window exists).
@@ -658,40 +726,47 @@ pub fn begin(started: Instant, primary: bool, carried: Carried) -> Start {
     let spawned = std::thread::Builder::new()
         .name("launch-update".into())
         .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
             if staged_hint && !hidden {
-                let run_bg = |path: &Path, args: &[OsString]| {
-                    super::spawn_detached_launch(path, args, false, inactive)
-                };
-                let env = Env {
-                    dir: &dir,
-                    install_dir: &install_dir,
-                    public_key: &crate::release_key::PUBLIC_KEY,
-                    current: &current,
-                    channel,
-                    carried: &carried,
-                    run: &run_bg,
-                };
-                match staged_step(&env) {
-                    StagedOutcome::Installed => {
-                        tracing::info!(
-                            "launch update: staged setup started; holding splash for handover"
-                        );
-                        thread_progress.set(Phase::Handover);
-                        return;
-                    }
-                    StagedOutcome::Kept(ready) => {
-                        stage_for_button(&dir, *ready, channel);
-                        thread_progress.advance(Phase::Checking);
-                    }
-                    StagedOutcome::Nothing => {
-                        thread_progress.advance(Phase::Checking);
+                let superseded = runtime.as_ref().ok().is_some_and(|rt| {
+                    rt.block_on(staged_superseded_by_feed(&dir, &current, channel))
+                });
+                if superseded {
+                    thread_progress.advance(Phase::Checking);
+                } else {
+                    let run_bg = |path: &Path, args: &[OsString]| {
+                        super::spawn_detached_launch(path, args, false, inactive)
+                    };
+                    let env = Env {
+                        dir: &dir,
+                        install_dir: &install_dir,
+                        public_key: &crate::release_key::PUBLIC_KEY,
+                        current: &current,
+                        channel,
+                        carried: &carried,
+                        run: &run_bg,
+                    };
+                    match staged_step(&env) {
+                        StagedOutcome::Installed => {
+                            tracing::info!(
+                                "launch update: staged setup started; holding splash for handover"
+                            );
+                            thread_progress.set(Phase::Handover);
+                            return;
+                        }
+                        StagedOutcome::Kept(ready) => {
+                            stage_for_button(&dir, *ready, channel);
+                            thread_progress.advance(Phase::Checking);
+                        }
+                        StagedOutcome::Nothing => {
+                            thread_progress.advance(Phase::Checking);
+                        }
                     }
                 }
             }
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
+            let Ok(runtime) = runtime else {
                 thread_progress.set(Phase::Start);
                 return;
             };

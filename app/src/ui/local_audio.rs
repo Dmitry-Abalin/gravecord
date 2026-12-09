@@ -31,6 +31,43 @@ const VOLUME_DEBOUNCE: Duration = Duration::from_secs(2);
 /// A person's mix as the menus read it: a volume factor (1.0 is 100%) and the local mute.
 pub(super) type Mix = HashMap<Id, (f32, bool)>;
 
+/// The stored `mute` and `deaf` flags of `MediaEngineStore`'s `default` context (module 754712 `e5()`).
+pub(super) fn self_voice_from(store: &Value) -> (bool, bool) {
+    let context = &store[DEFAULT_CONTEXT];
+    let mute = context["mute"].as_bool().unwrap_or(false);
+    let deaf = context["deaf"].as_bool().unwrap_or(false);
+    (mute, deaf)
+}
+
+/// `store` with `default.mute` and `default.deaf` updated, keeping every other key of `MediaEngineStore`.
+pub(super) fn with_self_voice(store: Value, mute: bool, deaf: bool) -> Value {
+    let mut store = match store {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    let context = store.entry(DEFAULT_CONTEXT).or_insert_with(|| json!({}));
+    if !context.is_object() {
+        *context = json!({});
+    }
+    let context = context.as_object_mut().expect("an object");
+    context.insert("mute".to_owned(), json!(mute));
+    context.insert("deaf".to_owned(), json!(deaf));
+    Value::Object(store)
+}
+
+/// Restores `(self_mute, self_deaf)` from `MediaEngineStore` in local storage.
+pub(super) fn load_self_voice() -> (bool, bool) {
+    storage::get(STORE)
+        .as_ref()
+        .map_or((false, false), self_voice_from)
+}
+
+/// Persists `(self_mute, self_deaf)` into `MediaEngineStore.default`, preserving local volumes/mutes.
+pub(super) fn save_self_voice(mute: bool, deaf: bool) {
+    let current = storage::get(STORE).unwrap_or_else(|| json!({}));
+    storage::set(STORE, with_self_voice(current, mute, deaf));
+}
+
 /// The stored `localVolumes` and `localMutes` of the `default` context, as factors and mutes.
 pub(super) fn mix_from(store: &Value) -> Mix {
     let context = &store[DEFAULT_CONTEXT];
@@ -634,5 +671,23 @@ mod tests {
             soundboard_muted_in(&account(&[(7, 100., false, true), (8, 50., false, false)])),
             [7].into_iter().collect()
         );
+    }
+
+    #[test]
+    fn self_mute_and_deaf_roundtrip_and_preserve_local_mix() {
+        assert_eq!(self_voice_from(&json!({})), (false, false));
+
+        let with_mix = with_person(json!({}), 42, 0.5, true);
+        let with_self = with_self_voice(with_mix, true, false);
+        assert_eq!(self_voice_from(&with_self), (true, false));
+        assert_eq!(mix_from(&with_self).get(&42), Some(&(0.5, true)));
+
+        let updated = with_self_voice(with_self, false, true);
+        assert_eq!(self_voice_from(&updated), (false, true));
+        assert_eq!(mix_from(&updated).get(&42), Some(&(0.5, true)));
+
+        let after_person = with_person(updated, 42, 1.0, false);
+        assert_eq!(self_voice_from(&after_person), (false, true));
+        assert!(mix_from(&after_person).is_empty());
     }
 }

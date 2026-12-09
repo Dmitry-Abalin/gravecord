@@ -692,6 +692,7 @@ impl Root {
     /// `before`/after: (effectively muted, deafened). Deafen and undeafen always sound; mute and unmute only inside a
     /// call (`inVoiceChannel` in `Sa`).
     fn after_voice_toggle(&mut self, before: (bool, bool), cx: &mut Context<Self>) {
+        super::local_audio::save_self_voice(self.self_mute, self.self_deaf);
         // Deafened, nothing the soundboard plays is heard.
         if self.self_deaf {
             self.soundboard_stop();

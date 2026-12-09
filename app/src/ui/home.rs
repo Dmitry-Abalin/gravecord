@@ -736,10 +736,17 @@ impl Root {
                                     (!system)
                                         .then(|| {
                                             // Module 181254 draws module 342312's `ActivityStatus` here
-                                            // (BetterActivities).
+                                            // (BetterActivities). While the recipient is actively in a DM call,
+                                            // keep the live call status (`In a call` / screen share) visible even
+                                            // when `MessagePeek` is enabled.
+                                            let in_call = self.voice_activity(recipient.id, None)
+                                                == Some(super::presence::VoiceStatus::Call);
                                             let presence = self.activity_status_line(
                                                 &recipient, None, 16., look.text, "dm", cx,
                                             );
+                                            if in_call && presence.is_some() {
+                                                return presence;
+                                            }
                                             match self.message_peek(
                                                 channel,
                                                 Some(&recipient),
