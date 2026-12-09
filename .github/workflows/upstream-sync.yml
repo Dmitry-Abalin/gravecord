@@ -61,7 +61,7 @@ jobs:
             echo "$TARGET" > .upstream-version
             git add .upstream-version
             git commit -m "chore: sync upstream $TARGET"
-            RELEASE_TAG="${TARGET}-proxy"
+            RELEASE_TAG="${TARGET}.1"
             git tag -f "$RELEASE_TAG"
             git push origin main
             git push origin "$RELEASE_TAG" --force

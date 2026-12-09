@@ -48,7 +48,7 @@ use tokio::sync::mpsc::UnboundedSender;
 /// latest release. `GRAVECORD_UPDATE_FEED` or the `update.feed` storage key replace the channel's feed.
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
-    "https://api.github.com/repos/LoreanXavier/gravecord/releases/latest";
+    "https://api.github.com/repos/Dmitry-Abalin/gravecord/releases/latest";
 /// The renderer checks again every hour (`HOUR` in module 578152).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// A release answer larger than this is not read (release notes and assets make it some kilobytes).
@@ -140,10 +140,10 @@ pub fn set_channel(channel: Channel) {
 
 // ---- versions ----
 
-/// `major.minor.patch` with an optional `-pre.release` part, compared as semantic versions are.
+/// `major.minor.patch[.revision]` with an optional `-pre.release` part, compared as semantic versions are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
-    core: [u64; 3],
+    core: [u64; 4],
     pre: Vec<String>,
 }
 
@@ -161,8 +161,10 @@ impl Version {
             None => (text, None),
         };
         let parts: Vec<&str> = core.split('.').collect();
-        let [major, minor, patch] = parts.as_slice() else {
-            bail!("version {text:?} is not major.minor.patch");
+        let (major, minor, patch, rev) = match parts.as_slice() {
+            [major, minor, patch] => (*major, *minor, *patch, None),
+            [major, minor, patch, rev] => (*major, *minor, *patch, Some(*rev)),
+            _ => bail!("version {text:?} is not major.minor.patch[.revision]"),
         };
         let number = |part: &str| -> Result<u64> {
             if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -183,7 +185,12 @@ impl Version {
             }
         };
         Ok(Self {
-            core: [number(major)?, number(minor)?, number(patch)?],
+            core: [
+                number(major)?,
+                number(minor)?,
+                number(patch)?,
+                rev.map(number).transpose()?.unwrap_or(0),
+            ],
             pre,
         })
     }
@@ -192,6 +199,9 @@ impl Version {
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}.{}", self.core[0], self.core[1], self.core[2])?;
+        if self.core[3] != 0 {
+            write!(f, ".{}", self.core[3])?;
+        }
         if !self.pre.is_empty() {
             write!(f, "-{}", self.pre.join("."))?;
         }

@@ -48,6 +48,47 @@ pub(crate) fn app_version(repo: &Path) -> Result<String> {
         .context("no version in app/Cargo.toml")
 }
 
+/// Normalizes a release version override (e.g. `v0.5.3.1` -> `0.5.3.1`) and validates that it matches
+/// `major.minor.patch[.revision][-pre.release]`.
+fn normalize_release_version(raw: &str) -> Result<String> {
+    let text = raw.trim();
+    let text = text.strip_prefix('v').unwrap_or(text);
+    let (core, pre) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(3..=4).contains(&parts.len()) {
+        bail!("version {text:?} is not major.minor.patch[.revision]");
+    }
+    for part in &parts {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            bail!("version {text:?} has a part that is not a number");
+        }
+        let _: u64 = part.parse().context("version number out of range")?;
+    }
+    if let Some(pre) = pre {
+        let identifiers: Vec<&str> = pre.split('.').collect();
+        if identifiers
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        {
+            bail!("version {text:?} has a bad pre-release part");
+        }
+    }
+    Ok(text.to_owned())
+}
+
+fn is_four_part_version(version: &str) -> bool {
+    version
+        .split('-')
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .count()
+        == 4
+}
+
 /// The branches a release may be packaged from: HEAD must be one of their commits.
 const RELEASE_BRANCHES: &[&str] = &["integration", "main"];
 
@@ -175,18 +216,23 @@ pub fn check(repo: &Path) -> Result<()> {
     }
 }
 
-/// `cargo xtask package [--channel nightly] [--allow-dirty] [--portable-zip]`, or `cargo xtask package
-/// --check-update <setup>`.
+/// `cargo xtask package [--channel nightly] [--version <ver>] [--allow-dirty] [--portable-zip]`, or
+/// `cargo xtask package --check-update <setup>`.
 pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     let mut nightly = false;
     let mut allow_dirty = false;
     let mut zip = false;
+    let mut version_override: Option<&str> = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match *arg {
             "--channel" => match rest.next() {
                 Some(&"nightly") => nightly = true,
                 other => bail!("unknown channel {other:?}: only nightly"),
+            },
+            "--version" => match rest.next() {
+                Some(ver) => version_override = Some(*ver),
+                None => bail!("--version requires a version (e.g. 0.5.3.1)"),
             },
             "--allow-dirty" => allow_dirty = true,
             "--portable-zip" => zip = true,
@@ -195,12 +241,12 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
                 _ => bail!("cargo xtask package --check-update <setup>"),
             },
             other => bail!(
-                "unknown argument {other}: cargo xtask package [--check | --channel nightly | --allow-dirty | \
-                 --portable-zip | --check-update <setup>]"
+                "unknown argument {other}: cargo xtask package [--check | --channel nightly | --version <ver> | \
+                 --allow-dirty | --portable-zip | --check-update <setup>]"
             ),
         }
     }
-    run(repo, nightly, allow_dirty, zip)
+    run(repo, nightly, allow_dirty, zip, version_override)
 }
 
 /// The public key the app is built with, read from `app/src/release_key.rs`.
@@ -265,10 +311,10 @@ pub fn check_update(repo: &Path, setup: &Path) -> Result<()> {
     let bytes = std::fs::read(setup)?;
     let version = signed_version(&bytes)?;
     let key = committed_public_key(repo)?;
-    if authenticode_signed(&bytes) {
+    if authenticode_signed(&bytes) || is_four_part_version(&version) {
         verify_through_signature(&bytes, &version, &key)?;
         println!(
-            "{}: Authenticode-signed; the manifest verifies through the signature as version {version}; 0.3.1 and later accept it, 0.3.0 copies update to an unsigned release first",
+            "{}: the manifest verifies through the signature as version {version}",
             setup.display()
         );
         return Ok(());
@@ -282,20 +328,28 @@ pub fn check_update(repo: &Path, setup: &Path) -> Result<()> {
 }
 
 /// What the build is told about itself: a tester (nightly) build names its channel and its stamped version, which the
-/// app reads at compile time (`app/src/updater.rs`); a stable build has neither, so a nightly setting never leaks
-/// into it from the shell. Every package build is told its commit and whether it is dirty (`app/build.rs`).
-fn build(repo: &Path, nightly: Option<&str>, commit: &str, dirty: bool) -> Result<()> {
+/// app reads at compile time (`app/src/updater.rs`); a release build with an explicit `--version` (e.g. `0.5.3.1`)
+/// stamps `GRAVECORD_BUILD_VERSION` without enabling the nightly channel. Every package build is told its commit and
+/// whether it is dirty (`app/build.rs`).
+fn build(
+    repo: &Path,
+    nightly: bool,
+    stamped_version: Option<&str>,
+    commit: &str,
+    dirty: bool,
+) -> Result<()> {
     let mut command = Command::new("cargo");
     command
         .env("GRAVECORD_BUILD_COMMIT", commit)
         .env("GRAVECORD_BUILD_DIRTY", if dirty { "1" } else { "0" });
-    match nightly {
-        Some(version) => command
-            .env("GRAVECORD_CHANNEL", "nightly")
-            .env("GRAVECORD_BUILD_VERSION", version),
-        None => command
-            .env_remove("GRAVECORD_CHANNEL")
-            .env_remove("GRAVECORD_BUILD_VERSION"),
+    if nightly {
+        command.env("GRAVECORD_CHANNEL", "nightly");
+    } else {
+        command.env_remove("GRAVECORD_CHANNEL");
+    }
+    match stamped_version {
+        Some(version) => command.env("GRAVECORD_BUILD_VERSION", version),
+        None => command.env_remove("GRAVECORD_BUILD_VERSION"),
     };
     let status = command
         .current_dir(repo)
@@ -534,7 +588,16 @@ fn nightly_stamp(since_epoch: u64) -> String {
 /// `cargo xtask package` (stable) or `cargo xtask package --channel nightly` (a tester build: version
 /// `<app version>-nightly.<UTC stamp>`, written to `gravecord-dist/nightly`). Publishing the nightly is copying its
 /// `gravecord-setup.exe` and `update.json` to the `nightly` release of the update repository.
-pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<()> {
+pub fn run(
+    repo: &Path,
+    nightly: bool,
+    allow_dirty: bool,
+    zip: bool,
+    version_override: Option<&str>,
+) -> Result<()> {
+    if nightly && version_override.is_some() {
+        bail!("--version cannot be combined with --channel nightly");
+    }
     // Before anything writes into the tree (the key source below): the tree must be the commit it says it is.
     let source = read_source(repo)?;
     let skip_build = std::env::var_os("GRAVECORD_PACKAGE_SKIP_BUILD").is_some();
@@ -548,8 +611,15 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
     let base = app_version(repo)?;
     let version = if nightly {
         nightly_version(&base)?
+    } else if let Some(raw) = version_override {
+        normalize_release_version(raw)?
+    } else if let Some(raw) = std::env::var("GRAVECORD_RELEASE_VERSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        normalize_release_version(&raw)?
     } else {
-        base
+        base.clone()
     };
     let key = signing_key(&keys_dir()?)?;
     if ensure_key_source(repo, &key)? {
@@ -559,13 +629,9 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
         }
         dirty = true;
     }
+    let stamped_version = (nightly || version != base).then_some(version.as_str());
     if !skip_build {
-        build(
-            repo,
-            nightly.then_some(version.as_str()),
-            &source.commit,
-            dirty,
-        )?;
+        build(repo, nightly, stamped_version, &source.commit, dirty)?;
     }
     let release = repo.join(TARGET_DIR).join("release");
     let app_exe = release.join("gravecord.exe");
@@ -595,14 +661,19 @@ pub fn run(repo: &Path, nightly: bool, allow_dirty: bool, zip: bool) -> Result<(
         &key,
     )?;
     let setup = dist.join("gravecord-setup.exe");
-    // Installed 0.3.0 copies must accept it as an update before it replaces anything.
-    let candidate = setup.with_extension("exe.check");
-    std::fs::write(&candidate, &image)
-        .with_context(|| format!("could not write {}", candidate.display()))?;
-    let accepted =
-        crate::legacy_v0_3_0::check(&candidate, &version, key.verifying_key().as_bytes());
-    let _ = std::fs::remove_file(&candidate);
-    accepted.context("the setup would not pass the update check of installed 0.3.0 copies")?;
+    if is_four_part_version(&version) {
+        verify_through_signature(&image, &version, key.verifying_key().as_bytes())
+            .context("the 4-part setup failed manifest verification")?;
+    } else {
+        // Installed 0.3.0 copies must accept 3-part versions as an update before it replaces anything.
+        let candidate = setup.with_extension("exe.check");
+        std::fs::write(&candidate, &image)
+            .with_context(|| format!("could not write {}", candidate.display()))?;
+        let accepted =
+            crate::legacy_v0_3_0::check(&candidate, &version, key.verifying_key().as_bytes());
+        let _ = std::fs::remove_file(&candidate);
+        accepted.context("the setup would not pass the update check of installed 0.3.0 copies")?;
+    }
     write_replacing(&setup, &image)
         .with_context(|| format!("could not write {}", setup.display()))?;
     println!(
@@ -745,8 +816,45 @@ mod tests {
         let repo = Path::new("does-not-matter");
         assert!(run_args(repo, &["--channel", "beta"]).is_err());
         assert!(run_args(repo, &["--release"]).is_err());
+        assert!(run_args(repo, &["--version"]).is_err());
         assert!(run_args(repo, &["--check-update"]).is_err());
         assert!(run_args(repo, &["--check-update", "a.exe", "b.exe"]).is_err());
+    }
+
+    #[test]
+    fn release_version_overrides_normalize_and_validate() {
+        assert_eq!(normalize_release_version("v0.5.3.1").unwrap(), "0.5.3.1");
+        assert_eq!(normalize_release_version(" 0.5.3 ").unwrap(), "0.5.3");
+        assert_eq!(
+            normalize_release_version("0.5.3-rc.1").unwrap(),
+            "0.5.3-rc.1"
+        );
+        for bad in ["", "0.5", "0.5.3.1.2", "main", "0.5.3-"] {
+            assert!(
+                normalize_release_version(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(is_four_part_version("0.5.3.1"));
+        assert!(!is_four_part_version("0.5.3"));
+    }
+
+    #[test]
+    fn four_part_setup_verifies_through_signature() {
+        let base = scratch("fourpart");
+        let key = signing_key(&base.join("keys")).unwrap();
+        let (exe, assets) = source(&base, "0.5.3.1");
+        let archive = Archive {
+            version: "0.5.3.1".into(),
+            entries: payload::collect(&exe, &assets).unwrap(),
+        };
+        let stub = dc_release::authenticode::test_image(4096 + 3);
+        let image = payload::append(&stub, &archive).unwrap();
+        let signed = sign(&image, "0.5.3.1", "stable", &key).unwrap();
+        let public = key.verifying_key().to_bytes();
+        verify_through_signature(&signed, "0.5.3.1", &public).unwrap();
+        assert_eq!(signed_version(&signed).unwrap(), "0.5.3.1");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A setup made the way `run` makes it (payload behind the stub, then the signed manifest) passes the update check

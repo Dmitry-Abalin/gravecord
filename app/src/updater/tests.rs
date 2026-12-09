@@ -101,6 +101,14 @@ fn versions_compare_as_semantic_versions() {
     assert_eq!(version("v1.2.3"), version("1.2.3"));
     assert_eq!(version("1.2.3").to_string(), "1.2.3");
     assert_eq!(version("1.2.3-beta.1").to_string(), "1.2.3-beta.1");
+    assert!(version("0.5.3.1") > version("0.5.3"));
+    assert!(version("0.5.3.2") > version("0.5.3.1"));
+    assert!(version("0.5.3.10") > version("0.5.3.2"));
+    assert!(version("0.5.4") > version("0.5.3.99"));
+    assert_eq!(version("v0.5.3.1"), version("0.5.3.1"));
+    assert_eq!(version("0.5.3.1").to_string(), "0.5.3.1");
+    assert_eq!(version("0.5.3.0"), version("0.5.3"));
+    assert_eq!(version("0.5.3.0").to_string(), "0.5.3");
 }
 
 #[test]
@@ -109,7 +117,8 @@ fn malformed_versions_are_rejected() {
         "",
         "1",
         "1.2",
-        "1.2.3.4",
+        "1.2.3.4.5",
+        "1.2.3.",
         "a.b.c",
         "1.2.x",
         "1.2.3-",
@@ -128,6 +137,9 @@ fn only_a_newer_version_is_an_update_and_a_downgrade_is_refused() {
     assert!(!is_update(&current, &version("0.2.0")));
     assert!(!is_update(&current, &version("0.1.9")));
     assert!(!is_update(&current, &version("0.2.0-rc.1")));
+    assert!(is_update(&version("0.5.3"), &version("0.5.3.1")));
+    assert!(is_update(&version("0.5.3.1"), &version("0.5.3.2")));
+    assert!(!is_update(&version("0.5.3.1"), &version("0.5.3")));
 }
 
 #[test]
@@ -882,17 +894,17 @@ fn nightly_builds_update_in_order_and_channels_do_not_cross_by_themselves() {
 
 #[test]
 fn each_channel_has_a_feed_on_github_and_its_downloads_are_allowed() {
-    let repository = "https://github.com/LoreanXavier/gravecord";
+    let repository = "https://github.com/Dmitry-Abalin/gravecord";
     assert_eq!(Channel::Stable.feed(repository), DEFAULT_FEED);
     let nightly = Channel::Nightly.feed(&format!("{repository}/"));
     assert_eq!(
         nightly,
-        "https://api.github.com/repos/LoreanXavier/gravecord/releases/tags/nightly"
+        "https://api.github.com/repos/Dmitry-Abalin/gravecord/releases/tags/nightly"
     );
     let feed = Policy::STRICT.feed_url(&nightly).unwrap();
     let go = |to: &str| redirect_allowed(&feed, &Url::parse(to).unwrap(), Policy::STRICT);
     assert!(go(
-        "https://github.com/LoreanXavier/gravecord/releases/download/nightly/gravecord-setup.exe"
+        "https://github.com/Dmitry-Abalin/gravecord/releases/download/nightly/gravecord-setup.exe"
     ));
     assert!(go("https://release-assets.githubusercontent.com/x"));
     assert!(go("https://objects.githubusercontent.com/x"));

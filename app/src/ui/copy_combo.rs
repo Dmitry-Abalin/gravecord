@@ -134,7 +134,7 @@ pub fn build_version_copy_text() -> String {
 /// commit out, so the settings screens it is compared on stay the same from one commit to the next.
 pub fn host_version() -> String {
     host_version_of(
-        env!("CARGO_PKG_VERSION"),
+        option_env!("GRAVECORD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
         (!cfg!(feature = "capture")).then(crate::provenance::short),
     )
 }

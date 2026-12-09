@@ -18,12 +18,12 @@ pub struct Binary<'a> {
     pub version: &'a str,
 }
 
-/// The four numbers of `FILEVERSION`: major, minor and patch, then 0. A pre-release part is left out of the numbers
-/// (a nightly stamp does not fit in 16 bits) and shown in the version strings instead.
+/// The four numbers of `FILEVERSION`: major, minor, patch, and optional fork revision (0 when omitted). A pre-release
+/// part is left out of the numbers (a nightly stamp does not fit in 16 bits) and shown in the version strings instead.
 pub fn numeric(version: &str) -> [u16; 4] {
     let core = version.split(['-', '+']).next().unwrap_or_default();
     let mut out = [0u16; 4];
-    for (slot, part) in out.iter_mut().zip(core.split('.').take(3)) {
+    for (slot, part) in out.iter_mut().zip(core.split('.').take(4)) {
         *slot = part.parse().unwrap_or(0);
     }
     out
@@ -99,6 +99,7 @@ mod tests {
     fn versions_become_four_numbers() {
         assert_eq!(numeric("0.3.0"), [0, 3, 0, 0]);
         assert_eq!(numeric("1.22.333"), [1, 22, 333, 0]);
+        assert_eq!(numeric("0.5.3.1"), [0, 5, 3, 1]);
         assert_eq!(numeric("0.3.0-nightly.202611281200"), [0, 3, 0, 0]);
         assert_eq!(numeric("garbage"), [0, 0, 0, 0]);
     }

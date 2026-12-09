@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.5.3-proxy)"
+        description: "Release tag name (e.g. v0.5.3.1)"
         required: false
         type: string
 
@@ -88,7 +88,13 @@ jobs:
           GRAVECORD_UPDATE_REPOSITORY: https://github.com/${{ github.repository }}
         run: |
           git checkout -B main
-          cargo xtask package
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $releaseVersion = $tag.TrimStart('v')
+          if ($releaseVersion -match '^\d+\.\d+\.\d+(\.\d+)?(-[0-9A-Za-z.]+)?$') {
+            cargo xtask package --version $releaseVersion
+          } else {
+            cargo xtask package
+          }
           $dist = Join-Path (Split-Path $PWD -Parent) "gravecord-dist"
           $zipOut = Join-Path $PWD "gravecord-portable.zip"
           Compress-Archive -Path (Join-Path $dist "gravecord.exe"), (Join-Path $dist "app") -DestinationPath $zipOut -CompressionLevel Optimal
