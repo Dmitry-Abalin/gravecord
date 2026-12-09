@@ -25,7 +25,9 @@ const MAX_CSS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FONT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BG_BYTES: usize = 12 * 1024 * 1024;
 
-pub const BETTERDISCORD_STORE_URL: &str = "https://api.betterdiscord.app/v2/store/themes";
+pub const BETTERDISCORD_STORE_URL: &str = "https://api.betterdiscord.app/v3/store/themes";
+pub const GITHUB_STORE_URL: &str =
+    "https://api.github.com/search/repositories?q=topic:betterdiscord-theme&sort=stars&order=desc&per_page=30";
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HAS_BACKDROP: AtomicBool = AtomicBool::new(false);
@@ -43,6 +45,10 @@ pub struct ThemesConfig {
     pub quick_css_enabled: bool,
     #[serde(default)]
     pub quick_css: String,
+    #[serde(default)]
+    pub custom_backdrop_path: Option<String>,
+    #[serde(default)]
+    pub backdrop_darken_percent: Option<u8>,
 }
 
 fn default_true() -> bool {
@@ -54,7 +60,11 @@ impl ThemesConfig {
         self.enabled
             && (!self.enabled_files.is_empty()
                 || !self.online_urls.is_empty()
-                || (self.quick_css_enabled && !self.quick_css.trim().is_empty()))
+                || (self.quick_css_enabled && !self.quick_css.trim().is_empty())
+                || self
+                    .custom_backdrop_path
+                    .as_ref()
+                    .is_some_and(|p| !p.trim().is_empty()))
     }
 }
 
@@ -93,6 +103,13 @@ impl PendingFetch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreSource {
+    Curated,
+    BetterDiscord,
+    GitHub,
+}
+
 /// One installable theme in Settings -> Themes -> Store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreEntry {
@@ -102,9 +119,14 @@ pub struct StoreEntry {
     pub version: String,
     pub description: String,
     pub download_url: String,
+    pub preview_url: Option<String>,
+    pub repo: Option<String>,
+    pub default_branch: Option<String>,
     pub tags: Vec<String>,
     pub curated: bool,
+    pub source: StoreSource,
     pub downloads: u64,
+    pub stars: u64,
 }
 
 struct CompiledCache {
@@ -125,13 +147,20 @@ struct ThemeRuntime {
     local_themes: Vec<LocalTheme>,
     local_fingerprint: u64,
     compiled: Option<CompiledCache>,
+    preview_override: Option<String>,
     in_flight: HashSet<String>,
     failed_urls: HashMap<String, String>,
     registered_font_paths: HashSet<PathBuf>,
     backdrop_cache: Option<BackdropCache>,
+    thumb_cache: HashMap<String, Arc<RenderImage>>,
+    thumb_in_flight: HashSet<String>,
+    thumb_failed: HashSet<String>,
     store_remote: Vec<StoreEntry>,
     store_loading: bool,
     store_error: Option<String>,
+    github_remote: Vec<StoreEntry>,
+    github_loading: bool,
+    github_error: Option<String>,
 }
 
 impl Default for ThemeRuntime {
@@ -145,13 +174,20 @@ impl Default for ThemeRuntime {
             local_themes: Vec::new(),
             local_fingerprint: 0,
             compiled: None,
+            preview_override: None,
             in_flight: HashSet::new(),
             failed_urls: HashMap::new(),
             registered_font_paths: HashSet::new(),
             backdrop_cache: None,
+            thumb_cache: HashMap::new(),
+            thumb_in_flight: HashSet::new(),
+            thumb_failed: HashSet::new(),
             store_remote: Vec::new(),
             store_loading: false,
             store_error: None,
+            github_remote: Vec::new(),
+            github_loading: false,
+            github_error: None,
         }
     }
 }
@@ -202,6 +238,10 @@ fn cached_font_path(url: &str) -> Option<PathBuf> {
 
 fn cached_bg_path(url: &str) -> Option<PathBuf> {
     Some(cache_subdir("bg")?.join(format!("{}.img", url_hash(url))))
+}
+
+fn cached_thumb_path(url: &str) -> Option<PathBuf> {
+    Some(cache_subdir("thumbs")?.join(format!("{}.img", url_hash(url))))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -320,7 +360,7 @@ fn bump_generation_locked(rt: &mut ThemeRuntime) {
 }
 
 fn sync_flags_locked(rt: &ThemeRuntime) {
-    let active = rt.config.has_any_active();
+    let active = rt.preview_override.is_some() || rt.config.has_any_active();
     ACTIVE.store(active, Ordering::Relaxed);
     if !active {
         HAS_BACKDROP.store(false, Ordering::Relaxed);
@@ -427,6 +467,95 @@ pub fn set_quick_css(css: String) {
         persist_locked(&rt);
         bump_generation_locked(&mut rt);
     }
+}
+
+/// Copies a local image into the theme cache and sets it as the active custom wallpaper.
+pub fn set_custom_backdrop_from_file(source: &Path) -> anyhow::Result<String> {
+    let bytes = std::fs::read(source)?;
+    if bytes.is_empty() || bytes.len() > MAX_BG_BYTES {
+        anyhow::bail!("Image must be non-empty and under 12 MiB.");
+    }
+    image::load_from_memory(&bytes)
+        .map_err(|e| anyhow::anyhow!("Unsupported image format: {e}"))?;
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        .unwrap_or_else(|| "img".to_owned());
+    let cache_dir = cache_subdir("bg").ok_or_else(|| anyhow::anyhow!("Cache dir unavailable"))?;
+    let dest = cache_dir.join(format!("custom_backdrop.{ext}"));
+    write_atomic(&dest, &bytes)?;
+
+    let mut rt = lock_rt();
+    ensure_loaded_locked(&mut rt);
+    rt.config.custom_backdrop_path = Some(dest.to_string_lossy().into_owned());
+    rt.config.enabled = true;
+    persist_locked(&rt);
+    bump_generation_locked(&mut rt);
+    Ok(source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallpaper")
+        .to_owned())
+}
+
+pub fn clear_custom_backdrop() {
+    let mut rt = lock_rt();
+    ensure_loaded_locked(&mut rt);
+    if rt.config.custom_backdrop_path.is_some() {
+        rt.config.custom_backdrop_path = None;
+        persist_locked(&rt);
+        bump_generation_locked(&mut rt);
+    }
+}
+
+pub fn set_backdrop_darken_percent(percent: Option<u8>) {
+    let clamped = percent.map(|p| p.min(95));
+    let mut rt = lock_rt();
+    ensure_loaded_locked(&mut rt);
+    if rt.config.backdrop_darken_percent != clamped {
+        rt.config.backdrop_darken_percent = clamped;
+        persist_locked(&rt);
+        bump_generation_locked(&mut rt);
+    }
+}
+
+pub fn set_live_preview_css(css: Option<String>) {
+    let mut rt = lock_rt();
+    ensure_loaded_locked(&mut rt);
+    rt.preview_override = css;
+    bump_generation_locked(&mut rt);
+}
+
+pub fn is_live_preview_active() -> bool {
+    lock_rt().preview_override.is_some()
+}
+
+pub fn local_theme_css(filename: &str) -> Option<String> {
+    let path = themes_dir()?.join(filename);
+    std::fs::read_to_string(path).ok()
+}
+
+/// Compiles a standalone CSS snippet (including any already-cached `@import`s) for the mini-window preview.
+pub fn compile_preview(css: &str, base_theme: Theme) -> ResolvedTheme {
+    let rt = lock_rt();
+    let mut sources = Vec::new();
+    let mut visited = HashSet::new();
+    let mut pending = Vec::new();
+    collect_with_imports(
+        css.to_owned(),
+        None,
+        0,
+        &mut visited,
+        &mut sources,
+        &mut pending,
+        &rt.failed_urls,
+    );
+    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+    let mut resolved = compile_stylesheets(&refs, base_theme);
+    apply_backdrop_overrides(&rt.config, base_theme, false, &mut resolved);
+    resolved
 }
 
 /// Clears cached remote stylesheets & triggers fresh re-downloads on the next tick.
@@ -644,7 +773,18 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
     let mut visited: HashSet<String> = HashSet::new();
     let mut pending: Vec<PendingFetch> = Vec::new();
 
-    if rt.config.enabled {
+    let is_live_preview = rt.preview_override.is_some();
+    if let Some(preview_css) = &rt.preview_override {
+        collect_with_imports(
+            preview_css.clone(),
+            None,
+            0,
+            &mut visited,
+            &mut sources,
+            &mut pending,
+            &rt.failed_urls,
+        );
+    } else if rt.config.enabled {
         // 1. Enabled local `.theme.css` files in user order
         if let Some(dir) = themes_dir() {
             for filename in &rt.config.enabled_files {
@@ -703,7 +843,9 @@ fn ensure_compiled_locked(rt: &mut ThemeRuntime, base_theme: Theme) -> Arc<Resol
     }
 
     let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
-    let resolved = Arc::new(compile_stylesheets(&refs, base_theme));
+    let mut resolved = compile_stylesheets(&refs, base_theme);
+    apply_backdrop_overrides(&rt.config, base_theme, !is_live_preview, &mut resolved);
+    let resolved = Arc::new(resolved);
 
     // Queue missing `@font-face` files (Phase 4) and wallpaper images (Phase 5)
     for face in &resolved.font_faces {
@@ -952,7 +1094,19 @@ pub fn backdrop_image(base_theme: Theme) -> Option<(Arc<RenderImage>, ThemeBackg
 
     let blur_key = (bg.blur_px * 10.0).round() as i32;
     let cache_key = if let Some(ref url) = bg.image_url {
-        format!("img:{url}:b{blur_key}")
+        if let Some(file_path) = url.strip_prefix("file://") {
+            let meta = std::fs::metadata(file_path).ok();
+            let stamp = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let len = meta.map(|m| m.len()).unwrap_or(0);
+            format!("file:{file_path}:{len}:{stamp}:b{blur_key}")
+        } else {
+            format!("img:{url}:b{blur_key}")
+        }
     } else {
         let grad = bg.gradient.as_ref()?;
         format!("grad:{:.1}:{:?}", grad.angle_deg, grad.stops)
@@ -965,8 +1119,12 @@ pub fn backdrop_image(base_theme: Theme) -> Option<(Arc<RenderImage>, ThemeBackg
     }
 
     let rendered = if let Some(ref url) = bg.image_url {
-        let path = cached_bg_path(url)?;
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = if let Some(file_path) = url.strip_prefix("file://") {
+            std::fs::read(file_path).ok()?
+        } else {
+            let path = cached_bg_path(url)?;
+            std::fs::read(&path).ok()?
+        };
         build_wallpaper_render_image(&bytes, bg.blur_px)?
     } else {
         let grad = bg.gradient.as_ref()?;
@@ -1072,10 +1230,176 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
 }
 
-// ---- Theme Store (Curated Vencord/GitHub Catalog + BetterDiscord Store API) ----
+// ---- Theme Store (Curated Vencord/GitHub Catalog + BetterDiscord v3 Store + GitHub Search + Thumbnails) ----
+
+fn apply_backdrop_overrides(
+    cfg: &ThemesConfig,
+    base_theme: Theme,
+    allow_custom_photo: bool,
+    resolved: &mut ResolvedTheme,
+) {
+    if allow_custom_photo
+        && cfg.enabled
+        && let Some(path) = &cfg.custom_backdrop_path
+        && !path.trim().is_empty()
+        && Path::new(path).is_file()
+    {
+        resolved.background.image_url = Some(format!("file://{path}"));
+        resolved.background.gradient = None;
+    }
+    if resolved.background.is_active() {
+        if let Some(pct) = cfg.backdrop_darken_percent {
+            resolved.background.shading = if pct == 0 {
+                None
+            } else {
+                let a = ((pct.min(95) as f32 / 100.0) * 255.0).round() as u32;
+                Some(a)
+            };
+        } else if resolved.background.shading.is_none() && resolved.background.opacity >= 0.99 {
+            resolved.background.shading = Some(if base_theme == Theme::Light {
+                0xffff_ff40
+            } else {
+                0x0000_008c
+            });
+        }
+    }
+}
+
+pub fn github_search_url(query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return GITHUB_STORE_URL.to_owned();
+    }
+    let mut encoded = String::with_capacity(trimmed.len());
+    for byte in trimmed.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.') {
+            encoded.push(*byte as char);
+        } else if *byte == b' ' {
+            encoded.push('+');
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    format!(
+        "https://api.github.com/search/repositories?q={encoded}+topic:betterdiscord-theme&sort=stars&order=desc&per_page=30"
+    )
+}
+
+pub fn parse_github_repo_url(input: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(input.trim()).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
+        return None;
+    }
+    let mut segs = parsed.path_segments()?.filter(|s| !s.is_empty());
+    let owner = segs.next()?.trim();
+    let repo = segs.next()?.trim().trim_end_matches(".git");
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    if segs.next().is_some_and(|s| s == "raw" || s == "blob")
+        || parsed.path().to_ascii_lowercase().ends_with(".css")
+    {
+        return None;
+    }
+    Some((owner.to_owned(), repo.to_owned()))
+}
+
+pub fn thumbnail_image(url: &str) -> Option<Arc<RenderImage>> {
+    if !is_safe_https_url(url) {
+        return None;
+    }
+    {
+        let rt = lock_rt();
+        if let Some(img) = rt.thumb_cache.get(url) {
+            return Some(img.clone());
+        }
+    }
+    let path = cached_thumb_path(url)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let rendered = build_thumbnail_render_image(&bytes)?;
+    let mut rt = lock_rt();
+    if rt.thumb_cache.len() >= 48 {
+        rt.thumb_cache.clear();
+    }
+    rt.thumb_cache.insert(url.to_owned(), rendered.clone());
+    Some(rendered)
+}
+
+pub fn request_thumbnail_if_needed(url: &str) -> bool {
+    if !is_safe_https_url(url) {
+        return false;
+    }
+    let mut rt = lock_rt();
+    if rt.thumb_cache.contains_key(url)
+        || rt.thumb_failed.contains(url)
+        || rt.thumb_in_flight.contains(url)
+        || rt.thumb_in_flight.len() >= 8
+    {
+        return false;
+    }
+    if cached_thumb_path(url).is_some_and(|p| p.is_file()) {
+        return false;
+    }
+    rt.thumb_in_flight.insert(url.to_owned());
+    true
+}
+
+pub fn handle_thumbnail_fetched(url: &str, bytes: Option<&[u8]>) {
+    let Some(data) = bytes else {
+        let mut rt = lock_rt();
+        rt.thumb_in_flight.remove(url);
+        rt.thumb_failed.insert(url.to_owned());
+        return;
+    };
+    if data.len() > 4 * 1024 * 1024 {
+        let mut rt = lock_rt();
+        rt.thumb_in_flight.remove(url);
+        rt.thumb_failed.insert(url.to_owned());
+        return;
+    }
+    if let Some(rendered) = build_thumbnail_render_image(data) {
+        if let Some(path) = cached_thumb_path(url) {
+            let _ = write_atomic(&path, data);
+        }
+        let mut rt = lock_rt();
+        rt.thumb_in_flight.remove(url);
+        rt.thumb_failed.remove(url);
+        if rt.thumb_cache.len() >= 48 {
+            rt.thumb_cache.clear();
+        }
+        rt.thumb_cache.insert(url.to_owned(), rendered);
+    } else {
+        let mut rt = lock_rt();
+        rt.thumb_in_flight.remove(url);
+        rt.thumb_failed.insert(url.to_owned());
+    }
+}
+
+fn build_thumbnail_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width() > 320 || img.height() > 180 {
+        img.resize(320, 180, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut rgba = img.to_rgba8();
+    for px in rgba.as_mut().as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+}
 
 pub fn curated_store_entries() -> Vec<StoreEntry> {
-    type CuratedRow = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
+    type CuratedRow = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+    );
     let entries: &[CuratedRow] = &[
         (
             "catppuccin-mocha",
@@ -1083,6 +1407,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "Catppuccin",
             "Soothing pastel dark theme for Discord (Mocha flavor).",
             "https://catppuccin.github.io/discord/dist/catppuccin-mocha.theme.css",
+            "https://opengraph.githubassets.com/1/catppuccin/discord",
             &["Dark", "Pastel", "Vencord"],
         ),
         (
@@ -1091,6 +1416,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "Catppuccin",
             "Warm mid-dark pastel palette for Discord (Macchiato flavor).",
             "https://catppuccin.github.io/discord/dist/catppuccin-macchiato.theme.css",
+            "https://opengraph.githubassets.com/1/catppuccin/discord",
             &["Dark", "Pastel", "Vencord"],
         ),
         (
@@ -1099,6 +1425,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "Catppuccin",
             "Muted, soft dark pastel palette for Discord (Frappe flavor).",
             "https://catppuccin.github.io/discord/dist/catppuccin-frappe.theme.css",
+            "https://opengraph.githubassets.com/1/catppuccin/discord",
             &["Dark", "Pastel", "Vencord"],
         ),
         (
@@ -1107,6 +1434,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "Catppuccin",
             "Crisp pastel light theme for Discord (Latte flavor).",
             "https://catppuccin.github.io/discord/dist/catppuccin-latte.theme.css",
+            "https://opengraph.githubassets.com/1/catppuccin/discord",
             &["Light", "Pastel", "Vencord"],
         ),
         (
@@ -1115,6 +1443,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "refact0r",
             "Modern customizable dark Discord theme with rounded accents.",
             "https://raw.githubusercontent.com/refact0r/midnight-discord/master/themes/midnight.theme.css",
+            "https://opengraph.githubassets.com/1/refact0r/midnight-discord",
             &["Dark", "Modern", "Vencord"],
         ),
         (
@@ -1123,6 +1452,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "refact0r",
             "Midnight theme flavored with the Catppuccin Mocha palette.",
             "https://raw.githubusercontent.com/refact0r/midnight-discord/master/themes/flavors/midnight-catppuccin-mocha.theme.css",
+            "https://opengraph.githubassets.com/1/refact0r/midnight-discord",
             &["Dark", "Pastel", "Vencord"],
         ),
         (
@@ -1131,6 +1461,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "refact0r",
             "Midnight theme flavored with deep Tokyo Night blues and purples.",
             "https://raw.githubusercontent.com/refact0r/midnight-discord/master/themes/flavors/midnight-tokyo-night.theme.css",
+            "https://opengraph.githubassets.com/1/refact0r/midnight-discord",
             &["Dark", "Blue", "Vencord"],
         ),
         (
@@ -1139,6 +1470,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "refact0r",
             "All natural pine, faux fur and a bit of soho vibes.",
             "https://raw.githubusercontent.com/refact0r/midnight-discord/master/themes/flavors/midnight-rose-pine.theme.css",
+            "https://opengraph.githubassets.com/1/refact0r/midnight-discord",
             &["Dark", "Minimal", "Vencord"],
         ),
         (
@@ -1147,6 +1479,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "refact0r",
             "Arctic, north-bluish clean dark color palette.",
             "https://raw.githubusercontent.com/refact0r/midnight-discord/master/themes/flavors/midnight-nord.theme.css",
+            "https://opengraph.githubassets.com/1/refact0r/midnight-discord",
             &["Dark", "Blue", "Vencord"],
         ),
         (
@@ -1155,6 +1488,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "refact0r",
             "Midnight theme with translucent panels over a custom background image.",
             "https://raw.githubusercontent.com/refact0r/midnight-discord/master/themes/flavors/midnight-background.theme.css",
+            "https://opengraph.githubassets.com/1/refact0r/midnight-discord",
             &["Dark", "Wallpaper", "Vencord"],
         ),
         (
@@ -1163,6 +1497,7 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "refact0r",
             "TUI-inspired monospace dark theme with crisp contrast.",
             "https://raw.githubusercontent.com/refact0r/system24/main/theme/system24.theme.css",
+            "https://opengraph.githubassets.com/1/refact0r/system24",
             &["Dark", "Minimal", "Vencord"],
         ),
         (
@@ -1171,21 +1506,63 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
             "ClearVision Team",
             "Classic customizable translucent theme with wallpaper backdrop.",
             "https://raw.githubusercontent.com/ClearVision/ClearVision-v7/master/ClearVision-v7-BetterDiscord.theme.css",
+            "https://opengraph.githubassets.com/1/ClearVision/ClearVision-v7",
             &["Wallpaper", "Glass", "BetterDiscord"],
+        ),
+        (
+            "comfy",
+            "Comfy",
+            "Comfy-Themes",
+            "Stay comfy while talking to your friends with soft rounded panels.",
+            "https://raw.githubusercontent.com/Comfy-Themes/Discord/master/BetterDiscord/comfy.theme.css",
+            "https://opengraph.githubassets.com/1/Comfy-Themes/Discord",
+            &["Dark", "Cozy", "GitHub"],
+        ),
+        (
+            "amoled-cord",
+            "AMOLED-Cord",
+            "LuckFire",
+            "True black OLED-friendly Discord theme.",
+            "https://raw.githubusercontent.com/LuckFire/amoled-cord/main/amoled-cord.theme.css",
+            "https://opengraph.githubassets.com/1/LuckFire/amoled-cord",
+            &["AMOLED", "Dark", "GitHub"],
+        ),
+        (
+            "material-discord",
+            "Material Discord",
+            "CapnKitten",
+            "Clean Google Material You inspired Discord theme.",
+            "https://raw.githubusercontent.com/CapnKitten/Material-Discord/master/Material-Discord.theme.css",
+            "https://opengraph.githubassets.com/1/CapnKitten/Material-Discord",
+            &["Material", "Modern", "GitHub"],
+        ),
+        (
+            "translucence",
+            "Translucence",
+            "CapnKitten",
+            "Translucent glassmorphism Discord theme with wallpaper support.",
+            "https://raw.githubusercontent.com/CapnKitten/BetterDiscord/master/Themes/Translucence/Translucence.theme.css",
+            "https://opengraph.githubassets.com/1/CapnKitten/BetterDiscord",
+            &["Wallpaper", "Glass", "GitHub"],
         ),
     ];
     entries
         .iter()
-        .map(|&(id, name, author, desc, url, tags)| StoreEntry {
+        .map(|&(id, name, author, desc, url, preview, tags)| StoreEntry {
             id: id.to_owned(),
             name: name.to_owned(),
             author: author.to_owned(),
             version: String::new(),
             description: desc.to_owned(),
             download_url: url.to_owned(),
+            preview_url: Some(preview.to_owned()),
+            repo: None,
+            default_branch: None,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             curated: true,
+            source: StoreSource::Curated,
             downloads: 0,
+            stars: 0,
         })
         .collect()
 }
@@ -1193,16 +1570,23 @@ pub fn curated_store_entries() -> Vec<StoreEntry> {
 pub fn store_snapshot() -> (Vec<StoreEntry>, bool, Option<String>) {
     let rt = lock_rt();
     let mut combined = curated_store_entries();
-    let seen: HashSet<String> = combined
+    let mut seen: HashSet<String> = combined
         .iter()
         .map(|e| e.name.to_ascii_lowercase())
         .collect();
     for remote in &rt.store_remote {
-        if !seen.contains(&remote.name.to_ascii_lowercase()) {
+        if seen.insert(remote.name.to_ascii_lowercase()) {
             combined.push(remote.clone());
         }
     }
-    (combined, rt.store_loading, rt.store_error.clone())
+    for gh in &rt.github_remote {
+        if seen.insert(gh.name.to_ascii_lowercase()) {
+            combined.push(gh.clone());
+        }
+    }
+    let loading = rt.store_loading || rt.github_loading;
+    let err = rt.store_error.clone().or_else(|| rt.github_error.clone());
+    (combined, loading, err)
 }
 
 pub fn mark_store_loading() -> bool {
@@ -1212,6 +1596,16 @@ pub fn mark_store_loading() -> bool {
     }
     rt.store_loading = true;
     rt.store_error = None;
+    true
+}
+
+pub fn mark_github_loading(force: bool) -> bool {
+    let mut rt = lock_rt();
+    if rt.github_loading || (!force && !rt.github_remote.is_empty()) {
+        return false;
+    }
+    rt.github_loading = true;
+    rt.github_error = None;
     true
 }
 
@@ -1240,6 +1634,16 @@ pub fn parse_betterdiscord_store_json(bytes: &[u8]) -> anyhow::Result<Vec<StoreE
             .filter(|u| is_safe_https_url(u))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("https://betterdiscord.app/Download?id={id}"));
+        let preview_url = item["thumbnail_url"].as_str().and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.starts_with('/') {
+                Some(format!("https://betterdiscord.app{trimmed}"))
+            } else if is_safe_https_url(trimmed) {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            }
+        });
         let downloads = item["downloads"].as_u64().unwrap_or(0);
         let tags: Vec<String> = item["tags"]
             .as_array()
@@ -1257,13 +1661,105 @@ pub fn parse_betterdiscord_store_json(bytes: &[u8]) -> anyhow::Result<Vec<StoreE
             version,
             description,
             download_url,
+            preview_url,
+            repo: None,
+            default_branch: None,
             tags,
             curated: false,
+            source: StoreSource::BetterDiscord,
             downloads,
+            stars: 0,
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.downloads));
     Ok(out)
+}
+
+pub fn parse_github_store_json(bytes: &[u8]) -> anyhow::Result<Vec<StoreEntry>> {
+    let val: serde_json::Value = serde_json::from_slice(bytes)?;
+    let items = val["items"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("GitHub response has no items array"))?;
+    let mut out = Vec::new();
+    for item in items {
+        let Some(full_name) = item["full_name"].as_str().filter(|s| s.contains('/')) else {
+            continue;
+        };
+        let name = item["name"].as_str().unwrap_or(full_name).trim();
+        let author = item["owner"]["login"]
+            .as_str()
+            .unwrap_or("GitHub")
+            .to_owned();
+        let description = item["description"].as_str().unwrap_or("").to_owned();
+        let default_branch = item["default_branch"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_owned();
+        let stars = item["stargazers_count"].as_u64().unwrap_or(0);
+        let mut tags: Vec<String> = item["topics"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .filter(|t| t != "betterdiscord-theme" && t != "vencord-theme" && t != "discord")
+                    .take(3)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if tags.is_empty() {
+            tags.push("GitHub".to_owned());
+        }
+        out.push(StoreEntry {
+            id: format!("gh-{}", full_name.replace('/', "-").to_ascii_lowercase()),
+            name: name.to_owned(),
+            author,
+            version: String::new(),
+            description,
+            download_url: String::new(),
+            preview_url: Some(format!("https://opengraph.githubassets.com/1/{full_name}")),
+            repo: Some(full_name.to_owned()),
+            default_branch: Some(default_branch),
+            tags,
+            curated: false,
+            source: StoreSource::GitHub,
+            downloads: 0,
+            stars,
+        });
+    }
+    Ok(out)
+}
+
+pub fn pick_theme_css_from_github_tree(
+    bytes: &[u8],
+    repo: &str,
+    branch: &str,
+) -> anyhow::Result<String> {
+    let val: serde_json::Value = serde_json::from_slice(bytes)?;
+    let tree = val["tree"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("GitHub tree response has no tree array"))?;
+    let repo_short = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+    let mut candidates: Vec<&str> = tree
+        .iter()
+        .filter(|e| e["type"].as_str() == Some("blob"))
+        .filter_map(|e| e["path"].as_str())
+        .filter(|p| p.to_ascii_lowercase().ends_with(".theme.css"))
+        .collect();
+    if candidates.is_empty() {
+        anyhow::bail!("No .theme.css file found in {repo}");
+    }
+    candidates.sort_by_key(|p| {
+        let lower = p.to_ascii_lowercase();
+        let depth = p.matches('/').count();
+        let penalty = usize::from(lower.contains("legacy") || lower.contains("old"));
+        let matches_repo = usize::from(!lower.contains(&repo_short));
+        (penalty, matches_repo, depth, p.len())
+    });
+    let chosen = candidates[0];
+    Ok(format!(
+        "https://raw.githubusercontent.com/{repo}/{branch}/{chosen}"
+    ))
 }
 
 pub fn apply_store_catalog_response(bytes: Option<&[u8]>, err: Option<&str>) {
@@ -1287,6 +1783,27 @@ pub fn apply_store_catalog_response(bytes: Option<&[u8]>, err: Option<&str>) {
     }
 }
 
+pub fn apply_github_catalog_response(bytes: Option<&[u8]>, err: Option<&str>) {
+    let mut rt = lock_rt();
+    rt.github_loading = false;
+    let Some(data) = bytes else {
+        rt.github_error = Some(
+            err.unwrap_or("Could not load GitHub themes.")
+                .to_owned(),
+        );
+        return;
+    };
+    match parse_github_store_json(data) {
+        Ok(entries) => {
+            rt.github_remote = entries;
+            rt.github_error = None;
+        }
+        Err(e) => {
+            rt.github_error = Some(format!("Failed to parse GitHub catalog: {e}"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,7 +1811,7 @@ mod tests {
     #[test]
     fn parses_betterdiscord_store_payload_sorted_by_downloads() {
         let json = br#"[
-            {"id": 10, "name": "Alpha", "author": {"display_name": "DevA"}, "version": "1.0", "description": "Desc A", "downloads": 500, "tags": ["Dark"], "latest_source_url": "https://raw.githubusercontent.com/a/b/main/alpha.theme.css"},
+            {"id": 10, "name": "Alpha", "author": {"display_name": "DevA"}, "version": "1.0", "description": "Desc A", "downloads": 500, "tags": ["Dark"], "latest_source_url": "https://raw.githubusercontent.com/a/b/main/alpha.theme.css", "thumbnail_url": "/image/1617"},
             {"id": 20, "name": "Beta", "author": {"github_name": "DevB"}, "version": "2.1", "description": "Desc B", "downloads": 2500, "tags": ["Light"]}
         ]"#;
         let entries = parse_betterdiscord_store_json(json).unwrap();
@@ -1307,6 +1824,79 @@ mod tests {
             entries[1].download_url,
             "https://raw.githubusercontent.com/a/b/main/alpha.theme.css"
         );
+        assert_eq!(
+            entries[1].preview_url.as_deref(),
+            Some("https://betterdiscord.app/image/1617")
+        );
+    }
+
+    #[test]
+    fn parses_github_store_and_picks_theme_css_from_tree() {
+        let search_json = br#"{
+            "items": [{
+                "name": "system24",
+                "full_name": "refact0r/system24",
+                "owner": {"login": "refact0r"},
+                "description": "TUI theme",
+                "default_branch": "main",
+                "stargazers_count": 2482,
+                "topics": ["betterdiscord-theme", "tui"]
+            }]
+        }"#;
+        let entries = parse_github_store_json(search_json).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].repo.as_deref(), Some("refact0r/system24"));
+        assert_eq!(entries[0].stars, 2482);
+        assert_eq!(
+            entries[0].preview_url.as_deref(),
+            Some("https://opengraph.githubassets.com/1/refact0r/system24")
+        );
+
+        let tree_json = br#"{
+            "tree": [
+                {"path": "README.md", "type": "blob"},
+                {"path": "legacy/old.theme.css", "type": "blob"},
+                {"path": "theme/system24.theme.css", "type": "blob"}
+            ]
+        }"#;
+        let raw_url = pick_theme_css_from_github_tree(tree_json, "refact0r/system24", "main").unwrap();
+        assert_eq!(
+            raw_url,
+            "https://raw.githubusercontent.com/refact0r/system24/main/theme/system24.theme.css"
+        );
+        assert_eq!(
+            parse_github_repo_url("https://github.com/refact0r/system24"),
+            Some(("refact0r".to_owned(), "system24".to_owned()))
+        );
+        assert_eq!(
+            parse_github_repo_url("https://github.com/refact0r/system24/raw/main/theme/system24.theme.css"),
+            None
+        );
+    }
+
+    #[test]
+    fn backdrop_darken_percent_and_default_scrim_apply_cleanly() {
+        let mut resolved = compile_stylesheets(
+            &[":root { --background-image: url('https://example.com/bg.jpg'); }"],
+            Theme::Darker,
+        );
+        let auto_cfg = ThemesConfig::default();
+        apply_backdrop_overrides(&auto_cfg, Theme::Darker, false, &mut resolved);
+        assert_eq!(resolved.background.shading, Some(0x0000_008c));
+
+        let custom_cfg = ThemesConfig {
+            backdrop_darken_percent: Some(70),
+            ..Default::default()
+        };
+        apply_backdrop_overrides(&custom_cfg, Theme::Darker, false, &mut resolved);
+        assert_eq!(resolved.background.shading, Some(179));
+
+        let zero_cfg = ThemesConfig {
+            backdrop_darken_percent: Some(0),
+            ..Default::default()
+        };
+        apply_backdrop_overrides(&zero_cfg, Theme::Darker, false, &mut resolved);
+        assert_eq!(resolved.background.shading, None);
     }
 
     #[test]
