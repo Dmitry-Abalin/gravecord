@@ -72,6 +72,14 @@ fn tokenize_calc(s: &str) -> Option<Vec<CalcTok>> {
                 out.last(),
                 Some(CalcTok::Plus | CalcTok::Minus | CalcTok::Star | CalcTok::Slash | CalcTok::LParen)
             );
+        if bytes
+            .get(i..i + 5)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"calc("))
+        {
+            out.push(CalcTok::LParen);
+            i += 5;
+            continue;
+        }
         if b == b'(' {
             out.push(CalcTok::LParen);
             i += 1;
@@ -755,5 +763,13 @@ mod tests {
         // color-mix in oklab with transparent
         let translucent = parse_color("color-mix(in oklab, #ffffff 20%, transparent)").unwrap();
         assert_eq!(translucent & 0xff, 51);
+
+        // nested calc() expressions like Discord+ uses in hsla()
+        let nested_hsla =
+            parse_color("hsla(320, calc(calc(1 * 1) * 50%), calc(1 * 2.5%), calc(0.8 * 100%))");
+        assert!(nested_hsla.is_some());
+        let (val, is_pct) = super::eval_numeric("calc(calc(60% * 1) * 1.1)").unwrap();
+        assert!(is_pct);
+        assert!((val - 66.0).abs() < 1e-3);
     }
 }

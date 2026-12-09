@@ -325,8 +325,9 @@ fn parse_rule_list(
                         state.unsupported_rules += 1;
                         if state.unsupported_samples.len() < 12 && !selector.is_empty() {
                             let compact = selector.split_whitespace().collect::<Vec<_>>().join(" ");
-                            let clipped = if compact.len() > 72 {
-                                format!("{}...", &compact[..69])
+                            let clipped = if compact.chars().count() > 72 {
+                                let prefix: String = compact.chars().take(69).collect();
+                                format!("{prefix}...")
                             } else {
                                 compact
                             };
@@ -814,7 +815,7 @@ fn parse_container_style_cond(prelude: &str) -> Option<ContainerCond> {
     let lower = trimmed.to_ascii_lowercase();
     let idx = lower.find("style(")?;
     let negated = lower[..idx].contains("not");
-    let after = &trimmed[idx + "style(".len()..];
+    let after = trimmed.get(idx + "style(".len()..)?;
     let close = after.find(')')?;
     let inside = after[..close].trim();
     let (var_part, val_part) = inside.split_once(':')?;
@@ -888,6 +889,21 @@ fn resolve_var_key(
     result
 }
 
+fn split_once_top_level(s: &str, sep: char) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            c if c == sep && depth == 0 => {
+                return Some((s[..idx].trim(), s[idx + c.len_utf8()..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Expands all `var(--name[, fallback])` calls inside an expression string.
 pub fn expand_var_expr(
     expr: &str,
@@ -900,18 +916,19 @@ pub fn expand_var_expr(
     let bytes = expr.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if expr[i..].len() >= 4
-            && expr[i..i + 4].eq_ignore_ascii_case("var(")
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-')
+        if out.len() > 64 * 1024 {
+            break;
+        }
+        if bytes
+            .get(i..i + 4)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"var("))
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-'))
             && let Some(close_rel) = find_matching_paren(&expr[i + 3..])
         {
             let inner = &expr[i + 4..i + 3 + close_rel];
-            let parts = split_top_level(inner, ',');
-            let var_name = parts.first().copied().unwrap_or("").trim();
-            let fallback = if parts.len() > 1 {
-                Some(inner[inner.find(',').unwrap() + 1..].trim())
-            } else {
-                None
+            let (var_name, fallback) = match split_once_top_level(inner, ',') {
+                Some((v, fb)) => (v, Some(fb)),
+                None => (inner.trim(), None),
             };
             let replacement = if var_name.starts_with("--") {
                 let val = resolve_var_key(var_name, raw, cache, visiting, base_theme);
@@ -997,9 +1014,9 @@ pub fn extract_css_url(input: &str) -> Option<String> {
     let s = input.trim();
     let lower = s.to_ascii_lowercase();
     if let Some(pos) = lower.find("url(") {
-        let after = &s[pos + 4..];
+        let after = s.get(pos + 4..)?;
         let close = after.find(')')?;
-        let raw = after[..close].trim().trim_matches('"').trim_matches('\'').trim();
+        let raw = after.get(..close)?.trim().trim_matches('"').trim_matches('\'').trim();
         return sanitize_url(raw);
     }
     if s.starts_with('"') || s.starts_with('\'') {
@@ -1160,6 +1177,8 @@ fn extract_background(
         "--wallpaper",
         "--bg-image",
         "--backdrop-image",
+        "--backdrop",
+        "--dplus-backdrop",
     ] {
         if let Some(val) = vars.get(key) {
             if let Some(u) = extract_css_url(val) {
@@ -1273,9 +1292,9 @@ fn extract_background(
 pub fn parse_linear_gradient(input: &str) -> Option<GradientSpec> {
     let lower = input.to_ascii_lowercase();
     let idx = lower.find("linear-gradient(")?;
-    let after = &input[idx + "linear-gradient(".len()..];
-    let close = find_matching_paren(&input[idx + "linear-gradient".len()..])?;
-    let inner = &after[..close - 1];
+    let after = input.get(idx + "linear-gradient(".len()..)?;
+    let close = find_matching_paren(input.get(idx + "linear-gradient".len()..)?)?;
+    let inner = after.get(..close.checked_sub(1)?)?;
     let parts = split_top_level(inner, ',');
     if parts.len() < 2 {
         return None;
@@ -1467,6 +1486,37 @@ body {
 "#;
         let res_filter = compile_stylesheets(&[css_filter], Theme::Darker);
         assert_eq!(res_filter.background.shading, Some(0x0000_0080));
+    }
+
+    #[test]
+    fn handles_utf8_emoji_values_and_nested_calc_like_discord_plus() {
+        let css = r#"
+:root {
+    --dplus-i11n-missingno: "⚠️ Missing Internationalization String ⚠️";
+}
+.theme-dark {
+    --dplus-backdrop: url('https://i.ibb.co/1yMXFFr/Moonlit-Dusk-2018.webp');
+    --dplus-background-color-hue: 320;
+    --dplus-background-color-saturation-amount: 1;
+    --dplus-background-color-lightness-amount: 1;
+    --dplus-background-color-alpha: 0.8;
+    --dplus-background-color-lightness-025: 2.5%;
+}
+.theme-dark, .theme-light {
+    --dplus-background-color-saturation-factor: calc(var(--dplus-background-color-saturation-amount, 1) * var(--saturation-factor, 1));
+    --dplus-bgc-ui-base: hsla(var(--dplus-background-color-hue), calc(var(--dplus-background-color-saturation-factor) * 50%), calc(var(--dplus-background-color-lightness-amount) * var(--dplus-background-color-lightness-025)), calc(var(--dplus-background-color-alpha) * var(--dplus-bg-ui-base-alpha-modifier, 100%)));
+    --background-base-low: var(--dplus-bgc-ui-base);
+}
+[aria-label*="Уведомления и предупреждения ⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️"] {
+    color: red;
+}
+"#;
+        let res = compile_stylesheets(&[css], Theme::Darker);
+        assert!(res.tokens.contains_key("--background-base-low"));
+        assert_eq!(
+            res.background.image_url.as_deref(),
+            Some("https://i.ibb.co/1yMXFFr/Moonlit-Dusk-2018.webp")
+        );
     }
 
     #[test]
