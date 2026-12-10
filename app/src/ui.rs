@@ -4344,6 +4344,10 @@ impl Root {
                     self.questify_on_activity_result(&key, &body, cx);
                     return;
                 }
+                if key.starts_with(plugin_hooks::questify::AUTO_CLAIM_PREFIX) {
+                    self.questify_on_auto_claim_result(&key, &body, cx);
+                    return;
+                }
                 if key.starts_with(quests::FETCH_PREFIX) {
                     self.fetched.insert(key.clone(), body.clone());
                     self.quests_fetched(&key, cx);

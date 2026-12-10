@@ -1037,6 +1037,242 @@ pub(crate) struct AutoCompleteSettings {
     pub make_mobile_video_desktop_compatible: bool,
     pub complete_video_quicker: bool,
     pub hide_non_auto_completable: bool,
+    pub orbs_only: bool,
+    pub auto_claim_rewards: bool,
+}
+
+/// True when any reward on `quest` pays Discord Orbs (virtual currency).
+pub(crate) fn quest_has_orbs_reward(quest: &Quest) -> bool {
+    quest.config.has_virtual_currency_reward()
+        || quest.config.reward_types.contains(&4)
+        || quest
+            .config
+            .rewards
+            .iter()
+            .any(|r| r.kind == 4 || r.orb_quantity.is_some_and(|q| q > 0))
+}
+
+/// True when the active Gravecord interface language is Russian.
+pub(crate) fn is_ru_locale() -> bool {
+    dc_intl::locale().starts_with("ru")
+}
+
+/// Russian `(label, description)` for every Questify plugin setting key when Gravecord uses Russian.
+pub(crate) fn localized_setting_copy(key: &str) -> Option<(&'static str, &'static str)> {
+    if !is_ru_locale() {
+        return None;
+    }
+    localized_setting_copy_ru(key)
+}
+
+pub(crate) fn localized_setting_copy_ru(key: &str) -> Option<(&'static str, &'static str)> {
+    Some(match key {
+        "disableQuestsEverything" => (
+            "Полностью отключить задания",
+            "Отключает все функции заданий, скрывает их в интерфейсе и останавливает загрузку списка заданий.",
+        ),
+        "disableRelocationNotices" => (
+            "Скрыть вкладку заданий в «Обзоре»",
+            "Скрывает пункт «Задания» на боковой панели «Обзор» (Discovery).",
+        ),
+        "disableSponsoredBanner" => (
+            "Скрыть рекламный баннер",
+            "Скрывает верхний промо-баннер на странице «Задания».",
+        ),
+        "disableAccountPanelPromo" => (
+            "Скрыть промо над панелью профиля",
+            "Скрывает всплывающие предложения непринятых заданий над панелью аккаунта.",
+        ),
+        "disableAccountPanelQuestProgress" => (
+            "Скрыть прогресс над панелью профиля",
+            "Скрывает карточку активного или выполненного задания над панелью аккаунта.",
+        ),
+        "disableOrbsAndQuestsBadges" => (
+            "Скрыть значки заданий и Orbs",
+            "Скрывает значки выполненных заданий и Orbs в профилях пользователей.",
+        ),
+        "disableFriendsListPromo" => (
+            "Скрыть промо в списке друзей",
+            "Скрывает промо-блоки заданий в колонке «Активные контакты».",
+        ),
+        "disableMembersListPromo" => (
+            "Скрыть промо в списке участников",
+            "Скрывает иконки заданий рядом с участниками на серверах.",
+        ),
+        "preventVideoQuestsPausing" => (
+            "Не ставить видео-задания на паузу",
+            "Не останавливает воспроизведение видео-задания при потере фокуса окна.",
+        ),
+        "questButtonDisplay" => (
+            "Видимость кнопки «Задания»",
+            "Когда показывать кнопку заданий над списком серверов.",
+        ),
+        "questButtonIncludedTypes" => (
+            "Учитываемые типы заданий и наград",
+            "Какие типы задач и наград (включая Orbs) отображаются на значке кнопки и в уведомлениях.",
+        ),
+        "questButtonIndicator" => (
+            "Индикатор непринятых заданий",
+            "Показывать точку, счётчик, оба индикатора или ничего на кнопке заданий.",
+        ),
+        "questButtonBadgeColor" => (
+            "Цвет значка кнопки заданий",
+            "Цвет счётчика непринятых заданий в десятичном RGB (от 0 до 16777215).",
+        ),
+        "questButtonLeftClickAction" => (
+            "Действие по ЛКМ на кнопке заданий",
+            "Что происходит при нажатии левой кнопкой мыши по кнопке заданий.",
+        ),
+        "questButtonMiddleClickAction" => (
+            "Действие по СКМ на кнопке заданий",
+            "Что происходит при нажатии колёсиком мыши по кнопке заданий.",
+        ),
+        "questButtonRightClickAction" => (
+            "Действие по ПКМ на кнопке заданий",
+            "Что происходит при нажатии правой кнопкой мыши по кнопке заданий.",
+        ),
+        "notifyOnQuestComplete" => (
+            "Уведомление о выполнении задания",
+            "Показывать уведомление, когда задание выполнено.",
+        ),
+        "questCompletedAlertSound" => (
+            "Звук выполнения задания",
+            "Имя звука при выполнении задания (оставьте пустым, чтобы отключить).",
+        ),
+        "questCompletedAlertVolume" => (
+            "Громкость звука выполнения",
+            "Громкость (0–100) для звука завершения задания.",
+        ),
+        "notifyOnNewQuests" => (
+            "Уведомление о новых заданиях",
+            "Показывать уведомление при появлении новых подходящих заданий.",
+        ),
+        "newQuestAlertSound" => (
+            "Звук нового задания",
+            "Имя звука при обнаружении новых заданий (оставьте пустым для отключения).",
+        ),
+        "newQuestAlertVolume" => (
+            "Громкость звука нового задания",
+            "Громкость (0–100) для уведомления о новых заданиях.",
+        ),
+        "notifyOnNewExcludedQuests" => (
+            "Уведомление о скрытых заданиях",
+            "Показывать уведомление при появлении новых исключённых заданий.",
+        ),
+        "newExcludedQuestAlertSound" => (
+            "Звук скрытого задания",
+            "Имя звука для уведомления об исключённых заданиях.",
+        ),
+        "newExcludedQuestAlertVolume" => (
+            "Громкость звука скрытого задания",
+            "Громкость (0–100) для уведомления об исключённых заданиях.",
+        ),
+        "questFetchInterval" => (
+            "Интервал автопроверки заданий",
+            "Как часто в фоне проверять появление новых заданий Discord.",
+        ),
+        "questTileUnclaimedColor" => (
+            "Цвет карточки непринятого задания",
+            "Hex (#RRGGBB) или десятичный цвет подсветки непринятых карточек.",
+        ),
+        "questTileClaimedColor" => (
+            "Цвет карточки полученной награды",
+            "Hex (#RRGGBB) или десятичный цвет подсветки выполненных карточек.",
+        ),
+        "questTileIgnoredColor" => (
+            "Цвет карточки скрытого задания",
+            "Hex (#RRGGBB) или десятичный цвет карточек из списка игнорируемых.",
+        ),
+        "questTileExpiredColor" => (
+            "Цвет карточки истёкшего задания",
+            "Hex (#RRGGBB) или десятичный цвет просроченных карточек.",
+        ),
+        "questTileGradient" => (
+            "Стиль градиента карточек",
+            "Стиль затемняющего градиента поверх фонов карточек заданий.",
+        ),
+        "questTilePreload" => (
+            "Предзагрузка картинок заданий",
+            "Загружать все баннеры и иконки наград сразу при открытии вкладки «Задания».",
+        ),
+        "questOrder" => (
+            "Порядок групп заданий",
+            "Порядок статусов через запятую (UNCLAIMED, CLAIMED, IGNORED, EXPIRED).",
+        ),
+        "hiddenQuestStatuses" => (
+            "Скрытые статусы заданий",
+            "Статусы через запятую, которые нужно скрыть со страницы «Задания».",
+        ),
+        "unclaimedSubsort" => (
+            "Сортировка непринятых заданий",
+            "Порядок сортировки внутри группы непринятых заданий.",
+        ),
+        "claimedSubsort" => (
+            "Сортировка полученных наград",
+            "Порядок сортировки внутри группы выполненных заданий.",
+        ),
+        "ignoredSubsort" => (
+            "Сортировка скрытых заданий",
+            "Порядок сортировки внутри группы игнорируемых заданий.",
+        ),
+        "expiredSubsort" => (
+            "Сортировка истёкших заданий",
+            "Порядок сортировки внутри группы просроченных заданий.",
+        ),
+        "rememberQuestPageSort" => (
+            "Запоминать сортировку страницы",
+            "Сохранять выбранный способ сортировки на странице «Задания».",
+        ),
+        "rememberQuestPageFilters" => (
+            "Запоминать фильтры страницы",
+            "Сохранять выбранные фильтры на странице «Задания».",
+        ),
+        "allowChangingDangerousSettings" => (
+            "Разрешить автопрохождение (опасные опции)",
+            "Открывает настройки автоматического принятия и прохождения заданий. По умолчанию выключено.",
+        ),
+        "autoCompleteQuestTypes" => (
+            "Типы задач для автопрохождения",
+            "Какие типы задач плагин может выполнять в фоне (по умолчанию всё выключено).",
+        ),
+        "autoEnrollQuests" => (
+            "Автоматически принимать задания",
+            "Автоматически нажимать «Принять задание» у подходящих заданий после загрузки списка.",
+        ),
+        "autoCompleteQuests" => (
+            "Автоматически проходить задания",
+            "Автоматически принимать и выполнять подходящие задания в фоне.",
+        ),
+        "autoCompleteQuestsSimultaneously" => (
+            "Выполнять задания одновременно",
+            "Запускать все задания из очереди параллельно вместо поочерёдного выполнения.",
+        ),
+        "resumeInterruptedQuests" => (
+            "Возобновлять прерванные задания",
+            "Продолжать выполнение заданий после перезапуска клиента (хранится до 1 часа).",
+        ),
+        "makeMobileVideoQuestsDesktopCompatible" => (
+            "Мобильные видео-задания на ПК",
+            "Разрешить просмотр и автопрохождение мобильных видео-заданий с компьютера.",
+        ),
+        "completeVideoQuestsQuicker" => (
+            "Ускоренное прохождение видео-заданий",
+            "Учитывать запас Discord (24 сек.) и время с момента принятия задания для ускорения.",
+        ),
+        "hideNonAutoCompletableQuests" => (
+            "Скрыть задания без автопрохождения",
+            "Скрывать незавершённые задания, которые нельзя выполнить автоматически.",
+        ),
+        "orbsAutoFarmOnly" => (
+            "Автофарм только заданий с Orbs",
+            "Запускать автопрохождение только для заданий, дающих в награду Discord Orbs.",
+        ),
+        "autoClaimQuestRewards" => (
+            "Автосбор выполненных наград",
+            "Автоматически забирать награду после завершения задания (если не требуется капча).",
+        ),
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1074,6 +1310,9 @@ pub(crate) fn resolve_auto_complete_task(
         return None;
     }
     if quest.is_completed() || quest.is_claimed() || quest.is_expired(now_ms) {
+        return None;
+    }
+    if settings.orbs_only && !quest_has_orbs_reward(quest) {
         return None;
     }
     // Multi-task AND quests require completing every task; Questify does not auto-complete them.
@@ -1713,5 +1952,68 @@ mod tests {
             &["999"],
             Some("123456789012345678")
         ));
+    }
+
+    #[test]
+    fn orbs_only_filter_and_russian_copy_work_cleanly() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-11-15T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut non_orb = sample_quest(
+            "301",
+            "In-Game Quest",
+            "2026-11-01T00:00:00Z",
+            "2026-12-01T00:00:00Z",
+            None,
+            None,
+        );
+        non_orb.config.tasks.clear();
+        non_orb.config.tasks.insert("PLAY_ON_DESKTOP".to_owned());
+        non_orb.config.task_details.insert(
+            "PLAY_ON_DESKTOP".to_owned(),
+            dc_state::quests::QuestTask {
+                kind: "PLAY_ON_DESKTOP".to_owned(),
+                target: 60.0,
+                ..Default::default()
+            },
+        );
+        non_orb.config.reward_types = vec![1];
+
+        let mut orb = sample_quest(
+            "302",
+            "Orb Quest",
+            "2026-11-01T00:00:00Z",
+            "2026-12-01T00:00:00Z",
+            None,
+            None,
+        );
+        orb.config.tasks.clear();
+        orb.config.tasks.insert("PLAY_ON_DESKTOP".to_owned());
+        orb.config.task_details.insert(
+            "PLAY_ON_DESKTOP".to_owned(),
+            dc_state::quests::QuestTask {
+                kind: "PLAY_ON_DESKTOP".to_owned(),
+                target: 60.0,
+                ..Default::default()
+            },
+        );
+        orb.config.reward_types = vec![1, 4];
+
+        let mut auto = AutoCompleteSettings {
+            allow_changing_dangerous_settings: true,
+            orbs_only: true,
+            ..Default::default()
+        };
+        auto.types.tasks.insert("PLAY_ON_DESKTOP".to_owned(), true);
+
+        assert!(!quest_has_orbs_reward(&non_orb));
+        assert!(quest_has_orbs_reward(&orb));
+        assert!(resolve_auto_complete_task(&non_orb, &auto, now_ms).is_none());
+        assert!(resolve_auto_complete_task(&orb, &auto, now_ms).is_some());
+
+        let (label, desc) = localized_setting_copy_ru("orbsAutoFarmOnly").unwrap();
+        assert!(label.contains("Orbs"));
+        assert!(!desc.is_empty());
+        assert!(localized_setting_copy_ru("autoClaimQuestRewards").is_some());
     }
 }

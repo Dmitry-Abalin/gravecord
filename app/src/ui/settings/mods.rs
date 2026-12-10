@@ -1380,14 +1380,26 @@ impl Root {
             .gap(px(16.))
             .child(head)
             .when(open, |this| {
-                this.child(div().h(px(1.)).bg(color("--border-subtle")))
-                    .children(
-                        def.settings
-                            .iter()
-                            .filter(|setting| shown(def, setting, state))
-                            .map(|setting| self.plugin_setting(def, setting, state, cx)),
-                    )
-                    .children(self.plugin_own_section(id, cx))
+                let with_div = this.child(div().h(px(1.)).bg(color("--border-subtle")));
+                if id == "Questify" {
+                    with_div
+                        .children(self.plugin_own_section(id, cx))
+                        .children(
+                            def.settings
+                                .iter()
+                                .filter(|setting| shown(def, setting, state))
+                                .map(|setting| self.plugin_setting(def, setting, state, cx)),
+                        )
+                } else {
+                    with_div
+                        .children(
+                            def.settings
+                                .iter()
+                                .filter(|setting| shown(def, setting, state))
+                                .map(|setting| self.plugin_setting(def, setting, state, cx)),
+                        )
+                        .children(self.plugin_own_section(id, cx))
+                }
             })
             .into_any_element()
     }
@@ -1401,6 +1413,12 @@ impl Root {
     ) -> AnyElement {
         let id = def.id;
         let key = setting.key;
+        let (label_text, desc_text) = if id == "Questify" {
+            crate::plugins::questify::localized_setting_copy(key)
+                .unwrap_or((setting.label, setting.description))
+        } else {
+            (setting.label, setting.description)
+        };
         let value = state.value(id, key);
         // A setting with nothing to act on yet says so under itself (`IDLE_SETTINGS`).
         let idle = plugins::IDLE_SETTINGS
@@ -1415,8 +1433,8 @@ impl Root {
             });
         let control = match &setting.kind {
             Kind::Switch { .. } => row(
-                setting.label,
-                setting.description,
+                label_text,
+                desc_text,
                 render::plain_switch(
                     SharedString::from(format!("plugin-setting-{id}-{key}")),
                     value.as_bool().unwrap_or(false),
@@ -1467,8 +1485,8 @@ impl Root {
                     format!("{current}")
                 };
                 row(
-                    setting.label,
-                    setting.description,
+                    label_text,
+                    desc_text,
                     div()
                         .flex()
                         .items_center()
@@ -1490,8 +1508,8 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(label(setting.label))
-                .child(subtle(setting.description))
+                .child(label(label_text))
+                .child(subtle(desc_text))
                 .child(div().flex().flex_col().gap(px(4.)).children(
                     options.iter().enumerate().map(|(index, (name, lit))| {
                         let selected = lit.matches(&value);
@@ -1531,8 +1549,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(label(setting.label))
-                    .child(subtle(setting.description))
+                    .child(label(label_text))
+                    .child(subtle(desc_text))
                     .children(field.map(|editor| {
                         let focus = gpui::Focusable::focus_handle(editor.read(cx), cx);
                         div()
@@ -1559,8 +1577,8 @@ impl Root {
             } => self.list_setting_editor(
                 id,
                 key,
-                setting.label,
-                setting.description,
+                label_text,
+                desc_text,
                 fields,
                 *trailing_empty,
                 *object_key,

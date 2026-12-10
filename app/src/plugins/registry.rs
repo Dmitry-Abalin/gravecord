@@ -9850,6 +9850,18 @@ pub(crate) const DEFS: &[Def] = &[
                 description: "Hide incomplete Quests that do not have an enabled auto-complete task type.",
                 kind: Kind::Switch { default: false },
             },
+            Setting {
+                key: "orbsAutoFarmOnly",
+                label: "Auto-farm Orbs quests only",
+                description: "Limit quest auto-completion to quests that award Discord Orbs.",
+                kind: Kind::Switch { default: false },
+            },
+            Setting {
+                key: "autoClaimQuestRewards",
+                label: "Auto-claim completed Quest rewards",
+                description: "Automatically claim completed Quest rewards when no captcha is required; otherwise notifies you to claim manually.",
+                kind: Kind::Switch { default: false },
+            },
         ],
     },
     Def {

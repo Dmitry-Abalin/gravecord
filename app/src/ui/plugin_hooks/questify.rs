@@ -33,6 +33,7 @@ const STORAGE_LAST_SORT_KEY: &str = "plugin-questify-last-sort";
 const STORAGE_LAST_FILTERS_KEY: &str = "plugin-questify-last-filters";
 const STORAGE_RESUME_KEY: &str = "plugin-questify-resume-ids";
 pub(in crate::ui) const ACTIVITY_RESULT_PREFIX: &str = "questify:activity:";
+pub(in crate::ui) const AUTO_CLAIM_PREFIX: &str = "questify:auto-claim:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntryStatus {
@@ -67,6 +68,7 @@ struct Runtime {
     manually_stopped: HashSet<String>,
     resumed_once: bool,
     activity_in_flight: HashSet<String>,
+    auto_claimed: HashSet<String>,
 }
 
 thread_local! {
@@ -387,7 +389,52 @@ pub(in crate::ui) fn read_auto_in(state: &State) -> Option<AutoCompleteSettings>
         complete_video_quicker: state.value(ID, "completeVideoQuestsQuicker") == Value::Bool(true),
         hide_non_auto_completable: state.value(ID, "hideNonAutoCompletableQuests")
             == Value::Bool(true),
+        orbs_only: state.value(ID, "orbsAutoFarmOnly") == Value::Bool(true),
+        auto_claim_rewards: state.value(ID, "autoClaimQuestRewards") == Value::Bool(true),
     })
+}
+
+fn is_orbs_quick_farm_on(auto: &AutoCompleteSettings) -> bool {
+    auto.allow_changing_dangerous_settings
+        && auto.auto_enroll_quests
+        && auto.auto_complete_quests
+        && auto.orbs_only
+}
+
+fn set_orbs_quick_farm(on: bool) {
+    crate::plugins::update(|state| {
+        if on {
+            state.set_value(ID, "allowChangingDangerousSettings", &Value::Bool(true));
+            state.set_value(ID, "autoEnrollQuests", &Value::Bool(true));
+            state.set_value(ID, "autoCompleteQuests", &Value::Bool(true));
+            state.set_value(ID, "orbsAutoFarmOnly", &Value::Bool(true));
+
+            const SAFE_TYPES: &[&str] = &[
+                "WATCH_VIDEO",
+                "WATCH_VIDEO_ON_MOBILE",
+                "PLAY_ON_DESKTOP",
+                "PLAY_ACTIVITY",
+                "ACHIEVEMENT_IN_ACTIVITY",
+            ];
+            let mut items = state
+                .value(ID, "autoCompleteQuestTypes")
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for &t in SAFE_TYPES {
+                if let Some(existing) = items.iter_mut().find(|v| v["type"].as_str() == Some(t)) {
+                    existing["enabled"] = Value::Bool(true);
+                } else {
+                    items.push(json!({ "type": t, "enabled": true }));
+                }
+            }
+            state.set_value(ID, "autoCompleteQuestTypes", &Value::Array(items));
+        } else {
+            state.set_value(ID, "autoEnrollQuests", &Value::Bool(false));
+            state.set_value(ID, "autoCompleteQuests", &Value::Bool(false));
+            state.set_value(ID, "orbsAutoFarmOnly", &Value::Bool(false));
+        }
+    });
 }
 
 fn current_auto() -> AutoCompleteSettings {
@@ -1307,6 +1354,133 @@ impl Root {
             settings.quest_completed_alert_sound.as_deref(),
             settings.quest_completed_alert_volume,
         );
+
+        let auto = current_auto();
+        if auto.auto_claim_rewards
+            && RUNTIME.with(|cell| cell.borrow_mut().auto_claimed.insert(quest_id.to_owned()))
+        {
+            let qid = quest_id.to_owned();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = this.update(cx, |this, _| {
+                    if !current_auto().auto_claim_rewards {
+                        return;
+                    }
+                    let (platform, meta, traffic) = this
+                        .quests
+                        .store
+                        .quests
+                        .iter()
+                        .find(|q| q.id == qid && q.is_completed() && !q.is_claimed())
+                        .map(|q| {
+                            (
+                                q.config.claim_platform(),
+                                q.metadata_sealed.clone(),
+                                q.traffic_metadata_sealed.clone(),
+                            )
+                        })
+                        .unwrap_or((0, None, None));
+                    let req = dc_state::quests::claim_reward_request_with_metadata(
+                        &qid,
+                        platform,
+                        dc_state::quests::QUEST_HOME_DESKTOP,
+                        meta.as_deref(),
+                        traffic.as_deref(),
+                    );
+                    let _ = this.requests.send(super::super::quest_menu::to_net_request(
+                        format!("{AUTO_CLAIM_PREFIX}{qid}"),
+                        req,
+                    ));
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(in crate::ui) fn questify_on_auto_claim_result(
+        &mut self,
+        key: &str,
+        body: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(qid) = key.strip_prefix(AUTO_CLAIM_PREFIX) else {
+            return;
+        };
+        let ru = crate::plugins::questify::is_ru_locale();
+        let quest_name = self
+            .quests
+            .store
+            .quests
+            .iter()
+            .find(|q| q.id == qid)
+            .map(|q| q.config.quest_name.clone())
+            .unwrap_or_else(|| "Quest".to_owned());
+
+        if body["ok"].as_bool() == Some(true) {
+            if let Some(quest) = self.quests.store.quests.iter_mut().find(|q| q.id == qid) {
+                let status = quest
+                    .user_status
+                    .get_or_insert_with(|| dc_state::quests::UserStatus {
+                        quest_id: qid.to_owned(),
+                        ..Default::default()
+                    });
+                if status.claimed_at.is_none() {
+                    status.claimed_at = Some(
+                        body["body"]["claimed_at"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map_or_else(
+                                || chrono::Utc::now().to_rfc3339(),
+                                str::to_owned,
+                            ),
+                    );
+                }
+            }
+            let _ = self.requests.send(crate::net::Request::Fetch {
+                key: "quests:balance".to_owned(),
+                route: dc_state::quests::BALANCE_ROUTE.to_owned(),
+            });
+            self.questify_fetch_quests_now(cx);
+            self.plugin_notify(
+                Notification {
+                    title: if ru {
+                        "Награда за задание собрана".to_owned()
+                    } else {
+                        "Quest Reward Claimed".to_owned()
+                    },
+                    body: quest_name,
+                    icon: None,
+                    action: Action::OpenQuests,
+                },
+                false,
+                cx,
+            );
+            cx.notify();
+        } else if super::super::rest_captcha::parse_captcha_response(body).is_some() {
+            self.plugin_notify(
+                Notification {
+                    title: if ru {
+                        "Нужна капча для сбора награды".to_owned()
+                    } else {
+                        "Captcha Required to Claim Reward".to_owned()
+                    },
+                    body: if ru {
+                        format!("Откройте «Задания», чтобы забрать награду за «{quest_name}» вручную.")
+                    } else {
+                        format!("Open Quests to claim \"{quest_name}\" manually.")
+                    },
+                    icon: None,
+                    action: Action::OpenQuests,
+                },
+                true,
+                cx,
+            );
+        } else {
+            let err_msg = body["body"]["message"]
+                .as_str()
+                .unwrap_or("claim failed");
+            tracing::warn!("questify auto-claim failed for {qid}: {err_msg}");
+        }
     }
 
     /// Prepends Questify's own items (Mark/Unmark as Ignored, Enroll, Start/Stop Auto-Complete, Copy Quest ID)
@@ -1430,7 +1604,12 @@ impl Root {
     /// Custom section on the Questify plugin card: live Quest Button preview, Status Order editor,
     /// Ignored Quests controls, and Fetch Quests action.
     pub(in crate::ui) fn questify_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ru = crate::plugins::questify::is_ru_locale();
         let settings = crate::plugins::with(read_ui_in).unwrap_or_default();
+        let auto = current_auto();
+        let quick_orbs_on = is_orbs_quick_farm_on(&auto);
+        let auto_claim_on = auto.auto_claim_rewards;
+        let queued = RUNTIME.with(|cell| cell.borrow().queue.len());
         let disabled = settings.hide.disable_quests_everything;
         let ignored_count = ignored_ids().len();
         let badge_rgb = settings.button_badge_color;
@@ -1442,6 +1621,186 @@ impl Root {
         };
         let order = settings.quest_order.clone();
         let hidden = settings.hidden_statuses.clone();
+
+        let status_label_ru = |s: crate::plugins::questify::QuestOrderStatus| match s {
+            crate::plugins::questify::QuestOrderStatus::Unclaimed => "Доступные",
+            crate::plugins::questify::QuestOrderStatus::Claimed => "Собранные",
+            crate::plugins::questify::QuestOrderStatus::Ignored => "Скрытые",
+            crate::plugins::questify::QuestOrderStatus::Expired => "Истёкшие",
+        };
+
+        let quick_card = div()
+            .w_full()
+            .p(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if quick_orbs_on {
+                color("--background-brand")
+            } else {
+                color("--border-subtle")
+            })
+            .bg(color("--background-base-lower"))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight(700.))
+                                    .text_color(color("--text-strong"))
+                                    .child(if ru {
+                                        "Быстрый автофарм Orbs"
+                                    } else {
+                                        "Quick Orbs Auto-Farm"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(color("--text-muted"))
+                                    .child(if ru {
+                                        "Автоматически принимает и проходит все задания с наградой Discord Orbs (видео, игры, активности)."
+                                    } else {
+                                        "Automatically enrolls and completes all quests rewarding Discord Orbs (video, games, activities)."
+                                    }),
+                            ),
+                    )
+                    .child(super::super::settings::plain_switch_with(
+                        "questify-quick-orbs-switch".into(),
+                        quick_orbs_on,
+                        disabled,
+                        move |this, on, cx| {
+                            set_orbs_quick_farm(on);
+                            if on {
+                                RUNTIME.with(|cell| {
+                                    let mut rt = cell.borrow_mut();
+                                    rt.manually_stopped.clear();
+                                    rt.auto_enroll_paused = false;
+                                    rt.auto_complete_paused = false;
+                                });
+                                this.questify_fetch_quests_now(cx);
+                                this.questify_queue_all_quests(cx);
+                            } else {
+                                this.questify_clear_queue(cx);
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--text-strong"))
+                                    .child(if ru {
+                                        "Автосбор наград (без капчи)"
+                                    } else {
+                                        "Auto-claim rewards (when no captcha)"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(color("--text-muted"))
+                                    .child(if ru {
+                                        "Забирает Orbs сразу после завершения задания. Если Discord попросит капчу — придёт уведомление для ручного сбора."
+                                    } else {
+                                        "Claims Orbs right after completion. If Discord requires a captcha, notifies you to claim manually."
+                                    }),
+                            ),
+                    )
+                    .child(super::super::settings::plain_switch_with(
+                        "questify-quick-autoclaim-switch".into(),
+                        auto_claim_on,
+                        disabled,
+                        |_, on, cx| {
+                            crate::plugins::update(|state| {
+                                state.set_value(ID, "autoClaimQuestRewards", &Value::Bool(on));
+                            });
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .when(queued > 0 || quick_orbs_on, |box_el| {
+                box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-muted"))
+                                .child(if ru {
+                                    format!("В работе / очереди: {queued}")
+                                } else {
+                                    format!("Active / Queued: {queued}")
+                                }),
+                        )
+                        .when(queued > 0, |row| {
+                            row.child(
+                                div()
+                                    .id("questify-quick-stop-all")
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .bg(color("--control-secondary-background-default"))
+                                    .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(color("--control-secondary-text-default"))
+                                    .child(if ru { "Остановить всё" } else { "Stop All" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.questify_clear_queue(cx);
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(color("--text-feedback-warning"))
+                    .child(if ru {
+                        "Автоматизация заданий нарушает правила Discord и используется на ваш риск. По умолчанию выключена."
+                    } else {
+                        "Quest automation is against Discord ToS and may put your account at risk. Disabled by default."
+                    }),
+            );
 
         let status_rows: Vec<AnyElement> = order
             .iter()
@@ -1516,7 +1875,11 @@ impl Root {
                                     } else {
                                         "--text-strong"
                                     }))
-                                    .child(status.label()),
+                                    .child(if ru {
+                                        status_label_ru(status)
+                                    } else {
+                                        status.label()
+                                    }),
                             ),
                     )
                     .child(
@@ -1525,7 +1888,11 @@ impl Root {
                             .items_center()
                             .gap(px(4.))
                             .child(
-                                btn(format!("questify-order-up-{}", status.wire()), "Up", false)
+                                btn(
+                                    format!("questify-order-up-{}", status.wire()),
+                                    if ru { "Выше" } else { "Up" },
+                                    false,
+                                )
                                     .when(!disabled && idx > 0, |el| {
                                         el.on_click(cx.listener(move |_, _, _, cx| {
                                             let next = move_status_in_order(&order_up, status, -1);
@@ -1540,7 +1907,7 @@ impl Root {
                             .child(
                                 btn(
                                     format!("questify-order-down-{}", status.wire()),
-                                    "Down",
+                                    if ru { "Ниже" } else { "Down" },
                                     false,
                                 )
                                 .when(
@@ -1560,7 +1927,13 @@ impl Root {
                             .child(
                                 btn(
                                     format!("questify-order-hide-{}", status.wire()),
-                                    if is_hidden { "Hidden" } else { "Visible" },
+                                    if is_hidden {
+                                        if ru { "Скрыто" } else { "Hidden" }
+                                    } else if ru {
+                                        "Видно"
+                                    } else {
+                                        "Visible"
+                                    },
                                     is_hidden,
                                 )
                                 .when(!disabled, |el| {
@@ -1589,6 +1962,7 @@ impl Root {
             .flex_col()
             .gap(px(12.))
             .when(disabled, |d| d.opacity(0.55))
+            .child(quick_card)
             // Quest Button live preview
             .child(
                 div()
@@ -1610,13 +1984,21 @@ impl Root {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(color("--text-strong"))
-                                    .child("Quest Button Preview"),
+                                    .child(if ru {
+                                        "Предпросмотр кнопки заданий"
+                                    } else {
+                                        "Quest Button Preview"
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(color("--text-muted"))
-                                    .child(format!("Ignored Quests: {ignored_count}")),
+                                    .child(if ru {
+                                        format!("Скрытых заданий: {ignored_count}")
+                                    } else {
+                                        format!("Ignored Quests: {ignored_count}")
+                                    }),
                             ),
                     )
                     .child(
@@ -1663,7 +2045,11 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Quest Status Order & Visibility"),
+                            .child(if ru {
+                                "Порядок и видимость групп заданий"
+                            } else {
+                                "Quest Status Order & Visibility"
+                            }),
                     )
                     .children(status_rows),
             )
@@ -1688,7 +2074,11 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Fetch Quests Now")
+                            .child(if ru {
+                                "Обновить задания сейчас"
+                            } else {
+                                "Fetch Quests Now"
+                            })
                             .when(!disabled, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| {
                                     this.questify_fetch_quests_now(cx);
@@ -1716,7 +2106,11 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Reset Ignored List"),
+                            .child(if ru {
+                                "Очистить скрытые"
+                            } else {
+                                "Reset Ignored List"
+                            }),
                     )
                     .child(
                         div()
@@ -1732,7 +2126,11 @@ impl Root {
                             .text_size(px(13.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--control-secondary-text-default"))
-                            .child("Clear Saved Resume Queue")
+                            .child(if ru {
+                                "Очистить очередь"
+                            } else {
+                                "Clear Saved Resume Queue"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 clear_saved_resume_queue();
                                 this.questify_clear_queue(cx);
@@ -1758,15 +2156,21 @@ impl Root {
                                 .text_size(px(13.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(color("--text-strong"))
-                                .child(format!(
-                                    "Auto-Complete Enabled (Active / Queued: {queued})"
-                                )),
+                                .child(if ru {
+                                    format!("Автопрохождение активно (в работе / очереди: {queued})")
+                                } else {
+                                    format!("Auto-Complete Enabled (Active / Queued: {queued})")
+                                }),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(color("--text-muted"))
-                                .child("Auto-complete sends quest enrollment, video-progress, heartbeat, and (for Activity achievement quests) temporary OAuth2 + discordsays.com progress requests. All automation switches are off by default."),
+                                .child(if ru {
+                                    "Плагин отправляет запросы принятия задания, видео-прогресса, heartbeat и (для достижений в активностях) временный OAuth2 + discordsays.com."
+                                } else {
+                                    "Auto-complete sends quest enrollment, video-progress, heartbeat, and (for Activity achievement quests) temporary OAuth2 + discordsays.com progress requests. All automation switches are off by default."
+                                }),
                         ),
                 )
             })
