@@ -731,7 +731,7 @@ impl Root {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> Option<AnyElement> {
-        if self.splash.done {
+        if self.splash.done || self.settings.is_some() {
             return None;
         }
         let elapsed = self.splash.started.elapsed();
@@ -901,23 +901,78 @@ impl Root {
                             )
                             .child(
                                 div()
-                                    .id("loading-offline-retry")
-                                    .h(px(28.))
-                                    .px(px(14.))
-                                    .rounded(px(6.))
-                                    .bg(color("--control-secondary-background-default"))
-                                    .hover(|s| s.bg(color("--control-secondary-background-hover")))
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.retry_gateway_reconnect(cx);
-                                    }))
-                                    .child("Retry now"),
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .id("loading-offline-retry")
+                                            .h(px(28.))
+                                            .px(px(14.))
+                                            .rounded(px(6.))
+                                            .bg(color("--control-secondary-background-default"))
+                                            .hover(|s| {
+                                                s.bg(color("--control-secondary-background-hover"))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--text-strong"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.retry_gateway_reconnect(cx);
+                                            }))
+                                            .child("Retry now"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("loading-offline-proxy")
+                                            .h(px(28.))
+                                            .px(px(14.))
+                                            .rounded(px(6.))
+                                            .bg(color("--control-primary-background-default"))
+                                            .hover(|s| {
+                                                s.bg(color("--control-primary-background-hover"))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--white"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_settings_page("proxy", cx);
+                                            }))
+                                            .child("Proxy Settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("loading-offline-logout")
+                                            .h(px(28.))
+                                            .px(px(14.))
+                                            .rounded(px(6.))
+                                            .bg(color("--control-secondary-background-default"))
+                                            .hover(|s| {
+                                                s.bg(color("--control-secondary-background-hover"))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--text-strong"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.leave_for_logout(cx);
+                                                cx.emit(super::RootEvent::LogOut);
+                                            }))
+                                            .child("Log Out"),
+                                    ),
                             )
                     })),
             );

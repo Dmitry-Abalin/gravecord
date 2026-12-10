@@ -896,10 +896,10 @@ pub fn color_override(name: &str, base_theme: Theme) -> Option<Rgba> {
     if resolved.background.is_active() {
         let base_packed = base_theme.get(name)?;
         let alpha_factor = match name {
-            "--background-base-lowest" | "--app-frame-background" => Some(0.58_f32),
-            "--background-base-lower" | "--channel-background-default" => Some(0.68_f32),
+            "--background-base-lowest" | "--app-frame-background" => Some(0.48_f32),
+            "--background-base-lower" | "--channel-background-default" => Some(0.54_f32),
             "--background-base-low" | "--chat-background-default" | "--chat-background" => {
-                Some(0.76_f32)
+                Some(0.48_f32)
             }
             _ => None,
         }?;
