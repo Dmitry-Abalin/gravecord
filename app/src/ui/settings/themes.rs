@@ -875,6 +875,225 @@ impl Root {
                 }
             }));
 
+        let tf = cfg.backdrop_transform;
+        let bg_preview = themes::backdrop_image(crate::ui::theme(), 320.0, 180.0).map(|(pic, bg, fit)| {
+            let obj_fit = match fit {
+                themes::BackdropFit::Cover | themes::BackdropFit::Stretch => gpui::ObjectFit::Fill,
+                themes::BackdropFit::Contain => gpui::ObjectFit::Contain,
+            };
+            let fit_btn = |id: &'static str, label: &'static str, target: themes::BackdropFit| {
+                let selected = tf.fit == target;
+                let mut next_tf = tf;
+                next_tf.fit = target;
+                div()
+                    .id(id)
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(if selected {
+                        color("--background-brand")
+                    } else {
+                        color("--background-mod-subtle")
+                    })
+                    .text_size(px(12.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(if selected {
+                        color("--white")
+                    } else {
+                        color("--text-muted")
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        themes::set_backdrop_transform(next_tf);
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+
+            let preview_frame = div()
+                .relative()
+                .w(px(320.))
+                .h(px(180.))
+                .flex_none()
+                .rounded(px(8.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(color("--border-normal"))
+                .bg(solid("--background-base-lowest"))
+                .child(
+                    img(pic)
+                        .size_full()
+                        .object_fit(obj_fit)
+                        .opacity(bg.opacity),
+                )
+                .when_some(bg.shading, |d, shade| {
+                    d.child(div().absolute().inset_0().bg(rgba(shade)))
+                })
+                .child(
+                    // Translucent Gravecord window layout wireframe so the crop/stretch framing is obvious
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .child(
+                            div()
+                                .w(px(26.))
+                                .h_full()
+                                .bg(rgba(0x0000_0048))
+                                .border_r_1()
+                                .border_color(rgba(0xffff_ff22)),
+                        )
+                        .child(
+                            div()
+                                .w(px(76.))
+                                .h_full()
+                                .bg(rgba(0x0000_0055))
+                                .border_r_1()
+                                .border_color(rgba(0xffff_ff22)),
+                        )
+                        .child(div().flex_1().h_full().bg(rgba(0x0000_0036))),
+                );
+
+            let controls_col = div()
+                .flex_1()
+                .min_w(px(220.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(subtle("Fit:"))
+                        .child(fit_btn("themes-fit-cover", "Cover", themes::BackdropFit::Cover))
+                        .child(fit_btn("themes-fit-stretch", "Stretch", themes::BackdropFit::Stretch))
+                        .child(fit_btn("themes-fit-contain", "Contain", themes::BackdropFit::Contain)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(subtle(format!("Rotate ({}°):", tf.rotation_deg)))
+                        .child(
+                            small_btn("themes-bg-rot-l", "-90°", ButtonKind::Secondary).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut next = tf;
+                                    next.rotation_deg = (tf.rotation_deg + 270) % 360;
+                                    themes::set_backdrop_transform(next);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            small_btn("themes-bg-rot-r", "+90°", ButtonKind::Secondary).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut next = tf;
+                                    next.rotation_deg = (tf.rotation_deg + 90) % 360;
+                                    themes::set_backdrop_transform(next);
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(subtle(format!("Zoom ({}%):", tf.zoom_percent)))
+                        .child(
+                            small_btn("themes-bg-zoom-out", "-10%", ButtonKind::Secondary).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut next = tf;
+                                    next.zoom_percent = tf.zoom_percent.saturating_sub(10).max(100);
+                                    themes::set_backdrop_transform(next);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            small_btn("themes-bg-zoom-in", "+10%", ButtonKind::Secondary).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut next = tf;
+                                    next.zoom_percent = tf.zoom_percent.saturating_add(10).min(250);
+                                    themes::set_backdrop_transform(next);
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(subtle(format!("Move ({}, {}):", tf.offset_x, tf.offset_y)))
+                        .child(
+                            small_btn("themes-bg-left", "←", ButtonKind::Secondary).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut next = tf;
+                                    next.offset_x = tf.offset_x.saturating_sub(10).max(-50);
+                                    themes::set_backdrop_transform(next);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            small_btn("themes-bg-up", "↑", ButtonKind::Secondary).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut next = tf;
+                                    next.offset_y = tf.offset_y.saturating_sub(10).max(-50);
+                                    themes::set_backdrop_transform(next);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            small_btn("themes-bg-down", "↓", ButtonKind::Secondary).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut next = tf;
+                                    next.offset_y = tf.offset_y.saturating_add(10).min(50);
+                                    themes::set_backdrop_transform(next);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            small_btn("themes-bg-right", "→", ButtonKind::Secondary).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut next = tf;
+                                    next.offset_x = tf.offset_x.saturating_add(10).min(50);
+                                    themes::set_backdrop_transform(next);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            small_btn("themes-bg-reset", "Reset", ButtonKind::Secondary).on_click(
+                                cx.listener(|_, _, _, cx| {
+                                    themes::reset_backdrop_transform();
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                );
+
+            div()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap(px(12.))
+                .child(preview_frame)
+                .child(controls_col)
+                .into_any_element()
+        });
+
         div()
             .p(px(14.))
             .rounded(px(8.))
@@ -884,6 +1103,7 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(12.))
+            .when_some(bg_preview, |d, pv| d.child(pv))
             .child(
                 div()
                     .flex()

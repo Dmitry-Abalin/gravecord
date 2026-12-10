@@ -10,6 +10,7 @@ use dc_themes::{
 };
 use dc_tokens::Theme;
 use gpui::{RenderImage, Rgba, rgba};
+use image::ImageDecoder as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,44 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HAS_BACKDROP: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackdropFit {
+    #[default]
+    Cover,
+    Stretch,
+    Contain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackdropTransform {
+    #[serde(default)]
+    pub fit: BackdropFit,
+    #[serde(default)]
+    pub rotation_deg: u16,
+    #[serde(default = "default_zoom")]
+    pub zoom_percent: u16,
+    #[serde(default)]
+    pub offset_x: i8,
+    #[serde(default)]
+    pub offset_y: i8,
+}
+
+fn default_zoom() -> u16 {
+    100
+}
+
+impl Default for BackdropTransform {
+    fn default() -> Self {
+        Self {
+            fit: BackdropFit::Cover,
+            rotation_deg: 0,
+            zoom_percent: 100,
+            offset_x: 0,
+            offset_y: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemesConfig {
     #[serde(default = "default_true")]
@@ -49,6 +88,8 @@ pub struct ThemesConfig {
     pub custom_backdrop_path: Option<String>,
     #[serde(default)]
     pub backdrop_darken_percent: Option<u8>,
+    #[serde(default)]
+    pub backdrop_transform: BackdropTransform,
 }
 
 fn default_true() -> bool {
@@ -151,7 +192,7 @@ struct ThemeRuntime {
     in_flight: HashSet<String>,
     failed_urls: HashMap<String, String>,
     registered_font_paths: HashSet<PathBuf>,
-    backdrop_cache: Option<BackdropCache>,
+    backdrop_cache: Vec<BackdropCache>,
     thumb_cache: HashMap<String, Arc<RenderImage>>,
     thumb_in_flight: HashSet<String>,
     thumb_failed: HashSet<String>,
@@ -178,7 +219,7 @@ impl Default for ThemeRuntime {
             in_flight: HashSet::new(),
             failed_urls: HashMap::new(),
             registered_font_paths: HashSet::new(),
-            backdrop_cache: None,
+            backdrop_cache: Vec::new(),
             thumb_cache: HashMap::new(),
             thumb_in_flight: HashSet::new(),
             thumb_failed: HashSet::new(),
@@ -354,7 +395,7 @@ fn persist_locked(rt: &ThemeRuntime) {
 
 fn bump_generation_locked(rt: &mut ThemeRuntime) {
     rt.compiled = None;
-    rt.backdrop_cache = None;
+    rt.backdrop_cache.clear();
     GENERATION.fetch_add(1, Ordering::Relaxed);
     sync_flags_locked(rt);
 }
@@ -475,8 +516,8 @@ pub fn set_custom_backdrop_from_file(source: &Path) -> anyhow::Result<String> {
     if bytes.is_empty() || bytes.len() > MAX_BG_BYTES {
         anyhow::bail!("Image must be non-empty and under 12 MiB.");
     }
-    image::load_from_memory(&bytes)
-        .map_err(|e| anyhow::anyhow!("Unsupported image format: {e}"))?;
+    decode_image_with_exif(&bytes)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported image format"))?;
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
@@ -490,6 +531,7 @@ pub fn set_custom_backdrop_from_file(source: &Path) -> anyhow::Result<String> {
     let mut rt = lock_rt();
     ensure_loaded_locked(&mut rt);
     rt.config.custom_backdrop_path = Some(dest.to_string_lossy().into_owned());
+    rt.config.backdrop_transform = BackdropTransform::default();
     rt.config.enabled = true;
     persist_locked(&rt);
     bump_generation_locked(&mut rt);
@@ -498,6 +540,25 @@ pub fn set_custom_backdrop_from_file(source: &Path) -> anyhow::Result<String> {
         .and_then(|s| s.to_str())
         .unwrap_or("wallpaper")
         .to_owned())
+}
+
+pub fn set_backdrop_transform(mut transform: BackdropTransform) {
+    transform.rotation_deg = ((transform.rotation_deg / 90) % 4) * 90;
+    transform.zoom_percent = transform.zoom_percent.clamp(100, 250);
+    transform.offset_x = transform.offset_x.clamp(-50, 50);
+    transform.offset_y = transform.offset_y.clamp(-50, 50);
+
+    let mut rt = lock_rt();
+    ensure_loaded_locked(&mut rt);
+    if rt.config.backdrop_transform != transform {
+        rt.config.backdrop_transform = transform;
+        persist_locked(&rt);
+        bump_generation_locked(&mut rt);
+    }
+}
+
+pub fn reset_backdrop_transform() {
+    set_backdrop_transform(BackdropTransform::default());
 }
 
 pub fn clear_custom_backdrop() {
@@ -1069,7 +1130,7 @@ pub fn handle_fetched_bytes(key: &str, bytes: Option<&[u8]>, err: Option<&str>) 
                 && write_atomic(&path, data).is_ok()
             {
                 rt.failed_urls.remove(url);
-                rt.backdrop_cache = None;
+                rt.backdrop_cache.clear();
                 bump_generation_locked(&mut rt);
             } else {
                 rt.failed_urls
@@ -1081,7 +1142,11 @@ pub fn handle_fetched_bytes(key: &str, bytes: Option<&[u8]>, err: Option<&str>) 
 }
 
 /// Builds or returns the cached `RenderImage` for the active CSS wallpaper or `linear-gradient(...)`.
-pub fn backdrop_image(base_theme: Theme) -> Option<(Arc<RenderImage>, ThemeBackground)> {
+pub fn backdrop_image(
+    base_theme: Theme,
+    target_w: f32,
+    target_h: f32,
+) -> Option<(Arc<RenderImage>, ThemeBackground, BackdropFit)> {
     if !ACTIVE.load(Ordering::Relaxed) {
         return None;
     }
@@ -1092,7 +1157,27 @@ pub fn backdrop_image(base_theme: Theme) -> Option<(Arc<RenderImage>, ThemeBackg
         return None;
     }
 
+    let transform = rt.config.backdrop_transform;
+    let aspect = if target_w > 1.0 && target_h > 1.0 {
+        (target_w / target_h).clamp(0.3, 4.0)
+    } else {
+        16.0 / 9.0
+    };
+    let aspect_key = if transform.fit == BackdropFit::Cover {
+        (aspect * 20.0).round() as i32
+    } else {
+        0
+    };
     let blur_key = (bg.blur_px * 10.0).round() as i32;
+    let transform_key = format!(
+        "f{:?}:r{}:z{}:x{}:y{}:a{}",
+        transform.fit,
+        transform.rotation_deg,
+        transform.zoom_percent,
+        transform.offset_x,
+        transform.offset_y,
+        aspect_key
+    );
     let cache_key = if let Some(ref url) = bg.image_url {
         if let Some(file_path) = url.strip_prefix("file://") {
             let meta = std::fs::metadata(file_path).ok();
@@ -1103,19 +1188,17 @@ pub fn backdrop_image(base_theme: Theme) -> Option<(Arc<RenderImage>, ThemeBackg
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let len = meta.map(|m| m.len()).unwrap_or(0);
-            format!("file:{file_path}:{len}:{stamp}:b{blur_key}")
+            format!("file:{file_path}:{len}:{stamp}:b{blur_key}:{transform_key}")
         } else {
-            format!("img:{url}:b{blur_key}")
+            format!("img:{url}:b{blur_key}:{transform_key}")
         }
     } else {
         let grad = bg.gradient.as_ref()?;
         format!("grad:{:.1}:{:?}", grad.angle_deg, grad.stops)
     };
 
-    if let Some(cache) = &rt.backdrop_cache
-        && cache.key == cache_key
-    {
-        return Some((cache.image.clone(), bg));
+    if let Some(cache) = rt.backdrop_cache.iter().find(|c| c.key == cache_key) {
+        return Some((cache.image.clone(), bg, transform.fit));
     }
 
     let rendered = if let Some(ref url) = bg.image_url {
@@ -1125,21 +1208,108 @@ pub fn backdrop_image(base_theme: Theme) -> Option<(Arc<RenderImage>, ThemeBackg
             let path = cached_bg_path(url)?;
             std::fs::read(&path).ok()?
         };
-        build_wallpaper_render_image(&bytes, bg.blur_px)?
+        build_wallpaper_render_image(&bytes, bg.blur_px, transform, aspect)?
     } else {
         let grad = bg.gradient.as_ref()?;
         build_gradient_render_image(grad)?
     };
 
-    rt.backdrop_cache = Some(BackdropCache {
+    if rt.backdrop_cache.len() >= 2 {
+        rt.backdrop_cache.remove(0);
+    }
+    rt.backdrop_cache.push(BackdropCache {
         key: cache_key,
         image: rendered.clone(),
     });
-    Some((rendered, bg))
+    Some((rendered, bg, transform.fit))
 }
 
-fn build_wallpaper_render_image(bytes: &[u8], blur_px: f32) -> Option<Arc<RenderImage>> {
-    let img = image::load_from_memory(bytes).ok()?;
+fn decode_image_with_exif(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let decoded = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_decoder().ok())
+        .and_then(|mut decoder| {
+            let orientation = decoder
+                .orientation()
+                .unwrap_or(image::metadata::Orientation::NoTransforms);
+            let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+            img.apply_orientation(orientation);
+            Some(img)
+        });
+    decoded.or_else(|| image::load_from_memory(bytes).ok())
+}
+
+fn crop_with_zoom_and_pan(
+    img: image::DynamicImage,
+    base_w: f32,
+    base_h: f32,
+    transform: BackdropTransform,
+) -> image::DynamicImage {
+    let w = img.width().max(1);
+    let h = img.height().max(1);
+    let zoom = (transform.zoom_percent.clamp(100, 250) as f32) / 100.0;
+    let crop_w = (base_w / zoom).round().clamp(1.0, w as f32) as u32;
+    let crop_h = (base_h / zoom).round().clamp(1.0, h as f32) as u32;
+    if crop_w == w && crop_h == h {
+        return img;
+    }
+    let max_x = w.saturating_sub(crop_w);
+    let max_y = h.saturating_sub(crop_h);
+    let fx = (f32::from(transform.offset_x.clamp(-50, 50)) + 50.0) / 100.0;
+    let fy = (f32::from(transform.offset_y.clamp(-50, 50)) + 50.0) / 100.0;
+    let x = (max_x as f32 * fx).round().clamp(0.0, max_x as f32) as u32;
+    let y = (max_y as f32 * fy).round().clamp(0.0, max_y as f32) as u32;
+    img.crop_imm(x, y, crop_w, crop_h)
+}
+
+fn apply_backdrop_transform(
+    mut img: image::DynamicImage,
+    transform: BackdropTransform,
+    target_aspect: f32,
+) -> image::DynamicImage {
+    img = match (transform.rotation_deg / 90) % 4 {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        3 => img.rotate270(),
+        _ => img,
+    };
+    let w = img.width().max(1) as f32;
+    let h = img.height().max(1) as f32;
+    match transform.fit {
+        BackdropFit::Cover => {
+            let safe_aspect = if target_aspect.is_finite() && target_aspect > 0.1 {
+                target_aspect
+            } else {
+                w / h
+            };
+            let img_aspect = w / h;
+            let (base_w, base_h) = if img_aspect > safe_aspect {
+                (h * safe_aspect, h)
+            } else {
+                (w, w / safe_aspect)
+            };
+            crop_with_zoom_and_pan(img, base_w.min(w), base_h.min(h), transform)
+        }
+        BackdropFit::Stretch => {
+            if transform.zoom_percent > 100 {
+                crop_with_zoom_and_pan(img, w, h, transform)
+            } else {
+                img
+            }
+        }
+        BackdropFit::Contain => img,
+    }
+}
+
+fn build_wallpaper_render_image(
+    bytes: &[u8],
+    blur_px: f32,
+    transform: BackdropTransform,
+    target_aspect: f32,
+) -> Option<Arc<RenderImage>> {
+    let img = decode_image_with_exif(bytes)?;
+    let img = apply_backdrop_transform(img, transform, target_aspect);
     // Keep GPU/RAM footprint lean: cap wallpaper to 1920x1080
     let img = if img.width() > 1920 || img.height() > 1080 {
         img.resize(1920, 1080, image::imageops::FilterType::Triangle)
@@ -1377,7 +1547,7 @@ pub fn handle_thumbnail_fetched(url: &str, bytes: Option<&[u8]>) {
 }
 
 fn build_thumbnail_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = decode_image_with_exif(bytes)?;
     let img = if img.width() > 320 || img.height() > 180 {
         img.resize(320, 180, image::imageops::FilterType::Triangle)
     } else {
@@ -1955,5 +2125,47 @@ mod tests {
             ":root { --main-color: #2780e6; }"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backdrop_transform_rotates_crops_and_deserializes_legacy_config() {
+        let legacy_json = br#"{"enabled":true,"enabled_files":[],"online_urls":[]}"#;
+        let parsed: ThemesConfig = serde_json::from_slice(legacy_json).unwrap();
+        assert_eq!(parsed.backdrop_transform, BackdropTransform::default());
+
+        let img = image::DynamicImage::new_rgba8(200, 100);
+        let rotated = apply_backdrop_transform(
+            img.clone(),
+            BackdropTransform {
+                fit: BackdropFit::Stretch,
+                rotation_deg: 90,
+                ..Default::default()
+            },
+            16.0 / 9.0,
+        );
+        assert_eq!((rotated.width(), rotated.height()), (100, 200));
+
+        let covered = apply_backdrop_transform(
+            img.clone(),
+            BackdropTransform {
+                fit: BackdropFit::Cover,
+                ..Default::default()
+            },
+            1.0,
+        );
+        assert_eq!((covered.width(), covered.height()), (100, 100));
+
+        let zoomed = apply_backdrop_transform(
+            img,
+            BackdropTransform {
+                fit: BackdropFit::Cover,
+                zoom_percent: 200,
+                offset_x: 50,
+                offset_y: -50,
+                ..Default::default()
+            },
+            1.0,
+        );
+        assert_eq!((zoomed.width(), zoomed.height()), (50, 50));
     }
 }
