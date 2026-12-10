@@ -1489,34 +1489,8 @@ impl Root {
         open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let guild_icon = |guild: &PickableGuild, size: f32| {
-            let picture = guild
-                .id
-                .parse::<dc_state::Id>()
-                .ok()
-                .and_then(|id| self.images.get(&format!("guild:{id}")).cloned());
-            let initials: String = guild
-                .name
-                .split_whitespace()
-                .filter_map(|word| word.chars().next())
-                .take(3)
-                .collect();
-            div()
-                .size(px(size))
-                .flex_none()
-                .rounded_full()
-                .overflow_hidden()
-                .bg(color("--background-mod-strong"))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.))
-                .text_color(color("--text-default"))
-                .map(|this| match picture {
-                    Some(picture) => this.child(img(picture).size(px(size)).rounded_full()),
-                    None => this.child(initials),
-                })
-        };
+        // The design system's select (as `security_actions_select`): the chosen server's name, or the placeholder,
+        // and the chevron; open, the field takes the focused border and the chevron turns.
         let field = div()
             .id("oauth-guild-select")
             .h(px(40.))
@@ -1536,7 +1510,7 @@ impl Root {
             .text_size(px(16.))
             .line_height(px(20.))
             .map(|this| match chosen {
-                Some(guild) => this.child(guild_icon(guild, 24.)).child(
+                Some(guild) => this.child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
@@ -1557,47 +1531,68 @@ impl Root {
                 }),
             )
             .on_click(cx.listener(|this, _, _, cx| this.oauth_toggle_picker(cx)));
+        // The list floats under the field, over the rest of the modal: the server names, the chosen one checked.
         let list = open.then(|| {
-            div()
-                .id("oauth-guild-list")
-                .mt(px(4.))
-                .max_h(px(5. * 40.))
-                .overflow_y_scroll()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(color("--border-subtle"))
-                .bg(color("--background-surface-higher"))
-                .flex()
-                .flex_col()
-                .children(guilds.iter().enumerate().map(|(at, guild)| {
-                    let id = guild.id.clone();
-                    let picked = chosen.is_some_and(|chosen| chosen.id == guild.id);
-                    div()
-                        .id(("oauth-guild", at))
-                        .h(px(40.))
-                        .flex_none()
-                        .px(px(12.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .cursor_pointer()
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .text_color(color("--text-default"))
-                        .when(picked, |this| this.bg(color("--background-mod-normal")))
-                        .hover(|style| style.bg(color("--background-mod-subtle")))
-                        .child(guild_icon(guild, 24.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .child(guild.name.clone()),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.oauth_pick_guild(id.clone(), cx);
-                        }))
-                }))
+            deferred(
+                div()
+                    .id("oauth-guild-list")
+                    .occlude()
+                    .absolute()
+                    .top(px(44.))
+                    .left_0()
+                    .right_0()
+                    .max_h(px(5. * 40. + 8.))
+                    .overflow_y_scroll()
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-surface-higher"))
+                    .shadow(vec![super::shadow_high()])
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        if let Some(flow) = this.activities.oauth.as_mut() {
+                            flow.picker_open = false;
+                        }
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .children(guilds.iter().enumerate().map(|(at, guild)| {
+                        let id = guild.id.clone();
+                        let picked = chosen.is_some_and(|chosen| chosen.id == guild.id);
+                        div()
+                            .id(("oauth-guild", at))
+                            .flex_none()
+                            .h(px(40.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(color("--interactive-background-hover")))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .pl(px(8.))
+                                    .truncate()
+                                    .text_size(px(16.))
+                                    .text_color(color("--text-strong"))
+                                    .child(guild.name.clone()),
+                            )
+                            .when(picked, |this| {
+                                this.child(div().px(px(4.)).child(icon(
+                                    "select_check",
+                                    20.,
+                                    "--text-strong",
+                                )))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.oauth_pick_guild(id.clone(), cx);
+                            }))
+                    })),
+            )
+            .with_priority(2)
         });
         div()
             .flex()
@@ -1611,8 +1606,7 @@ impl Root {
                     .text_color(color("--text-strong"))
                     .child(plain(spec::ADD_TO_SERVER, &[])),
             )
-            .child(field)
-            .children(list)
+            .child(div().relative().child(field).children(list))
             .child(
                 div()
                     .mt(px(8.))
@@ -2322,21 +2316,35 @@ impl Root {
             .bg(color("--background-mod-subtle"))
             .flex()
             .flex_col();
+        // The server picker sits in the box under the scope list, past a divider, as the official modal has it.
+        let picker = (guild_install && !on_permissions)
+            .then(|| self.oauth_server_picker(&guilds, chosen.as_ref(), picker_open, cx));
         let content = match (&chosen, on_permissions) {
             (Some(guild), true) => {
                 content.child(self.oauth_permissions(&app_name, guild, asked, granted, cx))
             }
-            _ => content.child(scope_list).child(detail_list),
+            _ => content
+                .child(scope_list)
+                .children(picker.map(|picker| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .my(px(20.))
+                                .h(px(1.))
+                                .bg(color("--background-mod-normal")),
+                        )
+                        .child(picker)
+                }))
+                .child(detail_list),
         };
-        let picker = (guild_install && !on_permissions)
-            .then(|| self.oauth_server_picker(&guilds, chosen.as_ref(), picker_open, cx));
         let authorize = div()
             .w(px(430.))
             .flex()
             .flex_col()
             .gap(px(24.))
             .child(head)
-            .children(picker)
             .child(content);
 
         let scrolled = scroll.clone();
