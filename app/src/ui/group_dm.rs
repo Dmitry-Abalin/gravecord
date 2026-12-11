@@ -658,9 +658,10 @@ impl Root {
                     .when(adding, |this| this.child(add_button)),
             )
             .child(
+                // `helperTextContainer_VhFsFg`: 418px wide; the longer non-friend text takes a second line.
                 div()
                     .mt(px(4.))
-                    .h(px(16.))
+                    .min_h(px(16.))
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(color("--text-subtle"))

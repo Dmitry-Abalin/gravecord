@@ -286,7 +286,11 @@ struct Adding {
 /// One person a link goes to, and where it stands.
 #[derive(Debug)]
 enum Stage {
+    /// Their DM was asked for.
     Dm(Id),
+    /// The link is being put in the send queue.
+    Linking(Id),
+    /// The link is in the send queue under this nonce.
     Message(Id, String),
 }
 
@@ -299,6 +303,37 @@ struct Batch {
     current: Option<Stage>,
     sent: Vec<String>,
     failed: Vec<String>,
+}
+
+/// What the app does for an answer.
+pub(super) enum Effect {
+    Request(Request),
+    /// A new DM or group, or the group a DM became: stored and opened.
+    Opened(Value),
+    /// The DM a link goes to: stored.
+    Stored(Value),
+    /// The group's invite code, which the picker's invite link shows.
+    Code(Id, String),
+    /// The link into the person's DM; [`Flow::link_queued`] hears how that went.
+    Link {
+        channel: Id,
+        user: Id,
+        dm: Id,
+        link: String,
+    },
+    Captcha(CaptchaChallenge, bool, PendingRestRequest),
+    LimitedAccess,
+    Toast {
+        text: String,
+        critical: bool,
+    },
+}
+
+fn critical(key: &str) -> Effect {
+    Effect::Toast {
+        text: dc_intl::t(key).to_owned(),
+        critical: true,
+    }
 }
 
 /// The requests of this file waiting for their answers.
@@ -315,6 +350,349 @@ pub(crate) struct Flow {
     /// Capture only: the requests are written here instead of sent, and the answers come from the script.
     #[cfg(feature = "capture")]
     script: Option<Vec<String>>,
+}
+
+impl Flow {
+    /// The first requests of a plan (an open DM needs none).
+    pub(super) fn start(&mut self, plan: Plan, keep: &dyn Fn(Id) -> bool) -> Vec<Effect> {
+        match plan {
+            Plan::Open(_) => Vec::new(),
+            Plan::Create { create, invite } => {
+                let request = create_request(&create);
+                self.create = Some((create, invite));
+                vec![Effect::Request(request)]
+            }
+            Plan::Add {
+                channel,
+                users,
+                invite,
+            } => {
+                let first = users[0];
+                self.adds.push(Adding {
+                    channel,
+                    rest: users[1..].to_vec(),
+                    waiting: vec![add_key(channel, first)],
+                    first_done: false,
+                    invite,
+                });
+                vec![Effect::Request(add_request(channel, first))]
+            }
+            Plan::Invite { channel, invite } => self.invite(channel, invite, keep),
+        }
+    }
+
+    /// `ey`: the invite link for the people who could not join, bots and unknown people left out by `keep`.
+    fn invite(&mut self, channel: Id, users: Vec<Id>, keep: &dyn Fn(Id) -> bool) -> Vec<Effect> {
+        let users: Vec<Id> = users.into_iter().filter(|user| keep(*user)).collect();
+        if users.is_empty() {
+            return Vec::new();
+        }
+        self.invites.push((channel, users));
+        vec![Effect::Request(invite_request(channel))]
+    }
+
+    /// The answer to the request of `key`; nothing for a key that is not waiting.
+    pub(super) fn answered(
+        &mut self,
+        key: &str,
+        report: &Value,
+        keep: &dyn Fn(Id) -> bool,
+        name: &dyn Fn(Id) -> String,
+    ) -> Vec<Effect> {
+        if key == CREATE_KEY {
+            return self.create_answered(report, keep);
+        }
+        let ids = |rest: &str| -> Vec<Id> {
+            rest.split(':')
+                .filter_map(|part| part.parse::<Id>().ok())
+                .collect()
+        };
+        if let Some(rest) = key.strip_prefix(&format!("{KEY_PREFIX}add:")) {
+            return match ids(rest)[..] {
+                [channel, _] => self.add_answered(key, channel, report, keep),
+                _ => Vec::new(),
+            };
+        }
+        if let Some(rest) = key.strip_prefix(&format!("{KEY_PREFIX}invite:")) {
+            return match ids(rest)[..] {
+                [channel] => self.invite_answered(channel, report),
+                _ => Vec::new(),
+            };
+        }
+        if let Some(rest) = key.strip_prefix(&format!("{KEY_PREFIX}invite-dm:")) {
+            return match ids(rest)[..] {
+                [channel, user] => self.invite_dm_answered(channel, user, report, name),
+                _ => Vec::new(),
+            };
+        }
+        Vec::new()
+    }
+
+    /// `openPrivateChannel` / `createGroupDmShell` answered: the group opened and its invites, or `tn`'s toast
+    /// (after the limited access modal for a quarantined account), or the captcha.
+    fn create_answered(&mut self, report: &Value, keep: &dyn Fn(Id) -> bool) -> Vec<Effect> {
+        let Some((create, invite)) = self.create.clone() else {
+            return Vec::new();
+        };
+        match answer(report) {
+            Answer::Captcha(challenge, invalid) => {
+                let Request::RestWithContext {
+                    method,
+                    route,
+                    body,
+                    context,
+                    ..
+                } = create_request(&create)
+                else {
+                    return Vec::new();
+                };
+                let pending = PendingRestRequest {
+                    key: CREATE_KEY.to_owned(),
+                    method,
+                    route,
+                    body,
+                    rest_context: Some(context),
+                    context: CaptchaContext::GroupDm {
+                        key: CREATE_KEY.to_owned(),
+                    },
+                };
+                vec![Effect::Captcha(challenge, invalid, pending)]
+            }
+            Answer::Done(body) => {
+                self.create = None;
+                let channel = channel_id(&body);
+                let mut out = vec![Effect::Opened(body)];
+                if let Some(channel) = channel {
+                    out.extend(self.invite(channel, invite, keep));
+                }
+                out
+            }
+            Answer::Failed { quarantined } => {
+                self.create = None;
+                let mut out = Vec::new();
+                if quarantined {
+                    out.push(Effect::LimitedAccess);
+                }
+                out.push(critical("fEptJP"));
+                out
+            }
+        }
+    }
+
+    /// The captcha of `key` closed unsolved: the create was refused.
+    pub(super) fn cancelled(&mut self, key: &str) {
+        if key == CREATE_KEY && self.create.take().is_some() {
+            self.toast = Some(dc_intl::t("fEptJP").to_owned());
+        }
+    }
+
+    /// A `PUT` answered. The first one's answer on a 1:1 DM is the new group, where the rest go; a refusal stays
+    /// where it was (`addRecipient` catches it). When all are answered the invites go to where they went.
+    fn add_answered(
+        &mut self,
+        key: &str,
+        channel: Id,
+        report: &Value,
+        keep: &dyn Fn(Id) -> bool,
+    ) -> Vec<Effect> {
+        let Some(at) = self
+            .adds
+            .iter()
+            .position(|adding| adding.waiting.iter().any(|waiting| waiting == key))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let adding = &mut self.adds[at];
+        adding.waiting.retain(|waiting| waiting != key);
+        if !adding.first_done && channel == adding.channel {
+            adding.first_done = true;
+            // `201 === status`: the answer is a channel, the group the DM became.
+            if report["ok"] == true
+                && let Some(group) = channel_id(&report["body"]).filter(|id| *id != adding.channel)
+            {
+                adding.channel = group;
+                out.push(Effect::Opened(report["body"].clone()));
+            }
+            let target = adding.channel;
+            for user in std::mem::take(&mut adding.rest) {
+                adding.waiting.push(add_key(target, user));
+                out.push(Effect::Request(add_request(target, user)));
+            }
+        }
+        if adding.first_done && adding.waiting.is_empty() {
+            let adding = self.adds.remove(at);
+            out.extend(self.invite(adding.channel, adding.invite, keep));
+        }
+        out
+    }
+
+    fn invite_answered(&mut self, channel: Id, report: &Value) -> Vec<Effect> {
+        let Some(at) = self.invites.iter().position(|(known, _)| *known == channel) else {
+            return Vec::new();
+        };
+        let (_, users) = self.invites.remove(at);
+        let code = (report["ok"] == true)
+            .then(|| report["body"]["code"].as_str())
+            .flatten();
+        let Some(code) = code else {
+            return vec![critical("iRntUl")];
+        };
+        self.batches.push(Batch {
+            channel,
+            link: format!("https://discord.gg/{code}"),
+            queue: users.into(),
+            current: None,
+            sent: Vec::new(),
+            failed: Vec::new(),
+        });
+        let mut out = vec![Effect::Code(channel, code.to_owned())];
+        out.extend(self.pump(channel));
+        out
+    }
+
+    /// The next person of the batch, or its toast when everyone had their turn.
+    fn pump(&mut self, channel: Id) -> Vec<Effect> {
+        let Some(at) = self
+            .batches
+            .iter()
+            .position(|batch| batch.channel == channel)
+        else {
+            return Vec::new();
+        };
+        let batch = &mut self.batches[at];
+        if batch.current.is_some() {
+            return Vec::new();
+        }
+        if let Some(user) = batch.queue.pop_front() {
+            batch.current = Some(Stage::Dm(user));
+            return vec![Effect::Request(invite_dm_request(channel, user))];
+        }
+        let batch = self.batches.remove(at);
+        if !batch.failed.is_empty() {
+            vec![Effect::Toast {
+                text: invites_toast(&batch.failed, false),
+                critical: true,
+            }]
+        } else if !batch.sent.is_empty() {
+            vec![Effect::Toast {
+                text: invites_toast(&batch.sent, true),
+                critical: false,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The person's turn ended.
+    fn turn_ended(
+        &mut self,
+        at: usize,
+        user: Id,
+        sent: bool,
+        name: &dyn Fn(Id) -> String,
+    ) -> Vec<Effect> {
+        let batch = &mut self.batches[at];
+        batch.current = None;
+        if sent {
+            batch.sent.push(name(user));
+        } else {
+            batch.failed.push(name(user));
+        }
+        let channel = batch.channel;
+        self.pump(channel)
+    }
+
+    /// `ensurePrivateChannel` answered: the link goes into the DM, or the person failed.
+    fn invite_dm_answered(
+        &mut self,
+        channel: Id,
+        user: Id,
+        report: &Value,
+        name: &dyn Fn(Id) -> String,
+    ) -> Vec<Effect> {
+        let Some(at) = self.batches.iter().position(|batch| {
+            batch.channel == channel
+                && matches!(batch.current, Some(Stage::Dm(waiting)) if waiting == user)
+        }) else {
+            return Vec::new();
+        };
+        let dm = (report["ok"] == true)
+            .then(|| channel_id(&report["body"]))
+            .flatten();
+        let Some(dm) = dm else {
+            return self.turn_ended(at, user, false, name);
+        };
+        let batch = &mut self.batches[at];
+        batch.current = Some(Stage::Linking(user));
+        vec![
+            Effect::Stored(report["body"].clone()),
+            Effect::Link {
+                channel,
+                user,
+                dm,
+                link: batch.link.clone(),
+            },
+        ]
+    }
+
+    /// The link went into the send queue under `nonce`, or no message was made.
+    pub(super) fn link_queued(
+        &mut self,
+        channel: Id,
+        user: Id,
+        nonce: Option<String>,
+        name: &dyn Fn(Id) -> String,
+    ) -> Vec<Effect> {
+        let Some(at) = self.batches.iter().position(|batch| {
+            batch.channel == channel
+                && matches!(batch.current, Some(Stage::Linking(waiting)) if waiting == user)
+        }) else {
+            return Vec::new();
+        };
+        match nonce {
+            Some(nonce) => {
+                self.batches[at].current = Some(Stage::Message(user, nonce));
+                Vec::new()
+            }
+            None => self.turn_ended(at, user, false, name),
+        }
+    }
+
+    /// A message of the send queue ended; when it was an invite link, the person's turn ends with it.
+    pub(super) fn message_ended(
+        &mut self,
+        nonce: &str,
+        sent: bool,
+        name: &dyn Fn(Id) -> String,
+    ) -> Vec<Effect> {
+        let found = self
+            .batches
+            .iter()
+            .enumerate()
+            .find_map(|(at, batch)| match &batch.current {
+                Some(Stage::Message(user, waiting)) if waiting == nonce => Some((at, *user)),
+                _ => None,
+            });
+        match found {
+            Some((at, user)) => self.turn_ended(at, user, sent, name),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// `getName`: the global name, else the username.
+fn name_of(stores: &dc_state::Stores, user: Id) -> String {
+    stores
+        .users
+        .get(&user)
+        .map(|user| user.display_name().to_owned())
+        .unwrap_or_default()
+}
+
+/// Whether a link goes to `user`: someone known who is not a bot.
+fn kept(stores: &dc_state::Stores, user: Id) -> bool {
+    stores.users.get(&user).is_some_and(|user| !user.bot)
 }
 
 impl Root {
@@ -385,31 +763,59 @@ impl Root {
             |user| self.group_dm_joins(user),
             |user| self.group_dm_open_dm(user),
         );
-        match plan {
-            Plan::Open(channel) => self.select_home(Some(channel)),
-            Plan::Create { create, invite } => {
-                self.group_dm_send(create_request(&create));
-                self.group_dm_flow.create = Some((create, invite));
-            }
-            Plan::Add {
-                channel,
-                users,
-                invite,
-            } => {
-                let first = users[0];
-                let key = add_key(channel, first);
-                self.group_dm_flow.adds.push(Adding {
-                    channel,
-                    rest: users[1..].to_vec(),
-                    waiting: vec![key],
-                    first_done: false,
-                    invite,
-                });
-                self.group_dm_send(add_request(channel, first));
-            }
-            Plan::Invite { channel, invite } => self.group_dm_invite(channel, invite),
+        if let Plan::Open(channel) = plan {
+            self.select_home(Some(channel));
         }
+        let stores = &self.stores;
+        let effects = self.group_dm_flow.start(plan, &|user| kept(stores, user));
+        self.group_dm_apply(effects, cx);
         cx.notify();
+    }
+
+    /// Does what the flow asks.
+    fn group_dm_apply(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                Effect::Request(request) => self.group_dm_send(request),
+                Effect::Opened(body) => {
+                    self.stores.add_private_channel(&body);
+                    if let Some(channel) = channel_id(&body) {
+                        self.select_home(Some(channel));
+                    }
+                }
+                Effect::Stored(body) => self.stores.add_private_channel(&body),
+                Effect::Code(channel, code) => {
+                    self.invite_codes.insert(channel, code);
+                }
+                Effect::Link {
+                    channel,
+                    user,
+                    dm,
+                    link,
+                } => {
+                    let nonce = self.group_dm_send_link(dm, link);
+                    let stores = &self.stores;
+                    let more = self
+                        .group_dm_flow
+                        .link_queued(channel, user, nonce, &|user| name_of(stores, user));
+                    self.group_dm_apply(more, cx);
+                }
+                Effect::Captcha(challenge, invalid, pending) => self.open_rest_captcha(
+                    challenge,
+                    pending,
+                    super::rest_captcha::invalid_retry_note(invalid),
+                    cx,
+                ),
+                Effect::LimitedAccess => self.limited_access_alert(cx),
+                Effect::Toast { text, critical } => {
+                    if critical {
+                        self.put_critical_toast(text, cx);
+                    } else {
+                        self.put_app_toast(text, true, cx);
+                    }
+                }
+            }
+        }
     }
 
     /// The answer to a request of this file; true when `key` was one.
@@ -422,255 +828,26 @@ impl Root {
         if !key.starts_with(KEY_PREFIX) {
             return false;
         }
-        if key == CREATE_KEY {
-            self.group_dm_create_answered(report, cx);
-        } else if let Some(rest) = key.strip_prefix(&format!("{KEY_PREFIX}add:")) {
-            self.group_dm_add_answered(key, rest, report);
-        } else if let Some(rest) = key.strip_prefix(&format!("{KEY_PREFIX}invite:")) {
-            if let Ok(channel) = rest.parse::<Id>() {
-                self.group_dm_invite_answered(channel, report, cx);
-            }
-        } else if let Some(rest) = key.strip_prefix(&format!("{KEY_PREFIX}invite-dm:")) {
-            let mut parts = rest.split(':').filter_map(|part| part.parse::<Id>().ok());
-            if let (Some(channel), Some(user)) = (parts.next(), parts.next()) {
-                self.group_dm_invite_dm_answered(channel, user, report, cx);
-            }
-        }
+        let stores = &self.stores;
+        let effects =
+            self.group_dm_flow
+                .answered(key, report, &|user| kept(stores, user), &|user| {
+                    name_of(stores, user)
+                });
+        self.group_dm_apply(effects, cx);
         cx.notify();
         true
     }
 
-    fn group_dm_create_answered(&mut self, report: &Value, cx: &mut Context<Self>) {
-        let Some((create, invite)) = self.group_dm_flow.create.clone() else {
-            return;
-        };
-        match answer(report) {
-            Answer::Captcha(challenge, invalid) => {
-                let Request::RestWithContext {
-                    method,
-                    route,
-                    body,
-                    context,
-                    ..
-                } = create_request(&create)
-                else {
-                    return;
-                };
-                self.open_rest_captcha(
-                    challenge,
-                    PendingRestRequest {
-                        key: CREATE_KEY.to_owned(),
-                        method,
-                        route,
-                        body,
-                        rest_context: Some(context),
-                        context: CaptchaContext::GroupDm {
-                            key: CREATE_KEY.to_owned(),
-                        },
-                    },
-                    super::rest_captcha::invalid_retry_note(invalid),
-                    cx,
-                );
-            }
-            Answer::Done(body) => {
-                self.group_dm_flow.create = None;
-                self.stores.add_private_channel(&body);
-                if let Some(channel) = channel_id(&body) {
-                    self.select_home(Some(channel));
-                    self.group_dm_invite(channel, invite);
-                }
-            }
-            Answer::Failed { quarantined } => {
-                self.group_dm_flow.create = None;
-                if quarantined {
-                    self.limited_access_alert(cx);
-                }
-                self.put_critical_toast(dc_intl::t("fEptJP").to_owned(), cx);
-            }
-        }
-    }
-
     /// The captcha of `key` closed unsolved: the create was refused.
     pub(super) fn group_dm_flow_cancelled(&mut self, key: &str) {
-        if key == CREATE_KEY && self.group_dm_flow.create.take().is_some() {
-            self.group_dm_flow.toast = Some(dc_intl::t("fEptJP").to_owned());
-        }
+        self.group_dm_flow.cancelled(key);
     }
 
     /// Shows the toast a place without a context left.
     pub(super) fn group_dm_flow_toast(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.group_dm_flow.toast.take() {
             self.put_critical_toast(text, cx);
-        }
-    }
-
-    /// A `PUT` answered. The first one's answer on a 1:1 DM is the new group, where the rest go; a refusal stays
-    /// where it was (`addRecipient` catches it).
-    fn group_dm_add_answered(&mut self, key: &str, rest: &str, report: &Value) {
-        let Some(at) = self
-            .group_dm_flow
-            .adds
-            .iter()
-            .position(|adding| adding.waiting.iter().any(|waiting| waiting == key))
-        else {
-            return;
-        };
-        let channel = rest.split(':').next().and_then(|id| id.parse::<Id>().ok());
-        let mut send = Vec::new();
-        {
-            let adding = &mut self.group_dm_flow.adds[at];
-            adding.waiting.retain(|waiting| waiting != key);
-            if !adding.first_done && channel == Some(adding.channel) {
-                adding.first_done = true;
-                // `201 === status`: the answer is a channel, the group the DM became.
-                let body = &report["body"];
-                if report["ok"] == true
-                    && let Some(group) = channel_id(body).filter(|id| *id != adding.channel)
-                {
-                    adding.channel = group;
-                    send.push(None);
-                }
-                let target = adding.channel;
-                for user in std::mem::take(&mut adding.rest) {
-                    adding.waiting.push(add_key(target, user));
-                    send.push(Some((target, user)));
-                }
-            }
-        }
-        if send.first() == Some(&None) {
-            self.stores.add_private_channel(&report["body"]);
-            let group = self.group_dm_flow.adds[at].channel;
-            self.select_home(Some(group));
-        }
-        for (target, user) in send.into_iter().flatten() {
-            self.group_dm_send(add_request(target, user));
-        }
-        let adding = &self.group_dm_flow.adds[at];
-        if adding.first_done && adding.waiting.is_empty() {
-            let adding = self.group_dm_flow.adds.remove(at);
-            self.group_dm_invite(adding.channel, adding.invite);
-        }
-    }
-
-    /// `ey`: the invite link for the people who could not join, bots and unknown people left out.
-    fn group_dm_invite(&mut self, channel: Id, users: Vec<Id>) {
-        let users: Vec<Id> = users
-            .into_iter()
-            .filter(|user| self.stores.users.get(user).is_some_and(|user| !user.bot))
-            .collect();
-        if users.is_empty() {
-            return;
-        }
-        self.group_dm_flow.invites.push((channel, users));
-        self.group_dm_send(invite_request(channel));
-    }
-
-    fn group_dm_invite_answered(&mut self, channel: Id, report: &Value, cx: &mut Context<Self>) {
-        let Some(at) = self
-            .group_dm_flow
-            .invites
-            .iter()
-            .position(|(known, _)| *known == channel)
-        else {
-            return;
-        };
-        let (_, users) = self.group_dm_flow.invites.remove(at);
-        let code = (report["ok"] == true)
-            .then(|| report["body"]["code"].as_str())
-            .flatten();
-        let Some(code) = code else {
-            self.put_critical_toast(dc_intl::t("iRntUl").to_owned(), cx);
-            return;
-        };
-        self.invite_codes.insert(channel, code.to_owned());
-        self.group_dm_flow.batches.push(Batch {
-            channel,
-            link: format!("https://discord.gg/{code}"),
-            queue: users.into(),
-            current: None,
-            sent: Vec::new(),
-            failed: Vec::new(),
-        });
-        self.group_dm_pump(channel, cx);
-    }
-
-    /// The next person of the batch, or its toast when everyone had their turn.
-    fn group_dm_pump(&mut self, channel: Id, cx: &mut Context<Self>) {
-        let Some(at) = self
-            .group_dm_flow
-            .batches
-            .iter()
-            .position(|batch| batch.channel == channel)
-        else {
-            return;
-        };
-        let batch = &mut self.group_dm_flow.batches[at];
-        if batch.current.is_some() {
-            return;
-        }
-        if let Some(user) = batch.queue.pop_front() {
-            batch.current = Some(Stage::Dm(user));
-            self.group_dm_send(invite_dm_request(channel, user));
-            return;
-        }
-        let batch = self.group_dm_flow.batches.remove(at);
-        if !batch.failed.is_empty() {
-            self.put_critical_toast(invites_toast(&batch.failed, false), cx);
-        } else if !batch.sent.is_empty() {
-            self.put_app_toast(invites_toast(&batch.sent, true), true, cx);
-        }
-    }
-
-    /// The person's name in the toast (`getName`).
-    fn group_dm_name(&self, user: Id) -> String {
-        self.stores
-            .users
-            .get(&user)
-            .map(|user| user.display_name().to_owned())
-            .unwrap_or_default()
-    }
-
-    /// The person's turn ended.
-    fn group_dm_turn_ended(&mut self, at: usize, user: Id, sent: bool, cx: &mut Context<Self>) {
-        let name = self.group_dm_name(user);
-        let batch = &mut self.group_dm_flow.batches[at];
-        batch.current = None;
-        if sent {
-            batch.sent.push(name);
-        } else {
-            batch.failed.push(name);
-        }
-        let channel = batch.channel;
-        self.group_dm_pump(channel, cx);
-    }
-
-    fn group_dm_invite_dm_answered(
-        &mut self,
-        channel: Id,
-        user: Id,
-        report: &Value,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(at) = self.group_dm_flow.batches.iter().position(|batch| {
-            batch.channel == channel
-                && matches!(batch.current, Some(Stage::Dm(waiting)) if waiting == user)
-        }) else {
-            return;
-        };
-        let dm = (report["ok"] == true)
-            .then(|| channel_id(&report["body"]))
-            .flatten();
-        let Some(dm) = dm else {
-            self.group_dm_turn_ended(at, user, false, cx);
-            return;
-        };
-        self.stores.add_private_channel(&report["body"]);
-        let link = self.group_dm_flow.batches[at].link.clone();
-        match self.group_dm_send_link(dm, link) {
-            Some(nonce) => {
-                self.group_dm_flow.batches[at].current = Some(Stage::Message(user, nonce));
-            }
-            None => self.group_dm_turn_ended(at, user, false, cx),
         }
     }
 
@@ -681,17 +858,12 @@ impl Root {
         sent: bool,
         cx: &mut Context<Self>,
     ) {
-        let found = self
+        let stores = &self.stores;
+        let effects = self
             .group_dm_flow
-            .batches
-            .iter()
-            .enumerate()
-            .find_map(|(at, batch)| match &batch.current {
-                Some(Stage::Message(user, waiting)) if waiting == nonce => Some((at, *user)),
-                _ => None,
-            });
-        if let Some((at, user)) = found {
-            self.group_dm_turn_ended(at, user, sent, cx);
+            .message_ended(nonce, sent, &|user| name_of(stores, user));
+        if !effects.is_empty() {
+            self.group_dm_apply(effects, cx);
         }
     }
 }
@@ -725,17 +897,29 @@ fn describe(request: &Request) -> String {
 
 #[cfg(feature = "capture")]
 impl Root {
-    /// `group-dm-create <answer>...`: the picker's Create with what it holds, each request answered in turn with the
-    /// next `<answer>` (an envelope as `net` reports one: `{"ok", "status", "body"}`) instead of the network, and the
-    /// requests it made written back. Nothing is sent: links are written instead of posted, and a message counts as
-    /// sent.
+    /// `group-dm-create <picked ids> <channel id or -> <answer>...`: the picker's Create with those people picked on that
+    /// open DM or group (`-` for New Message), each request answered in turn with the next `<answer>` (an envelope as
+    /// `net` reports one: `{"ok", "status", "body"}`) instead of the network, and the requests it made written back.
+    /// Nothing is sent: links are written instead of posted, and a message counts as sent. Inert runs only, since an
+    /// opened channel loads its messages and a captcha answer opens the real widget.
     pub(crate) fn script_group_dm_create(
         &mut self,
+        picked: &str,
+        channel: &str,
         answers: &[Value],
         cx: &mut Context<Self>,
     ) -> String {
+        if !crate::inert::on() {
+            return "needs GRAVECORD_INERT=1".into();
+        }
+        let picked: Vec<Id> = picked
+            .split(',')
+            .filter_map(|id| id.trim().parse().ok())
+            .collect();
+        let channel = channel.parse::<Id>().ok();
         self.group_dm_flow.script = Some(Vec::new());
-        self.group_dm_create(cx);
+        let target = self.group_dm_target(channel);
+        self.group_dm_run(target, &picked, cx);
         let mut answers = answers.iter();
         let mut lines = Vec::new();
         loop {
@@ -1106,6 +1290,276 @@ mod tests {
             "Couldn't send invites, please try again."
         );
         assert_eq!(dc_intl::t("fEptJP"), "An error occurred, please try again.");
+    }
+
+    fn effects(list: &[Effect]) -> Vec<String> {
+        list.iter()
+            .map(|effect| match effect {
+                Effect::Request(request) => describe(request),
+                Effect::Opened(body) => format!("opened {}", body["id"].as_str().unwrap_or("?")),
+                Effect::Stored(body) => format!("stored {}", body["id"].as_str().unwrap_or("?")),
+                Effect::Code(channel, code) => format!("code {channel} {code}"),
+                Effect::Link { user, dm, link, .. } => format!("link {user} {dm} {link}"),
+                Effect::Captcha(_, invalid, pending) => {
+                    format!("captcha {} {invalid} {}", pending.key, pending.route)
+                }
+                Effect::LimitedAccess => "limited access".to_owned(),
+                Effect::Toast { text, critical } => format!("toast {critical} {text}"),
+            })
+            .collect()
+    }
+
+    fn keep(user: Id) -> bool {
+        user != 99
+    }
+
+    fn name(user: Id) -> String {
+        format!("user{user}")
+    }
+
+    fn ok(body: Value) -> Value {
+        json!({"ok": true, "status": 200, "body": body})
+    }
+
+    fn refused(code: u64) -> Value {
+        json!({"ok": false, "status": 400, "body": {"code": code}})
+    }
+
+    fn started(plan: Plan) -> Flow {
+        let mut flow = Flow::default();
+        flow.start(plan, &keep);
+        flow
+    }
+
+    fn create_plan(invite: Vec<Id>) -> Plan {
+        Plan::Create {
+            create: Create::Shell(FRIEND_A),
+            invite,
+        }
+    }
+
+    #[test]
+    fn a_refused_create_shows_the_error_toast() {
+        let mut flow = started(create_plan(vec![STRANGER]));
+        let out = flow.answered(CREATE_KEY, &refused(50007), &keep, &name);
+        assert_eq!(
+            effects(&out),
+            ["toast true An error occurred, please try again."]
+        );
+        // Answered once: a late copy does nothing.
+        assert!(
+            flow.answered(CREATE_KEY, &refused(50007), &keep, &name)
+                .is_empty()
+        );
+        let mut flow = started(create_plan(Vec::new()));
+        let out = flow.answered(
+            CREATE_KEY,
+            &json!({"ok": false, "status": 403, "body": {"code": 20026}}),
+            &keep,
+            &name,
+        );
+        assert_eq!(
+            effects(&out),
+            [
+                "limited access",
+                "toast true An error occurred, please try again."
+            ]
+        );
+        // No answer at all is a refusal too.
+        let mut flow = started(create_plan(Vec::new()));
+        let out = flow.answered(
+            CREATE_KEY,
+            &json!({"ok": false, "status": 0, "body": null}),
+            &keep,
+            &name,
+        );
+        assert_eq!(effects(&out).len(), 1);
+    }
+
+    #[test]
+    fn a_captcha_on_create_opens_the_modal_and_a_closed_one_is_a_refusal() {
+        let mut flow = started(create_plan(vec![STRANGER]));
+        let captcha = json!({"ok": false, "status": 400, "body": {
+            "captcha_key": ["captcha-required"],
+            "captcha_sitekey": "sitekey",
+            "captcha_service": "hcaptcha",
+        }});
+        let out = flow.answered(CREATE_KEY, &captcha, &keep, &name);
+        assert_eq!(
+            effects(&out),
+            ["captcha group-dm-flow:create false /users/@me/channels/group-dm-shell"]
+        );
+        // The retry answers under the same key, so the create still waits.
+        flow.cancelled(CREATE_KEY);
+        assert_eq!(
+            flow.toast.as_deref(),
+            Some("An error occurred, please try again.")
+        );
+        assert!(
+            flow.answered(CREATE_KEY, &ok(json!({"id": "5"})), &keep, &name)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_made_group_invites_by_link_and_says_who_got_it() {
+        let mut flow = started(create_plan(vec![STRANGER, STRANGER_B, 99]));
+        let out = flow.answered(CREATE_KEY, &ok(json!({"id": "5", "type": 3})), &keep, &name);
+        assert_eq!(
+            effects(&out),
+            [
+                "opened 5",
+                r#"POST /channels/5/invites context={"location":"Group DM Invite Create"} body={"max_age":86400}"#,
+            ]
+        );
+        let out = flow.answered(&invite_key(5), &ok(json!({"code": "abc"})), &keep, &name);
+        assert_eq!(
+            effects(&out),
+            [
+                "code 5 abc",
+                r#"POST /users/@me/channels body={"recipients":["21"]}"#,
+            ]
+        );
+        let out = flow.answered(
+            &invite_dm_key(5, STRANGER),
+            &ok(json!({"id": "40"})),
+            &keep,
+            &name,
+        );
+        assert_eq!(
+            effects(&out),
+            ["stored 40", "link 21 40 https://discord.gg/abc"]
+        );
+        assert!(
+            flow.link_queued(5, STRANGER, Some("n1".to_owned()), &name)
+                .is_empty()
+        );
+        // One person at a time: the next DM is asked for when the link went.
+        let out = flow.message_ended("n1", true, &name);
+        assert_eq!(
+            effects(&out),
+            [r#"POST /users/@me/channels body={"recipients":["22"]}"#]
+        );
+        flow.answered(
+            &invite_dm_key(5, STRANGER_B),
+            &ok(json!({"id": "41"})),
+            &keep,
+            &name,
+        );
+        flow.link_queued(5, STRANGER_B, Some("n2".to_owned()), &name);
+        let out = flow.message_ended("n2", true, &name);
+        assert_eq!(
+            effects(&out),
+            ["toast false Invite sent to user21 and user22"]
+        );
+        assert!(flow.batches.is_empty());
+    }
+
+    #[test]
+    fn a_link_that_did_not_go_names_who_missed_it() {
+        let mut flow = started(Plan::Invite {
+            channel: 5,
+            invite: vec![STRANGER, STRANGER_B],
+        });
+        flow.answered(&invite_key(5), &ok(json!({"code": "abc"})), &keep, &name);
+        // The DM was refused: the next person's turn.
+        let out = flow.answered(&invite_dm_key(5, STRANGER), &refused(50007), &keep, &name);
+        assert_eq!(
+            effects(&out),
+            [r#"POST /users/@me/channels body={"recipients":["22"]}"#]
+        );
+        flow.answered(
+            &invite_dm_key(5, STRANGER_B),
+            &ok(json!({"id": "41"})),
+            &keep,
+            &name,
+        );
+        flow.link_queued(5, STRANGER_B, Some("n2".to_owned()), &name);
+        let out = flow.message_ended("n2", false, &name);
+        assert_eq!(
+            effects(&out),
+            ["toast true Couldn't send invites to user21 and user22"]
+        );
+    }
+
+    #[test]
+    fn a_failed_invite_link_says_so() {
+        let mut flow = started(Plan::Invite {
+            channel: 5,
+            invite: vec![STRANGER],
+        });
+        let out = flow.answered(&invite_key(5), &refused(50013), &keep, &name);
+        assert_eq!(
+            effects(&out),
+            ["toast true Couldn't send invites, please try again."]
+        );
+        // Bots and unknown people get no link, and no link is made for nobody.
+        let mut flow = Flow::default();
+        assert!(
+            flow.start(
+                Plan::Invite {
+                    channel: 5,
+                    invite: vec![99],
+                },
+                &keep
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_dm_that_becomes_a_group_takes_the_rest_there() {
+        let mut flow = started(Plan::Add {
+            channel: 7,
+            users: vec![FRIEND_A, FRIEND_B],
+            invite: vec![STRANGER],
+        });
+        // The first PUT on the DM answers with the new group.
+        let out = flow.answered(
+            &add_key(7, FRIEND_A),
+            &ok(json!({"id": "8", "type": 3})),
+            &keep,
+            &name,
+        );
+        assert_eq!(
+            effects(&out),
+            [
+                "opened 8",
+                r#"PUT /channels/8/recipients/12 context={"location":"Add Friends to DM"} body=null"#,
+            ]
+        );
+        let out = flow.answered(
+            &add_key(8, FRIEND_B),
+            &json!({"ok": true, "status": 200, "body": null}),
+            &keep,
+            &name,
+        );
+        assert_eq!(
+            effects(&out),
+            [
+                r#"POST /channels/8/invites context={"location":"Group DM Invite Create"} body={"max_age":86400}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_put_keeps_the_channel() {
+        let mut flow = started(Plan::Add {
+            channel: 5,
+            users: vec![FRIEND_A, FRIEND_B],
+            invite: Vec::new(),
+        });
+        let out = flow.answered(&add_key(5, FRIEND_A), &refused(50001), &keep, &name);
+        assert_eq!(
+            effects(&out),
+            [r#"PUT /channels/5/recipients/12 context={"location":"Add Friends to DM"} body=null"#]
+        );
+        // `addRecipient` swallows its failure: nothing shows, and no invite is due.
+        assert!(
+            flow.answered(&add_key(5, FRIEND_B), &refused(50001), &keep, &name)
+                .is_empty()
+        );
+        assert!(flow.adds.is_empty());
     }
 
     #[test]
