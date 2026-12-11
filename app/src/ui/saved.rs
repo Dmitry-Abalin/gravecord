@@ -33,6 +33,8 @@ pub(crate) struct AppToast {
     pub icon: Option<(&'static str, &'static str)>,
     /// `success_O41c2-` (green edge, a check, 90px down) rather than `default_O41c2-` (the forward arrow, 40px).
     pub success: bool,
+    /// `critical_O41c2-`: the red wash and edge (`P0({variant: "critical"})`).
+    pub critical: bool,
     pub until: Instant,
 }
 
@@ -194,6 +196,19 @@ impl Root {
         }
     }
 
+    /// `P0({text, variant: "critical"})`: `CircleErrorIcon` in `--icon-feedback-critical` (module 994484) over the
+    /// critical wash.
+    pub(in crate::ui) fn put_critical_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.put_app_toast(message, false, cx);
+        if let Some(toast) = self.app_toast.as_mut() {
+            toast.icon = Some((
+                "icons/standing_circle_error.svg",
+                "--icon-feedback-critical",
+            ));
+            toast.critical = true;
+        }
+    }
+
     pub(in crate::ui) fn put_app_toast(
         &mut self,
         message: String,
@@ -208,6 +223,7 @@ impl Root {
             message,
             icon: None,
             success,
+            critical: false,
             until,
         });
         cx.spawn(async move |this, cx| {
@@ -238,6 +254,7 @@ impl Root {
         .into_iter()
         .map(|(message, success, opacity, offset)| {
             let icon = active.and_then(|toast| toast.icon);
+            let critical = active.is_some_and(|toast| toast.critical);
             // A name with emoji in it ("Switched to ...") shows Discord's pictures (`.emoji`, 1.375em of 16px).
             let message = match self.emoji_text(
                 &message,
@@ -248,7 +265,14 @@ impl Root {
                 Some(line) => line.into_any_element(),
                 None => message.into_any_element(),
             };
-            toast_view(message, success, icon, opacity, offset)
+            let variant = if critical {
+                ToastVariant::Critical
+            } else if success {
+                ToastVariant::Success
+            } else {
+                ToastVariant::Default
+            };
+            toast_view(message, variant, icon, opacity, offset)
         })
         .collect()
     }
@@ -257,11 +281,12 @@ impl Root {
 /// One toast, `opacity` and `offset` being its enter or leave pose.
 fn toast_view(
     message: AnyElement,
-    success: bool,
+    variant: ToastVariant,
     icon: Option<(&'static str, &'static str)>,
     opacity: f32,
     offset: f32,
 ) -> AnyElement {
+    let success = variant == ToastVariant::Success;
     deferred(
         div()
             .absolute()
@@ -271,7 +296,7 @@ fn toast_view(
             .right(px(0.))
             .flex()
             .justify_center()
-            .child(toast_pill(message, success, icon, true)),
+            .child(toast_pill_variant(message, variant, icon, true)),
     )
     .with_priority(110)
     .into_any_element()
@@ -285,6 +310,31 @@ pub(super) fn toast_pill(
     icon: Option<(&'static str, &'static str)>,
     default_icon: bool,
 ) -> gpui::Div {
+    let variant = if success {
+        ToastVariant::Success
+    } else {
+        ToastVariant::Default
+    };
+    toast_pill_variant(message, variant, icon, default_icon)
+}
+
+/// The variant classes of `wrapper_O41c2-` and `baselayer_O41c2-`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ToastVariant {
+    Default,
+    Success,
+    Critical,
+}
+
+/// [`toast_pill`] in any variant.
+fn toast_pill_variant(
+    message: AnyElement,
+    variant: ToastVariant,
+    icon: Option<(&'static str, &'static str)>,
+    default_icon: bool,
+) -> gpui::Div {
+    let success = variant == ToastVariant::Success;
+    let critical = variant == ToastVariant::Critical;
     let icon = icon.or(if success {
         Some(("icons/toast_success.svg", "--icon-feedback-positive"))
     } else if default_icon {
@@ -301,9 +351,15 @@ pub(super) fn toast_pill(
         .p(px(11.))
         .rounded(px(12.))
         .border_1()
-        .when(!success, |this| {
+        .when(!success && !critical, |this| {
             this.border_color(color("--border-normal"))
                 .bg(color("--background-surface-highest"))
+        })
+        // `.critical_O41c2-`: the same base under `--toast-critical-background` and `--toast-critical-border`.
+        .when(critical, |this| {
+            this.border_color(color("--toast-critical-border")).bg(
+                super::settings::client_theme::solid("--background-base-low"),
+            )
         })
         // `.success_O41c2-`: `--background-base-low` under the `baselayer_O41c2- success` wash and edge
         // (`--toast-success-background`, `--toast-success-border`).
@@ -315,13 +371,17 @@ pub(super) fn toast_pill(
         .flex()
         .items_center()
         .gap(px(8.))
-        .when(success, |this| {
+        .when(success || critical, |this| {
             this.child(
                 div()
                     .absolute()
                     .inset_0()
                     .rounded(px(12.))
-                    .bg(color("--toast-success-background")),
+                    .bg(color(if critical {
+                        "--toast-critical-background"
+                    } else {
+                        "--toast-success-background"
+                    })),
             )
         })
         .relative()

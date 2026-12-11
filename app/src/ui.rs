@@ -161,6 +161,7 @@ mod go_live;
 mod go_live_game;
 mod graphic_modal;
 mod group_dm;
+mod group_dm_create;
 mod group_manage;
 mod guild_cap;
 mod guild_friends;
@@ -1584,6 +1585,7 @@ pub struct Root {
     shown_blocked_profiles: HashSet<Id>,
     hovered_dm: Option<Id>,
     group_dm: Option<group_dm::GroupDm>,
+    group_dm_flow: group_dm_create::Flow,
     add_friend: Option<friends::AddFriend>,
     people_search: Option<friends::PeopleSearch>,
     friend_menu: Option<friends::FriendMenu>,
@@ -2376,6 +2378,7 @@ impl Root {
             shown_blocked_profiles: HashSet::new(),
             hovered_dm: None,
             group_dm: None,
+            group_dm_flow: Default::default(),
             add_friend: None,
             people_search: None,
             friend_menu: None,
@@ -3961,7 +3964,9 @@ impl Root {
                 if self.server_shop_fetched(&key, &body, cx) {
                     return;
                 }
-                if self.relationship_write_answered(&key, &body, cx) {
+                if self.relationship_write_answered(&key, &body, cx)
+                    || self.group_dm_flow_answered(&key, &body, cx)
+                {
                     return;
                 }
                 if self.guild_join_answered(&key, &body, cx) {
@@ -18348,6 +18353,7 @@ impl Render for Root {
             );
         }
         self.dismiss_layers_on_navigation(cx);
+        self.group_dm_flow_toast(cx);
         window.set_ui_zoom(self.zoom_factor(), cx);
         // Before anything this frame asks for a picture, so each is sized for the pixels it will cover. Media proxy
         // copies asked for at another ratio (before the first frame, or before a zoom or display change) are asked for
