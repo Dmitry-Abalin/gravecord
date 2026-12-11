@@ -62,6 +62,7 @@ mod updater;
 mod upload_flow;
 mod video_clip;
 mod video_container;
+mod video_source;
 mod video_vod;
 mod webauthn;
 mod window_frame;

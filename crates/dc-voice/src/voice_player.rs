@@ -15,7 +15,7 @@
 use crate::{audio::output_config, ogg_opus};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
@@ -39,52 +39,130 @@ const TICK: Duration = Duration::from_millis(5);
 #[derive(Debug)]
 pub struct Clip {
     samples: Vec<f32>,
+    /// The samples of a clip that keeps growing while it plays ([`Clip::growing`]); `samples` is then empty.
+    growing: Option<Arc<Growing>>,
+}
+
+#[derive(Debug, Default)]
+struct Growing {
+    samples: RwLock<Vec<f32>>,
+    complete: AtomicBool,
+}
+
+/// The decoding side of a [`Clip::growing`] clip: it appends samples, and marks the clip complete when it is done or
+/// dropped.
+#[derive(Debug)]
+pub struct ClipWriter(Arc<Growing>);
+
+impl ClipWriter {
+    pub fn push(&self, samples: &[f32]) {
+        if let Ok(mut held) = self.0.samples.write() {
+            held.extend_from_slice(samples);
+        }
+    }
+
+    /// The samples written so far.
+    pub fn len(&self) -> usize {
+        self.0.samples.read().map_or(0, |held| held.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// No more samples come: the clip ends where it is.
+    pub fn finish(&self) {
+        self.0.complete.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ClipWriter {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 impl Clip {
     /// Decodes an Ogg Opus file.
     pub fn from_ogg(bytes: &[u8]) -> Result<Self, &'static str> {
         let pcm = ogg_opus::decode(bytes)?;
-        Ok(Self {
-            samples: pcm.samples,
-        })
+        Ok(Self::from_samples(pcm.samples))
     }
 
     /// Any audio file (mp3, ogg, wav, flac, m4a): decoded whole, mixed down to mono at 48 kHz.
     pub fn from_file(bytes: Vec<u8>) -> Result<Self, &'static str> {
         let sound = crate::sound::decode_attachment(bytes)?;
-        Ok(Self {
-            samples: crate::sound::render(&sound, RATE as u32, 1, 1.0),
-        })
+        Ok(Self::from_samples(crate::sound::render(
+            &sound, RATE as u32, 1, 1.0,
+        )))
     }
 
     /// Zero-copy variant of [`Self::from_file`] for an already-shared attachment buffer.
     pub fn from_shared_file(bytes: Arc<Vec<u8>>) -> Result<Self, &'static str> {
         let sound = crate::sound::decode_attachment_shared(bytes)?;
-        Ok(Self {
-            samples: crate::sound::render(&sound, RATE as u32, 1, 1.0),
-        })
+        Ok(Self::from_samples(crate::sound::render(
+            &sound, RATE as u32, 1, 1.0,
+        )))
     }
 
     pub fn from_samples(samples: Vec<f32>) -> Self {
-        Self { samples }
+        Self {
+            samples,
+            growing: None,
+        }
+    }
+
+    /// A clip whose samples arrive while it plays (a video's sound decoded as its file downloads), with room for
+    /// `capacity` samples. Playing past the samples in waits for more instead of ending, until the writer finishes.
+    pub fn growing(capacity: usize) -> (Self, ClipWriter) {
+        let growing = Arc::new(Growing {
+            samples: RwLock::new(Vec::with_capacity(capacity)),
+            complete: AtomicBool::new(false),
+        });
+        let clip = Self {
+            samples: Vec::new(),
+            growing: Some(Arc::clone(&growing)),
+        };
+        (clip, ClipWriter(growing))
     }
 
     pub fn seconds(&self) -> f64 {
-        self.samples.len() as f64 / RATE as f64
+        self.len() as f64 / RATE as f64
     }
 
     pub fn len(&self) -> usize {
-        self.samples.len()
+        match &self.growing {
+            Some(growing) => growing.samples.read().map_or(0, |held| held.len()),
+            None => self.samples.len(),
+        }
     }
 
-    /// The decoded samples: mono at 48 kHz.
+    /// The decoded samples: mono at 48 kHz. Empty for a [`Clip::growing`] clip, which is read with
+    /// [`Clip::with_samples`].
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }
 
+    /// Runs `read` on the samples in so far.
+    pub fn with_samples<T>(&self, read: impl FnOnce(&[f32]) -> T) -> T {
+        match &self.growing {
+            Some(growing) => match growing.samples.read() {
+                Ok(held) => read(&held),
+                Err(_) => read(&[]),
+            },
+            None => read(&self.samples),
+        }
+    }
+
+    /// No more samples will come.
+    pub fn is_complete(&self) -> bool {
+        self.growing
+            .as_ref()
+            .is_none_or(|growing| growing.complete.load(Ordering::Acquire))
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
+        self.len() == 0
     }
 }
 
@@ -505,7 +583,8 @@ impl Worker {
                     silent = self.silent,
                     "voice message play"
                 );
-                let start = if from >= clip.seconds() {
+                // A play from the end starts over; a clip still growing waits there for its samples.
+                let start = if from >= clip.seconds() && clip.is_complete() {
                     0.
                 } else {
                     from.max(0.)
@@ -544,7 +623,11 @@ impl Worker {
             }
             Command::Seek(seconds) => {
                 if let Some(clip) = &self.clip {
-                    let seconds = seconds.clamp(0., clip.seconds());
+                    let seconds = if clip.is_complete() {
+                        seconds.clamp(0., clip.seconds())
+                    } else {
+                        seconds.max(0.)
+                    };
                     self.stretch.seek((seconds * RATE as f64) as usize);
                     self.start = seconds;
                     self.ended = false;
@@ -609,14 +692,32 @@ impl Worker {
         let Some(clip) = self.clip.clone() else {
             return;
         };
-        let source = &clip.samples;
+        let complete = clip.is_complete();
+        clip.with_samples(|source| self.render_from(source, complete));
+    }
+
+    /// Whether the stretch can render its next hop from `source`: anything left of a complete clip, and of a growing
+    /// one only a full window past the next hop, so it never plays the silence past what has been decoded.
+    fn can_render(&self, source: &[f32], complete: bool) -> bool {
+        if complete {
+            !self.stretch.finished(source)
+        } else {
+            self.stretch.position + (WINDOW + SEARCH + HOP) as f64 <= source.len() as f64
+        }
+    }
+
+    fn render_from(&mut self, source: &[f32], complete: bool) {
         if self.silent {
             self.owed += self.paced_at.elapsed().as_secs_f64() * RATE as f64;
             self.paced_at = Instant::now();
-            while self.owed >= HOP as f64 && !self.stretch.finished(source) {
+            while self.owed >= HOP as f64 && self.can_render(source, complete) {
                 let hop = self.stretch.next(source, self.speed);
                 self.rendered += hop.len() as u64;
                 self.owed -= HOP as f64;
+            }
+            if !self.can_render(source, complete) {
+                // Waiting for samples: the wait is not owed afterwards.
+                self.owed = self.owed.min(HOP as f64);
             }
         } else {
             if self
@@ -639,7 +740,7 @@ impl Worker {
                 }
             }
             let gain = if self.muted { 0. } else { self.volume };
-            while self.pending() < AHEAD && !self.stretch.finished(source) {
+            while self.pending() < AHEAD && self.can_render(source, complete) {
                 let hop = self.stretch.next(source, self.speed);
                 self.rendered += hop.len() as u64;
                 if let Some(sink) = &mut self.sink {
@@ -649,7 +750,7 @@ impl Worker {
                 }
             }
         }
-        if self.stretch.finished(source) && (self.silent || self.pending() == 0) {
+        if complete && self.stretch.finished(source) && (self.silent || self.pending() == 0) {
             info!(rendered = self.rendered, "voice message ended");
             self.playing = false;
             self.ended = true;

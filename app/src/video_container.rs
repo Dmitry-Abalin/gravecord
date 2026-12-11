@@ -198,8 +198,15 @@ impl<'a> VideoTrack<'a> {
         if is_ebml(file) {
             parse_ebml_track(file)
         } else {
-            parse_mp4_track(file)
+            parse_mp4_track(file, file.len())
         }
+    }
+
+    /// Reads the first video track of an MP4 file from its `moov` box alone (`moov` is the whole box, header
+    /// included) while the file, `file_len` bytes long, is still arriving. Its samples are read with
+    /// [`Self::sample_location`] and [`Self::unit_from`]; [`Self::sample_data`] has no file to read them from.
+    pub(crate) fn read_mp4_moov(moov: &'a [u8], file_len: usize) -> Result<Self, ContainerError> {
+        parse_mp4_track(moov, file_len)
     }
 
     pub(crate) fn codec(&self) -> VideoCodec {
@@ -270,6 +277,22 @@ impl<'a> VideoTrack<'a> {
         let (offset, length) = self.located.get(index).ok_or("sample not found")?;
         let end = offset.checked_add(*length).ok_or("sample overflow")?;
         let raw = self.file.get(*offset..end).ok_or("sample outside file")?;
+        self.encode_unit(raw, prepend_headers)
+    }
+
+    /// Where sample `index` lies in the file: its offset and length.
+    pub(crate) fn sample_location(&self, index: usize) -> Option<(usize, usize)> {
+        self.located.get(index).copied()
+    }
+
+    /// The decoder-ready access unit of sample `index` from its bytes `raw` (read at [`Self::sample_location`]), as
+    /// [`Self::vod_sample`] makes it.
+    pub(crate) fn unit_from(&self, index: usize, raw: &[u8]) -> Result<Vec<u8>, String> {
+        let is_sync = self.samples.get(index).is_some_and(|sample| sample.is_sync);
+        self.encode_unit(raw, index == 0 || is_sync)
+    }
+
+    fn encode_unit(&self, raw: &[u8], prepend_headers: bool) -> Result<Vec<u8>, String> {
         match &self.params {
             CodecParams::H264 {
                 sps,
@@ -473,7 +496,7 @@ fn parse_av1c(payload: &[u8]) -> CodecParams {
 
 // ---- MP4 / MOV demuxer ----
 
-fn parse_mp4_track<'a>(file: &'a [u8]) -> Result<VideoTrack<'a>, ContainerError> {
+fn parse_mp4_track<'a>(file: &'a [u8], file_len: usize) -> Result<VideoTrack<'a>, ContainerError> {
     let moov = child(file, b"moov")
         .ok_or_else(|| ContainerError::Malformed("MP4 parse error: no moov box".to_owned()))?;
     let mut unsupported_codec: Option<String> = None;
@@ -606,7 +629,7 @@ fn parse_mp4_track<'a>(file: &'a [u8]) -> Result<VideoTrack<'a>, ContainerError>
         };
     };
 
-    let located = mp4_samples(stbl, file.len()).ok_or_else(|| {
+    let located = mp4_samples(stbl, file_len).ok_or_else(|| {
         ContainerError::Malformed("MP4 parse error: unreadable sample table".to_owned())
     })?;
     if located.is_empty() {
@@ -1513,6 +1536,30 @@ pub(crate) fn read_ebml_info(file: &[u8]) -> CodecInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moov_box_alone_indexes_the_same_samples_as_the_whole_file() {
+        let file = crate::video_vod::synthetic_mp4(64, 48, 30, &[[255, 0, 0], [0, 255, 0], [0, 0, 255]], 2)
+            .expect("synthetic mp4");
+        let whole = VideoTrack::read(&file).expect("whole file");
+        let tops = crate::video_source::top_boxes(&file, 0, Some(file.len()));
+        let moov = tops
+            .iter()
+            .find(|top| &top.kind == b"moov")
+            .expect("moov box");
+        let moov_bytes = &file[moov.offset..moov.offset + moov.len.expect("moov length")];
+        let alone = VideoTrack::read_mp4_moov(moov_bytes, file.len()).expect("moov alone");
+        assert_eq!(alone.codec(), whole.codec());
+        assert_eq!(alone.dimensions(), whole.dimensions());
+        assert_eq!(alone.vod_timing().0, whole.vod_timing().0);
+        for index in 0..whole.len() {
+            let (offset, len) = alone.sample_location(index).expect("sample place");
+            let unit = alone
+                .unit_from(index, &file[offset..offset + len])
+                .expect("unit");
+            assert_eq!(unit, whole.vod_sample(index).expect("whole unit"), "sample {index}");
+        }
+    }
 
     #[test]
     fn parses_av1_mp4_webm_mkv_vp9_and_hevc_fixtures() {
