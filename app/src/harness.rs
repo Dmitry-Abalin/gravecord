@@ -628,6 +628,17 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_friend_add(user, &text, cx));
                 let _ = writeln!(output, "friend-add: {line}");
             }
+            // Capture only: `group-dm-picker <ids,>` opens New Message with those people picked.
+            ["group-dm-picker", picked] => {
+                let result = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| {
+                            root.script_group_dm_picker(picked, window, cx)
+                        })
+                    })
+                });
+                let _ = writeln!(output, "group-dm-picker: {result:?}");
+            }
             // Capture only: `group-dm-create <picked ids,> <channel id|-> <answer json>...` runs the group DM picker's
             // Create with those people and answers each request it makes with the next answer. Nothing is sent.
             ["group-dm-create", picked, channel, json @ ..] => {

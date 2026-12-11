@@ -35,6 +35,9 @@ pub(crate) struct AppToast {
     pub success: bool,
     /// `critical_O41c2-`: the red wash and edge (`P0({variant: "critical"})`).
     pub critical: bool,
+    /// A success toast on the `app` surface: `top_W6gbBa` puts it at the top bar's height plus `--space-8` (40px),
+    /// where the default and critical ones sit.
+    pub at_top: bool,
     pub until: Instant,
 }
 
@@ -209,6 +212,14 @@ impl Root {
         }
     }
 
+    /// `P0({text, variant: "success"})` on the `app` surface (no offset given): the success look, 40px down.
+    pub(in crate::ui) fn put_top_success_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        self.put_app_toast(message, true, cx);
+        if let Some(toast) = self.app_toast.as_mut() {
+            toast.at_top = true;
+        }
+    }
+
     pub(in crate::ui) fn put_app_toast(
         &mut self,
         message: String,
@@ -224,6 +235,7 @@ impl Root {
             icon: None,
             success,
             critical: false,
+            at_top: false,
             until,
         });
         cx.spawn(async move |this, cx| {
@@ -255,6 +267,7 @@ impl Root {
         .map(|(message, success, opacity, offset)| {
             let icon = active.and_then(|toast| toast.icon);
             let critical = active.is_some_and(|toast| toast.critical);
+            let at_top = active.is_some_and(|toast| toast.at_top);
             // A name with emoji in it ("Switched to ...") shows Discord's pictures (`.emoji`, 1.375em of 16px).
             let message = match self.emoji_text(
                 &message,
@@ -272,7 +285,7 @@ impl Root {
             } else {
                 ToastVariant::Default
             };
-            toast_view(message, variant, icon, opacity, offset)
+            toast_view(message, variant, at_top, icon, opacity, offset)
         })
         .collect()
     }
@@ -282,15 +295,16 @@ impl Root {
 fn toast_view(
     message: AnyElement,
     variant: ToastVariant,
+    at_top: bool,
     icon: Option<(&'static str, &'static str)>,
     opacity: f32,
     offset: f32,
 ) -> AnyElement {
-    let success = variant == ToastVariant::Success;
+    let low = variant == ToastVariant::Success && !at_top;
     deferred(
         div()
             .absolute()
-            .top(px((if success { 90. } else { 40. }) + offset))
+            .top(px((if low { 90. } else { 40. }) + offset))
             .opacity(opacity)
             .left(px(0.))
             .right(px(0.))

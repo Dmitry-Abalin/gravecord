@@ -15,7 +15,8 @@
 //!   (`ensurePrivateChannel`) and the link sent in it (`sendInvite`). A toast names who got it, or who did not.
 //! - A refused create shows "An error occurred, please try again." (`tn`); a quarantined account also gets the
 //!   limited access modal. A captcha opens the captcha modal and the same request goes again with the solved token;
-//!   closing the modal unsolved is a refusal. A refused `PUT` is only announced to screen readers (`addRecipient`).
+//!   closing the modal unsolved is a refusal. A refused `PUT` shows the same toast; `addRecipient` only announces it to
+//!   screen readers, which leaves a sighted user with no sign of it.
 
 use super::Root;
 use super::rest_captcha::{CaptchaContext, PendingRestRequest};
@@ -486,8 +487,9 @@ impl Flow {
         }
     }
 
-    /// A `PUT` answered. The first one's answer on a 1:1 DM is the new group, where the rest go; a refusal stays
-    /// where it was (`addRecipient` catches it). When all are answered the invites go to where they went.
+    /// A `PUT` answered. The first one's answer on a 1:1 DM is the new group, where the rest go; after a refusal the
+    /// rest stay where they were (`addRecipient` catches it) and the error toast shows. When all are answered the
+    /// invites go to where they went.
     fn add_answered(
         &mut self,
         key: &str,
@@ -505,6 +507,9 @@ impl Flow {
         let mut out = Vec::new();
         let adding = &mut self.adds[at];
         adding.waiting.retain(|waiting| waiting != key);
+        if report["ok"] != true {
+            out.push(critical("fEptJP"));
+        }
         if !adding.first_done && channel == adding.channel {
             adding.first_done = true;
             // `201 === status`: the answer is a channel, the group the DM became.
@@ -811,7 +816,7 @@ impl Root {
                     if critical {
                         self.put_critical_toast(text, cx);
                     } else {
-                        self.put_app_toast(text, true, cx);
+                        self.put_top_success_toast(text, cx);
                     }
                 }
             }
@@ -897,6 +902,26 @@ fn describe(request: &Request) -> String {
 
 #[cfg(feature = "capture")]
 impl Root {
+    /// `group-dm-picker <ids,>`: New Message opened with those people picked, in the order given.
+    pub(crate) fn script_group_dm_picker(
+        &mut self,
+        picked: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.open_group_dm_picker(window, cx);
+        let picked: Vec<Id> = picked
+            .split(',')
+            .filter_map(|id| id.trim().parse().ok())
+            .collect();
+        let count = picked.len();
+        if let Some(picker) = self.group_dm.as_mut() {
+            picker.selected = picked;
+        }
+        cx.notify();
+        format!("{count} picked")
+    }
+
     /// `group-dm-create <picked ids> <channel id or -> <answer>...`: the picker's Create with those people picked on that
     /// open DM or group (`-` for New Message), each request answered in turn with the next `<answer>` (an envelope as
     /// `net` reports one: `{"ok", "status", "body"}`) instead of the network, and the requests it made written back.
@@ -1552,14 +1577,33 @@ mod tests {
         let out = flow.answered(&add_key(5, FRIEND_A), &refused(50001), &keep, &name);
         assert_eq!(
             effects(&out),
-            [r#"PUT /channels/5/recipients/12 context={"location":"Add Friends to DM"} body=null"#]
+            [
+                "toast true An error occurred, please try again.",
+                r#"PUT /channels/5/recipients/12 context={"location":"Add Friends to DM"} body=null"#,
+            ]
         );
-        // `addRecipient` swallows its failure: nothing shows, and no invite is due.
-        assert!(
-            flow.answered(&add_key(5, FRIEND_B), &refused(50001), &keep, &name)
-                .is_empty()
+        // Every refused `PUT` shows the toast; no invite is due.
+        assert_eq!(
+            effects(&flow.answered(&add_key(5, FRIEND_B), &refused(50001), &keep, &name)),
+            ["toast true An error occurred, please try again."]
         );
         assert!(flow.adds.is_empty());
+        // No answer at all is a refusal too.
+        let mut flow = started(Plan::Add {
+            channel: 5,
+            users: vec![FRIEND_A],
+            invite: Vec::new(),
+        });
+        let out = flow.answered(
+            &add_key(5, FRIEND_A),
+            &json!({"ok": false, "status": 0, "body": null}),
+            &keep,
+            &name,
+        );
+        assert_eq!(
+            effects(&out),
+            ["toast true An error occurred, please try again."]
+        );
     }
 
     #[test]
