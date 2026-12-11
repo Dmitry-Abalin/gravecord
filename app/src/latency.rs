@@ -416,6 +416,29 @@ pub struct ClipRecord {
     pub first_frame_painted_ms: Option<f64>,
 }
 
+/// A video's start, counted from the play that began its load: milliseconds to each step it reached.
+#[derive(Clone, Debug, Default)]
+pub struct VideoRecord {
+    pub seq: u64,
+    pub container: &'static str,
+    pub codec: &'static str,
+    pub backend: &'static str,
+    /// The first byte of the file arrived.
+    pub first_byte_ms: Option<f64>,
+    /// The sample index was read (the `moov` box, or the WebM clusters).
+    pub indexed_ms: Option<f64>,
+    /// The video decoder was opened.
+    pub decoder_ms: Option<f64>,
+    /// The first picture was decoded and made ready for the screen.
+    pub first_picture_ms: Option<f64>,
+    /// The first picture was handed to the view.
+    pub shown_ms: Option<f64>,
+    /// The sound started moving.
+    pub audio_ms: Option<f64>,
+    /// The whole file was in.
+    pub downloaded_ms: Option<f64>,
+}
+
 /// One frame of the main window.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameRecord {
@@ -468,6 +491,7 @@ pub struct Recorder {
     visited: std::collections::HashSet<u64>,
     clip: Option<ClipSpan>,
     clips: Vec<ClipRecord>,
+    videos: Vec<VideoRecord>,
     /// The recent triggers, oldest first.
     triggers: std::collections::VecDeque<(Instant, Trigger)>,
     /// The frame being drawn: when it began, when the window turned dirty for it, and what it is counted from.
@@ -522,6 +546,7 @@ impl Recorder {
             visited: std::collections::HashSet::new(),
             clip: None,
             clips: Vec::new(),
+            videos: Vec::new(),
             triggers: std::collections::VecDeque::new(),
             frame_start: None,
             frame_dirty: None,
@@ -560,6 +585,7 @@ impl Recorder {
         self.decodes.clear();
         self.navs.clear();
         self.clips.clear();
+        self.videos.clear();
         self.frames.clear();
         self.waits.clear();
         self.present_gaps.clear();
@@ -922,6 +948,29 @@ impl Recorder {
             "clip editor opened"
         );
         self.clips.push(record);
+    }
+
+    // Videos.
+
+    /// A video started: its first picture is on screen and its sound (if any) is moving, or the span was given up.
+    pub fn video_started(&mut self, mut record: VideoRecord) {
+        record.seq = self.next_seq();
+        tracing::debug!(
+            target: "gravecord::latency",
+            seq = record.seq,
+            container = record.container,
+            codec = record.codec,
+            backend = record.backend,
+            first_byte_ms = record.first_byte_ms,
+            indexed_ms = record.indexed_ms,
+            decoder_ms = record.decoder_ms,
+            first_picture_ms = record.first_picture_ms,
+            shown_ms = record.shown_ms,
+            audio_ms = record.audio_ms,
+            downloaded_ms = record.downloaded_ms,
+            "video started"
+        );
+        self.videos.push(record);
     }
 
     // Frames.
@@ -1400,6 +1449,21 @@ impl Recorder {
             "clip.first_frame".to_owned(),
             clip_stage(|clip| clip.first_frame_painted_ms),
         );
+        let video_stage = |pick: fn(&VideoRecord) -> Option<f64>| -> Vec<f64> {
+            self.videos.iter().filter_map(pick).collect()
+        };
+        let stages: [(&str, fn(&VideoRecord) -> Option<f64>); 7] = [
+            ("video.first_byte", |video| video.first_byte_ms),
+            ("video.indexed", |video| video.indexed_ms),
+            ("video.decoder", |video| video.decoder_ms),
+            ("video.first_picture", |video| video.first_picture_ms),
+            ("video.shown", |video| video.shown_ms),
+            ("video.audio", |video| video.audio_ms),
+            ("video.downloaded", |video| video.downloaded_ms),
+        ];
+        for (name, pick) in stages {
+            line(&mut lines, name.to_owned(), video_stage(pick));
+        }
         for trigger in [
             Trigger::Input,
             Trigger::Hover,
@@ -1618,6 +1682,22 @@ impl Recorder {
                 opt(clip.first_frame_painted_ms),
             ));
         }
+        for video in &self.videos {
+            lines.push(format!(
+                "latency video seq={} container={} codec={} backend={} first_byte_ms={} indexed_ms={} decoder_ms={} first_picture_ms={} shown_ms={} audio_ms={} downloaded_ms={}",
+                video.seq,
+                video.container,
+                video.codec,
+                video.backend,
+                opt(video.first_byte_ms),
+                opt(video.indexed_ms),
+                opt(video.decoder_ms),
+                opt(video.first_picture_ms),
+                opt(video.shown_ms),
+                opt(video.audio_ms),
+                opt(video.downloaded_ms),
+            ));
+        }
         lines
     }
 
@@ -1808,6 +1888,10 @@ pub fn clip_thumbs_asked(count: usize) {
 pub fn clip_polled(thumbs: usize, total: usize, frame: bool) {
     let now = Instant::now();
     with(|recorder| recorder.clip_polled(thumbs, total, frame, now));
+}
+
+pub fn video_started(record: VideoRecord) {
+    with(|recorder| recorder.video_started(record));
 }
 
 /// The branch `name` of the app ran once: the report counts each name.

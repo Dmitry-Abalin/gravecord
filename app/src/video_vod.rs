@@ -194,8 +194,34 @@ pub(crate) struct TickResult {
     pub needs_redraw: bool,
 }
 
+/// When each step of the worker's load was first reached, for the start's latency span.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LoadTimeline {
+    pub container: &'static str,
+    pub codec: &'static str,
+    pub backend: &'static str,
+    pub first_byte: Option<Instant>,
+    pub indexed: Option<Instant>,
+    pub decoder_open: Option<Instant>,
+    pub first_picture: Option<Instant>,
+    pub downloaded: Option<Instant>,
+    pub audio_ready: Option<Instant>,
+}
+
+/// A start being timed: from the play that began a load to its first picture on screen and its sound moving.
+#[derive(Clone, Copy, Debug)]
+struct StartSpan {
+    asked: Instant,
+    shown: Option<Instant>,
+    audio: Option<Instant>,
+}
+
+/// How long a start span waits for its picture and sound before it is reported with what it reached.
+const START_SPAN_GIVE_UP: Duration = Duration::from_secs(120);
+
 struct WorkerShared {
     status: LoadStatus,
+    timeline: LoadTimeline,
     preloaded: Option<Arc<Vec<u8>>>,
     /// Weak reference to the worker's downloaded file buffer so another player for the same URL (e.g. Lightbox)
     /// can reuse the bytes without re-downloading or extending their lifetime.
@@ -235,6 +261,7 @@ impl WorkerShared {
     fn new(preloaded: Option<Arc<Vec<u8>>>) -> Self {
         Self {
             status: LoadStatus::Idle,
+            timeline: LoadTimeline::default(),
             preloaded,
             live_bytes: std::sync::Weak::new(),
             adapter_luid: None,
@@ -262,6 +289,14 @@ impl WorkerShared {
             shutdown: false,
             #[cfg(feature = "capture")]
             forced_clock_secs: None,
+        }
+    }
+
+    /// Counts a picture put in the ring, and stamps the first.
+    fn picture_pushed(&mut self) {
+        self.decoded_frames += 1;
+        if self.timeline.first_picture.is_none() {
+            self.timeline.first_picture = Some(Instant::now());
         }
     }
 
@@ -309,10 +344,13 @@ pub(crate) struct VodPlayer {
     av: AvClock,
     epoch: Instant,
     worker: Option<std::thread::JoinHandle<()>>,
+    start_span: Option<StartSpan>,
     #[cfg(test)]
     test_engine: Option<Arc<voice_player::Engine>>,
     #[cfg(test)]
     last_applied_output: Option<(f32, bool)>,
+    #[cfg(test)]
+    last_start: Option<(StartSpan, LoadTimeline)>,
 }
 
 impl VodPlayer {
@@ -346,10 +384,13 @@ impl VodPlayer {
             av: AvClock::default(),
             epoch: Instant::now(),
             worker: None,
+            start_span: None,
             #[cfg(test)]
             test_engine: None,
             #[cfg(test)]
             last_applied_output: None,
+            #[cfg(test)]
+            last_start: None,
         }
     }
 
@@ -551,6 +592,7 @@ impl VodPlayer {
                 };
                 WorkerShared {
                     status,
+                    timeline: LoadTimeline::default(),
                     preloaded: shared.preloaded.clone(),
                     live_bytes: std::sync::Weak::new(),
                     adapter_luid: shared.adapter_luid,
@@ -747,6 +789,13 @@ impl VodPlayer {
                 shared.late_before = None;
             }
             self.frame_stale = self.current_frame.is_some();
+        }
+        if self.current_frame.is_none() && self.start_span.is_none() {
+            self.start_span = Some(StartSpan {
+                asked: Instant::now(),
+                shown: None,
+                audio: None,
+            });
         }
         self.start_load();
         if restart {
@@ -1171,6 +1220,9 @@ impl VodPlayer {
         if wake_worker {
             self.sync.wake.notify_all();
         }
+        if self.start_span.is_some() {
+            self.update_start_span(has_audio, &status);
+        }
 
         let buffered = loaded_at.is_some_and(|at| {
             duration.is_some_and(|d| d >= 1.0) && at.elapsed() >= Duration::from_millis(400)
@@ -1196,6 +1248,58 @@ impl VodPlayer {
             position: self.position_secs,
             buffered,
             needs_redraw,
+        }
+    }
+
+    /// Stamps the start span's picture and sound, and reports it to the latency spans once both are in (or the sound
+    /// is known to be missing), when the load failed, or after [`START_SPAN_GIVE_UP`].
+    fn update_start_span(&mut self, has_audio: bool, status: &LoadStatus) {
+        let Some(mut span) = self.start_span else {
+            return;
+        };
+        let now = Instant::now();
+        if span.shown.is_none() && self.current_frame.is_some() {
+            span.shown = Some(now);
+        }
+        if span.audio.is_none() && has_audio && self.audio_started && self.engine_asked.is_none() {
+            let engine = self.audio_engine().status();
+            if engine.key.as_deref() == Some(&self.key) && engine.playing && engine.rendered > 0 {
+                span.audio = Some(now);
+            }
+        }
+        let (timeline, audio_done) = self
+            .sync
+            .shared
+            .lock()
+            .map(|shared| (shared.timeline, shared.audio_done))
+            .unwrap_or_default();
+        let silent = audio_done && !has_audio;
+        let done = span.shown.is_some() && (span.audio.is_some() || silent);
+        let failed = matches!(status, LoadStatus::Failed(_));
+        if !(done || failed || now.saturating_duration_since(span.asked) >= START_SPAN_GIVE_UP) {
+            self.start_span = Some(span);
+            return;
+        }
+        self.start_span = None;
+        let since = |at: Option<Instant>| {
+            at.map(|at| at.saturating_duration_since(span.asked).as_secs_f64() * 1000.0)
+        };
+        crate::latency::video_started(crate::latency::VideoRecord {
+            seq: 0,
+            container: timeline.container,
+            codec: timeline.codec,
+            backend: timeline.backend,
+            first_byte_ms: since(timeline.first_byte),
+            indexed_ms: since(timeline.indexed),
+            decoder_ms: since(timeline.decoder_open),
+            first_picture_ms: since(timeline.first_picture),
+            shown_ms: since(span.shown),
+            audio_ms: since(span.audio),
+            downloaded_ms: since(timeline.downloaded),
+        });
+        #[cfg(test)]
+        {
+            self.last_start = Some((span, timeline));
         }
     }
 
@@ -1278,6 +1382,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
     };
     let codec = crate::mp4_info::read(&bytes);
     if let Ok(mut shared) = sync.shared.lock() {
+        shared.timeline.downloaded.get_or_insert_with(Instant::now);
         shared.media = Some(Arc::new(MediaInfo {
             codec,
             file_size: bytes.len(),
@@ -1288,7 +1393,14 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         }
     }
     let track = match VideoTrack::read(&bytes) {
-        Ok(track) => track,
+        Ok(track) => {
+            if let Ok(mut shared) = sync.shared.lock() {
+                shared.timeline.indexed.get_or_insert_with(Instant::now);
+                shared.timeline.container = track.container().label();
+                shared.timeline.codec = track.codec().label();
+            }
+            track
+        }
         Err(error) => {
             let reason = match error {
                 ContainerError::UnsupportedCodec { container, codec } => {
@@ -1325,6 +1437,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     && !shared.shutdown
                 {
                     if let Some(clip) = audio {
+                        shared.timeline.audio_ready.get_or_insert_with(Instant::now);
                         let clip_secs = clip.seconds();
                         if let Some(dur) = shared.duration_secs {
                             shared.duration_secs = Some(dur.max(clip_secs));
@@ -1379,6 +1492,13 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         }
     };
     decoder.set_reorder(reorder_depth);
+    if let Ok(mut shared) = sync.shared.lock() {
+        shared
+            .timeline
+            .decoder_open
+            .get_or_insert_with(Instant::now);
+        shared.timeline.backend = decoder.backend_name();
+    }
     debug!(
         key,
         container = track.container().label(),
@@ -1533,7 +1653,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                                 if let Ok(mut shared) = sync.shared.lock() {
                                     if shared.seek_generation == active_gen && !shared.shutdown {
                                         shared.ring.push_back(frame);
-                                        shared.decoded_frames += 1;
+                                        shared.picture_pushed();
                                     } else {
                                         retire_frame(&mut shared.retired, frame.frame);
                                     }
@@ -1587,11 +1707,11 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     }
                     if let Some(frame) = pre_target {
                         shared.ring.push_back(frame);
-                        shared.decoded_frames += 1;
+                        shared.picture_pushed();
                     }
                     for frame in lookahead {
                         shared.ring.push_back(frame);
-                        shared.decoded_frames += 1;
+                        shared.picture_pushed();
                     }
                     if decode_idx > samples.len() {
                         shared.eof_decoded = true;
@@ -1692,7 +1812,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             shared.dropped_frames += late;
             for frame in converted {
                 shared.ring.push_back(frame);
-                shared.decoded_frames += 1;
+                shared.picture_pushed();
             }
             if decode_idx > samples.len() {
                 shared.eof_decoded = true;
@@ -2903,3 +3023,7 @@ mod tests {
         assert!(lost.tick().frame.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "video_vod_bench.rs"]
+mod bench;
