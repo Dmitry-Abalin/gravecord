@@ -213,6 +213,8 @@ struct State {
     strays: u64,
     /// Client addresses whose datagrams no longer reach the server, while the server still sends to them.
     deaf: HashSet<SocketAddr>,
+    /// Connections whose media no longer reaches the server from any socket.
+    muted: HashSet<u64>,
     udp_port: u16,
 }
 
@@ -316,6 +318,7 @@ impl VoiceServer {
                 started: Instant::now(),
                 strays: 0,
                 deaf: HashSet::new(),
+                muted: HashSet::new(),
                 udp_port,
             }),
             network,
@@ -551,6 +554,21 @@ impl VoiceServer {
         state.deaf.extend(addrs.iter().copied());
         state.note(format!("{label}: {} uplink(s) went deaf", addrs.len()));
         addrs.len()
+    }
+
+    /// Like [`Self::deafen_uplink`], but no socket of `label`'s current connection is heard any more, a fresh one
+    /// included: a path that only a new connection gets past. Returns how many connections went deaf.
+    pub fn deafen_connection(&self, label: &str, stream: bool) -> usize {
+        let mut state = self.shared.lock();
+        let ids: Vec<u64> = state
+            .conns
+            .iter()
+            .filter(|(_, conn)| conn.label == label && conn.stream == stream)
+            .map(|(id, _)| *id)
+            .collect();
+        state.muted.extend(ids.iter().copied());
+        state.note(format!("{label}: {} connection(s) went deaf", ids.len()));
+        ids.len()
     }
 
     /// Every connection that is up, by label.
@@ -1169,6 +1187,9 @@ fn media(shared: &Shared, from: SocketAddr, bytes: &[u8]) {
         state.strays += 1;
         return;
     };
+    if state.muted.contains(&sender_id) {
+        return;
+    }
     let now = Instant::now();
     if wire::is_rtcp(bytes) {
         rtcp(shared, &mut state, sender_id, bytes, now);

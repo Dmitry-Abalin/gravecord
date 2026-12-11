@@ -60,6 +60,8 @@ const SCREEN_CAPTURE_FAILED: &str = "Screen capture could not start";
 const NO_SOURCE: &str = "A stream sender needs a source";
 const PACER_STOPPED: &str = "Pacer clock stopped";
 const MEDIA_CLOCK_STOPPED: &str = "Media clock stopped";
+/// The server stopped hearing the stream's media and fresh sockets did not bring it back: NO_ROUTE.
+const NO_FEEDBACK_ROUTE: &str = "Discord voice found no route to the server; reconnecting";
 
 /// Whether a stream connection ended for a reason of this machine (its capture, its clocks, a stop asked for) rather
 /// than of its socket. Module 921747 `_handleDisconnect` reconnects after a socket disconnect; a sender whose capture
@@ -1320,12 +1322,25 @@ pub(crate) async fn run(
                     }
                     // Media leaves but no transport-wide feedback describes it any more: the server stopped hearing
                     // this socket while its own reports still arrive. A fresh socket (`fastUdpReconnect`) brings the
-                    // path back; without one the viewers keep the last picture until the share is started again.
-                    if let Some(sent) = sender.as_ref().map(|sender| sender.stats_snapshot().packets_sent)
-                        && outbound_watch.poll(now, sent)
-                    {
+                    // path back; when it does not, the connection ends as NO_ROUTE and is connected again. Without
+                    // either the viewers keep the last picture until the share is started again.
+                    let verdict = sender
+                        .as_ref()
+                        .map(|sender| outbound_watch.poll(now, sender.stats_snapshot().packets_sent));
+                    if verdict == Some(crate::outbound_watch::Verdict::GiveUp) {
                         warn!(
-                            silent_ms = outbound_watch.silent_for(now, sent).map(|d| d.as_millis() as u64),
+                            silent_ms = outbound_watch.silent_for(now).map(|d| d.as_millis() as u64),
+                            reconnects = outbound_watch.reconnects,
+                            udp_send_failures = udp_failures.failed_packets,
+                            last_udp_error = ?udp_failures.last_error,
+                            keepalive_echoes,
+                            "stream media still gets no transport-wide feedback on a fresh socket; no route"
+                        );
+                        return Err(NO_FEEDBACK_ROUTE);
+                    }
+                    if verdict == Some(crate::outbound_watch::Verdict::Reconnect) {
+                        warn!(
+                            silent_ms = outbound_watch.silent_for(now).map(|d| d.as_millis() as u64),
                             reconnects = outbound_watch.reconnects,
                             udp_send_failures = udp_failures.failed_packets,
                             last_udp_error = ?udp_failures.last_error,
@@ -1998,7 +2013,6 @@ pub(crate) async fn run(
                                     resolved_twcc.push(packets);
                                 }
                                 outbound_watch.feedback(
-                                    now,
                                     sender.as_ref().map_or(0, |sender| sender.stats_snapshot().packets_sent),
                                 );
                                 if first_twcc {
