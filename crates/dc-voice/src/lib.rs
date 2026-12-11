@@ -75,6 +75,7 @@ mod mixer;
 mod neteq;
 pub mod ogg_opus;
 mod outbound_loss;
+mod outbound_watch;
 mod playout;
 mod process;
 pub mod reconnect;

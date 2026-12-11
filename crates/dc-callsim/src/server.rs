@@ -20,7 +20,7 @@ use crate::mls::{self, Group};
 use crate::wire::{self, Crypto, Mode, Opened, Rtcp, SourceStats};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -211,6 +211,8 @@ struct State {
     started: Instant,
     /// Datagrams that matched no connection or did not open.
     strays: u64,
+    /// Client addresses whose datagrams no longer reach the server, while the server still sends to them.
+    deaf: HashSet<SocketAddr>,
     udp_port: u16,
 }
 
@@ -313,6 +315,7 @@ impl VoiceServer {
                 log: Vec::new(),
                 started: Instant::now(),
                 strays: 0,
+                deaf: HashSet::new(),
                 udp_port,
             }),
             network,
@@ -333,6 +336,9 @@ impl VoiceServer {
                             let bytes = &buffer[..length];
                             let shaped = {
                                 let mut state = shared.lock();
+                                if state.deaf.contains(&from) {
+                                    continue;
+                                }
                                 let id = state.by_addr.get(&from).copied();
                                 match id.and_then(|id| state.conns.get_mut(&id)) {
                                     Some(conn) if conn.up.shape != Shape::default() => {
@@ -529,6 +535,22 @@ impl VoiceServer {
             "{label}: retransmissions moved from {before} to {alias}"
         ));
         Some(alias)
+    }
+
+    /// From now on nothing `label`'s current stream (or call) socket sends reaches the server, while everything the
+    /// server sends to it still arrives: the outbound half of the path is gone, as when a NAT mapping or a socket
+    /// stops passing our datagrams. A new local socket is heard again. Returns how many sockets went deaf.
+    pub fn deafen_uplink(&self, label: &str, stream: bool) -> usize {
+        let mut state = self.shared.lock();
+        let addrs: Vec<SocketAddr> = state
+            .conns
+            .values()
+            .filter(|conn| conn.label == label && conn.stream == stream)
+            .filter_map(|conn| conn.addr)
+            .collect();
+        state.deaf.extend(addrs.iter().copied());
+        state.note(format!("{label}: {} uplink(s) went deaf", addrs.len()));
+        addrs.len()
     }
 
     /// Every connection that is up, by label.

@@ -245,3 +245,66 @@ fn repairs_continue_after_an_op_12_moves_the_retransmission_ssrc_mid_stream() {
         sim.connections() == 0
     });
 }
+
+/// The outbound half of the streamer's media path dies (a NAT mapping or a socket stops passing its datagrams) while
+/// the server's reports still reach it. The viewer's picture froze until the share was started again; now the streamer
+/// notices that no transport-wide feedback describes its media, rebinds its socket and the stream comes back.
+#[test]
+fn a_stream_whose_uplink_goes_deaf_comes_back_on_a_fresh_socket() {
+    let sim = Sim::start(
+        Setup {
+            me: 1000,
+            my_session: "test-session".into(),
+            guild: 0,
+            channel: 3003,
+            people: vec![2001, 2002],
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    sim.peer_add("a", false);
+    sim.peer_add("b", false);
+    wait("both participants connect", Duration::from_secs(15), || {
+        sim.peer_connected("a") && sim.peer_connected("b")
+    });
+    sim.peer_stream_start("a", 320, 180, 30, dc_media::sim::Content::Motion);
+    std::thread::sleep(Duration::from_millis(300));
+    sim.peer_watch("b", "a");
+    wait(
+        "b's first picture of a's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("b", "a", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+    // Transport-wide feedback flows before the path breaks.
+    std::thread::sleep(Duration::from_secs(2));
+
+    let deaf = sim.stream_deafen_uplink("a");
+    assert!(deaf.starts_with("1 "), "{deaf}");
+    std::thread::sleep(Duration::from_millis(1500));
+    let frozen = sim
+        .peer_summary("b", "a", "stream", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(frozen.pictures, 0, "the stream froze: {}", frozen.line());
+
+    // One stall window (5 s) and the fresh socket's first keyframe.
+    wait("b sees a's stream again", Duration::from_secs(15), || {
+        sim.peer_summary("b", "a", "stream", Duration::from_secs(1))
+            .is_some_and(|summary| summary.pictures >= 5)
+    });
+    let log = sim.log().join("\n");
+    assert!(log.contains("moved to a new address"), "{log}");
+    std::thread::sleep(Duration::from_secs(2));
+    let back = sim
+        .peer_summary("b", "a", "stream", Duration::from_secs(2))
+        .unwrap();
+    assert!(back.fps > 8.0, "{}", back.line());
+
+    sim.peer_leave("a");
+    sim.peer_leave("b");
+    wait("every connection closes", Duration::from_secs(10), || {
+        sim.connections() == 0
+    });
+}

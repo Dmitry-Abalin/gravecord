@@ -828,6 +828,8 @@ pub(crate) async fn run(
     let mut stream_audio_packets = 0u64;
     let mut stream_audio_bytes = 0u64;
     let mut decryption_failures = 0u64;
+    let mut outbound_watch = crate::outbound_watch::OutboundWatch::default();
+    let mut keepalive_echoes = 0u64;
     let mut video_packets_lost = 0u64;
     let mut outbound_loss_rate: Option<f32> = None;
     let mut loss_tracker = crate::outbound_loss::OutboundLossTracker::default();
@@ -1316,6 +1318,40 @@ pub(crate) async fn run(
                         send_watch.forced(Force::Escalated);
                         capture.force_keyframe();
                     }
+                    // Media leaves but no transport-wide feedback describes it any more: the server stopped hearing
+                    // this socket while its own reports still arrive. A fresh socket (`fastUdpReconnect`) brings the
+                    // path back; without one the viewers keep the last picture until the share is started again.
+                    if let Some(sent) = sender.as_ref().map(|sender| sender.stats_snapshot().packets_sent)
+                        && outbound_watch.poll(now, sent)
+                    {
+                        warn!(
+                            silent_ms = outbound_watch.silent_for(now, sent).map(|d| d.as_millis() as u64),
+                            reconnects = outbound_watch.reconnects,
+                            udp_send_failures = udp_failures.failed_packets,
+                            last_udp_error = ?udp_failures.last_error,
+                            keepalive_echoes,
+                            "stream media gets no transport-wide feedback; fast UDP reconnect"
+                        );
+                        if let Some(peer) = udp_peer
+                            && let Some(fresh_udp) = rebind_udp(peer).await
+                        {
+                            qos_flow = None;
+                            qos_wanted = None;
+                            udp = Some(fresh_udp);
+                            sync_stream_qos(
+                                udp.as_ref(),
+                                &mut qos_flow,
+                                &mut qos_wanted,
+                                crate::prefs().qos(),
+                            );
+                            udp_failures.reset();
+                            next_udp_ping = now;
+                            if let Some(capture) = &capture {
+                                send_watch.forced(Force::UdpReconnect);
+                                capture.force_keyframe();
+                            }
+                        }
+                    }
                     if let (Some(sender), Some(capture)) = (sender.as_mut(), &capture)
                         && let Some(bitrate) = sender.tick_rate(now)
                     {
@@ -1599,6 +1635,11 @@ pub(crate) async fn run(
                         stream_audio_underruns,
                         stream_audio_trimmed,
                         repairs_sent = sender.as_ref().map_or(0, |sender| sender.repairs),
+                        udp_sent = udp_failures.sent_packets,
+                        udp_send_failures = udp_failures.failed_packets,
+                        last_udp_error = ?udp_failures.last_error,
+                        keepalive_echoes,
+                        udp_reconnects = outbound_watch.reconnects,
                         bitrate = sender.as_ref().map_or(0, VideoSender::bitrate),
                         "stream packet tally"
                     );
@@ -1906,6 +1947,11 @@ pub(crate) async fn run(
                 inbound_packets += 1;
                 inbound_bytes += length as u64;
                 tally[0] += 1;
+                if rtp::is_keepalive(&packet[..length]) {
+                    // The server echoes every keepalive: it still hears this socket.
+                    keepalive_echoes += 1;
+                    continue;
+                }
                 let Some(crypto) = &transport else { continue };
                 if rtp::is_rtcp(&packet[..length]) {
                     let now = Instant::now();
@@ -1951,6 +1997,10 @@ pub(crate) async fn run(
                                     loss_tracker.observe_transport(&packets, now);
                                     resolved_twcc.push(packets);
                                 }
+                                outbound_watch.feedback(
+                                    now,
+                                    sender.as_ref().map_or(0, |sender| sender.stats_snapshot().packets_sent),
+                                );
                                 if first_twcc {
                                     debug!(
                                         "transport-wide feedback received; send-side estimation runs"
@@ -2605,6 +2655,7 @@ enum Force {
     QueueFull,
     PictureError,
     DaveEpoch,
+    UdpReconnect,
 }
 
 /// How long a stream may wait for a keyframe from its encoder before it warns and asks again. An encoder answers a
