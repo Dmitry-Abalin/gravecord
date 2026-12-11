@@ -273,10 +273,22 @@ pub(super) fn reply_for(nonce: &str, location: &str) -> Result<Value, (u32, Stri
     if !nonce.is_empty() {
         return reply_from_location(location);
     }
-    match reply_from_location(location) {
-        Err((_, message)) if message.starts_with("OAuth2 Error: Unable") => Ok(json!({})),
-        other => other,
+    // Read from the location's own parameters: an `error` fails, anything else (a `code` or none) is granted.
+    let params = location_params(location);
+    let get = |name: &str| {
+        params
+            .iter()
+            .find(|(key, value)| key == name && !value.is_empty())
+            .map(|(_, value)| value.as_str())
+    };
+    if let Some(error) = get("error") {
+        let description = get("error_description").unwrap_or("unknown error");
+        return Err((
+            sdk::code::OAUTH2_ERROR,
+            format!("OAuth2 Error: {error}: {description}"),
+        ));
     }
+    Ok(get("code").map_or_else(|| json!({}), |code| json!({ "code": code })))
 }
 
 /// What the close button, Escape and a dismissed error tell the SDK (`onCloseCallback` in `Dm`).
@@ -324,33 +336,32 @@ pub(super) fn location_params(location: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A clicked `discord.com/oauth2/authorize` link (an app or bot install), as the arguments of the consent flow. `None`
-/// for any other link, and for one with a `redirect_uri` or without scopes: such a grant answers a website, which the
-/// browser handles.
-pub(super) fn oauth_link_args(url: &str) -> Option<Value> {
+/// The hosts a clicked authorize link opens in the app on (the client's primary hosts: discord.com, its canary and ptb
+/// subdomains and discordapp.com, `www.` dropped).
+const LINK_HOSTS: &[&str] = &[
+    "discord.com",
+    "canary.discord.com",
+    "ptb.discord.com",
+    "discordapp.com",
+];
+
+/// A clicked `oauth2/authorize` link (`/oauth2/authorize` or `/api/oauth2/authorize` on a primary host), as the
+/// arguments of the consent flow; `None` for any other link. A link with a `redirect_uri` is one too: its redirect
+/// opens in the browser after Authorize. A link with only its `client_id` (the default install link) has no scopes:
+/// the application's install params fill them. Without `integration_type` a link with scopes is a server install.
+pub(super) fn oauth_link_args(url: &str) -> Option<Args> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let (host, path) = rest.split_once('/')?;
     let host = host.to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);
-    if !matches!(
-        host,
-        "discord.com" | "canary.discord.com" | "ptb.discord.com" | "discordapp.com"
-    ) {
+    if !LINK_HOSTS.contains(&host) {
         return None;
     }
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let path = path.trim_end_matches('/');
-    // `/api/oauth2/authorize` and `/api/v10/oauth2/authorize` are the same page.
-    let path = match path.strip_prefix("api/") {
-        Some(api) => match api.split_once('/') {
-            Some((version, rest)) if version.starts_with('v') => rest,
-            _ => api,
-        },
-        None => path,
-    };
-    if path != "oauth2/authorize" {
+    if path != "oauth2/authorize" && path != "api/oauth2/authorize" {
         return None;
     }
     let params = location_params(url);
@@ -360,30 +371,55 @@ pub(super) fn oauth_link_args(url: &str) -> Option<Value> {
             .find(|(key, value)| key == name && !value.is_empty())
             .map(|(_, value)| value.clone())
     };
-    if get("redirect_uri").is_some() {
-        return None;
-    }
     let client_id = get("client_id").filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))?;
-    let scope = get("scope")?;
-    // Without `integration_type` an authorize link is a server install (`GUILD_INSTALL`), whatever else the app allows.
-    let mut args = json!({
-        "client_id": client_id,
-        "scope": scope,
-        "integration_type": GUILD_INSTALL.to_string(),
-    });
-    for name in [
-        "permissions",
-        "guild_id",
-        "integration_type",
-        "response_type",
-        "state",
-        "prompt",
-    ] {
-        if let Some(value) = get(name) {
-            args[name] = json!(value);
-        }
-    }
-    Some(args)
+    let scopes: Vec<String> = get("scope")
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|scope| !scope.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let integration_type = get("integration_type")
+        .and_then(|text| text.parse().ok())
+        .or((!scopes.is_empty()).then_some(GUILD_INSTALL));
+    Some(Args {
+        client_id,
+        response_type: get("response_type").unwrap_or_else(|| "code".to_owned()),
+        redirect_uri: get("redirect_uri"),
+        code_challenge: get("code_challenge"),
+        code_challenge_method: get("code_challenge_method"),
+        state: get("state"),
+        nonce: get("nonce"),
+        scopes,
+        permissions: get("permissions")
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0),
+        guild_id: get("guild_id"),
+        channel_id: get("channel_id"),
+        prompt: get("prompt"),
+        integration_type,
+    })
+}
+
+/// The scopes and permissions an application installs with when a link names none (the default install link): its
+/// `integration_types_config` entry for `integration`, else its `install_params`.
+pub(super) fn install_params(public: &Value, integration: u64) -> (Vec<String>, u64) {
+    let configured =
+        &public["integration_types_config"][integration.to_string()]["oauth2_install_params"];
+    let params = if configured.is_object() {
+        configured
+    } else {
+        &public["install_params"]
+    };
+    let scopes = params["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|scope| scope.as_str().map(str::to_owned))
+        .collect();
+    let permissions = text_of(&params["permissions"])
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0);
+    (scopes, permissions)
 }
 
 /// A server the account may add the application to (the authorize GET's `guilds`, those it can manage).
@@ -396,6 +432,7 @@ pub(super) struct PickableGuild {
     pub permissions: u64,
 }
 
+/// The servers of the authorize GET the account can add to: those where it has Manage Server (`eV`).
 pub(super) fn pickable_guilds(get: &Value) -> Vec<PickableGuild> {
     get["guilds"]
         .as_array()
@@ -411,6 +448,7 @@ pub(super) fn pickable_guilds(get: &Value) -> Vec<PickableGuild> {
                     .unwrap_or(0),
             })
         })
+        .filter(|guild| guild.permissions & dc_state::permissions::MANAGE_GUILD != 0)
         .collect()
 }
 
@@ -423,34 +461,90 @@ pub(super) fn has_permissions_step(
     integration == GUILD_INSTALL && permissions != 0 && requested.iter().any(|scope| scope == BOT)
 }
 
-/// The asked-for permissions, in the order of the server's own permission page: those the account can grant on the
-/// server (it holds them, or is an administrator there), and those it cannot.
+/// `Q` and `hx` of module 376092: the permissions the consent modal lists, in its order, with the string of each
+/// (bit, message). Not the server's role page: its own labels ("Create Invite", "Video") and flags the page leaves out
+/// (Request to Speak, View Server Insights).
+const OAUTH_PERMISSIONS: &[(u32, &str)] = &[
+    (3, "PGvZqX"),  // ADMINISTRATOR
+    (5, "QZRcfO"),  // MANAGE_GUILD
+    (28, "C8d+oG"), // MANAGE_ROLES
+    (4, "9qLtWs"),  // MANAGE_CHANNELS
+    (1, "pBNv6i"),  // KICK_MEMBERS
+    (2, "oTBA7N"),  // BAN_MEMBERS
+    (0, "zJrgTG"),  // CREATE_INSTANT_INVITE
+    (27, "t+Ct5x"), // MANAGE_NICKNAMES
+    (26, "dilOF6"), // CHANGE_NICKNAME
+    (30, "bbuXIn"), // MANAGE_GUILD_EXPRESSIONS
+    (43, "HarVuP"), // CREATE_GUILD_EXPRESSIONS
+    (29, "/ADKmM"), // MANAGE_WEBHOOKS
+    (7, "fZgLpA"),  // VIEW_AUDIT_LOG
+    (10, "uV83yi"), // VIEW_CHANNEL
+    (33, "HIgA5a"), // MANAGE_EVENTS
+    (44, "qyjZua"), // CREATE_EVENTS
+    (40, "7DgVBr"), // MODERATE_MEMBERS
+    (19, "rQJBE/"), // VIEW_GUILD_ANALYTICS
+    (41, "0lTLTv"), // VIEW_CREATOR_MONETIZATION_ANALYTICS
+    (50, "TtA5rK"), // USE_EXTERNAL_APPS
+    (11, "T32rkC"), // SEND_MESSAGES
+    (38, "fTE74g"), // SEND_MESSAGES_IN_THREADS
+    (35, "25rKnX"), // CREATE_PUBLIC_THREADS
+    (36, "QwbTSa"), // CREATE_PRIVATE_THREADS
+    (12, "Mg7bku"), // SEND_TTS_MESSAGES
+    (13, "6lU9xM"), // MANAGE_MESSAGES
+    (34, "kEqgr7"), // MANAGE_THREADS
+    (14, "969dEL"), // EMBED_LINKS
+    (15, "3AS4UM"), // ATTACH_FILES
+    (16, "l9ufaR"), // READ_MESSAGE_HISTORY
+    (17, "Y78KGC"), // MENTION_EVERYONE
+    (6, "yEoJAr"),  // ADD_REACTIONS
+    (18, "BpBGZU"), // USE_EXTERNAL_EMOJIS
+    (37, "UeRs+b"), // USE_EXTERNAL_STICKERS
+    (31, "shbR1a"), // USE_APPLICATION_COMMANDS
+    (46, "+8GStU"), // SEND_VOICE_MESSAGES
+    (49, "UMQ7Ww"), // SEND_POLLS
+    (51, "Y5BI39"), // PIN_MESSAGES
+    (52, "kqcjeV"), // BYPASS_SLOWMODE
+    (53, "Aj9ruN"), // MANAGE_OFFICIAL_MESSAGES
+    (20, "S0W8Z5"), // CONNECT
+    (21, "8w1tIR"), // SPEAK
+    (22, "8EI30/"), // MUTE_MEMBERS
+    (23, "9L47Fr"), // DEAFEN_MEMBERS
+    (24, "YtjJPQ"), // MOVE_MEMBERS
+    (25, "08zAV7"), // USE_VAD
+    (8, "BVK71i"),  // PRIORITY_SPEAKER
+    (32, "5kicT2"), // REQUEST_TO_SPEAK
+    (9, "FlNoSV"),  // STREAM
+    (39, "rLSGeh"), // USE_EMBEDDED_ACTIVITIES
+    (42, "Bco7NG"), // USE_SOUNDBOARD
+    (45, "pwaVJ6"), // USE_EXTERNAL_SOUNDS
+    (48, "VBwkUf"), // SET_VOICE_CHANNEL_STATUS
+];
+
+/// The asked-for permissions in the consent modal's order (`ek` of module 610056): those the account can grant on
+/// the server, which it holds there itself, and those it cannot. There is no administrator shortcut: each is compared
+/// with its own permissions on that server.
 pub(super) fn permission_split(requested: u64, held: u64) -> (Vec<u64>, Vec<u64>) {
-    let administrator = held & dc_state::permissions::ADMINISTRATOR != 0;
     let (mut grantable, mut not) = (Vec::new(), Vec::new());
-    for permission in super::permission_spec::GUILD
-        .iter()
-        .flat_map(|section| section.permissions.iter())
-    {
-        if requested & permission.flag == 0 {
+    for (bit, _) in OAUTH_PERMISSIONS {
+        let flag = 1u64 << bit;
+        if requested & flag == 0 {
             continue;
         }
-        if administrator || held & permission.flag == permission.flag {
-            grantable.push(permission.flag);
+        if held & flag == flag {
+            grantable.push(flag);
         } else {
-            not.push(permission.flag);
+            not.push(flag);
         }
     }
     (grantable, not)
 }
 
-/// The title of a permission flag on the server's permission page.
+/// The label of a permission flag in the consent modal (`hx` of module 376092).
 pub(super) fn permission_title(flag: u64) -> &'static str {
-    super::permission_spec::GUILD
+    OAUTH_PERMISSIONS
         .iter()
-        .flat_map(|section| section.permissions.iter())
-        .find(|permission| permission.flag == flag)
-        .map_or("", |permission| permission.title)
+        .find(|(bit, _)| 1u64 << bit == flag)
+        .map_or("", |(_, message)| dc_intl::t(message))
 }
 
 /// The sentinel at the end of the content is in view (the `intObserver`): the list does not scroll, or the scroll is
@@ -868,8 +962,6 @@ pub(crate) struct Flow {
     pub(super) scroll: ScrollHandle,
     reached: Rc<Cell<bool>>,
     fake: usize,
-    /// The server picker's list is open (`tg`).
-    picker_open: bool,
     /// The second step of a bot install: the permissions to grant.
     on_permissions: bool,
     /// The permissions left checked on that step (all that were asked for, until one is unchecked).
@@ -894,7 +986,6 @@ impl Flow {
             scroll: ScrollHandle::new(),
             reached: Rc::new(Cell::new(false)),
             fake,
-            picker_open: false,
             on_permissions: false,
             granted,
         }
@@ -1074,6 +1165,34 @@ impl Root {
                     return;
                 }
                 let config = &body["body"]["integration_types_config"];
+                let link_without_scopes = self
+                    .activities
+                    .oauth
+                    .as_ref()
+                    .is_some_and(|flow| flow.nonce.is_empty() && flow.args.scopes.is_empty());
+                if link_without_scopes {
+                    // A default install link: the install the link names, else a server install when the application
+                    // has one, with the scopes and permissions of the application's install params.
+                    let Some(flow) = self.activities.oauth.as_mut() else {
+                        return;
+                    };
+                    let integration = flow.args.integration_type.unwrap_or(
+                        if config[GUILD_INSTALL.to_string()].is_null()
+                            && !config[USER_INSTALL.to_string()].is_null()
+                        {
+                            USER_INSTALL
+                        } else {
+                            GUILD_INSTALL
+                        },
+                    );
+                    let (scopes, permissions) = install_params(&body["body"], integration);
+                    flow.requested = requested_scopes(&scopes);
+                    flow.args.scopes = scopes;
+                    flow.args.permissions = permissions;
+                    flow.granted = permissions;
+                    self.oauth_send_gets(integration);
+                    return;
+                }
                 let user = !config[USER_INSTALL.to_string()].is_null();
                 self.oauth_send_gets(if user { USER_INSTALL } else { GUILD_INSTALL });
             }
@@ -1112,7 +1231,9 @@ impl Root {
                     .oauth
                     .as_mut()
                     .and_then(|flow| flow.location.take());
-                if let Some(location) = location {
+                if let Some(location) = location
+                    && !self.oauth_redirect_out(&location, cx)
+                {
                     self.oauth_finish(reply_for(nonce, &location), cx);
                 }
             }
@@ -1249,6 +1370,8 @@ impl Root {
         let Some(mut flow) = self.activities.oauth.take() else {
             return;
         };
+        // The server select goes with the modal.
+        self.drop_combobox();
         // A standalone grant (a clicked authorize link) has no page to answer: a cancel just closes, and an error
         // stays on screen as the modal's own error.
         if flow.nonce.is_empty()
@@ -1377,24 +1500,54 @@ impl Root {
             return true;
         }
         tracing::info!("authorize link opened in the app");
-        // An empty nonce: a standalone grant, which ends on the Authorized page rather than answering a page.
-        self.oauth_begin(String::new(), &args, cx);
+        let client = args.client_id.clone();
+        let known = args.integration_type.filter(|_| !args.scopes.is_empty());
+        // An empty nonce: a standalone grant, which ends on the Authorized page (or the link's redirect) rather than
+        // answering a page.
+        let mut flow = Flow::new(String::new(), args);
+        // Without a `guild_id` the server open in the app is the one picked first, when the account may manage it.
+        if flow.args.guild_id.is_none() {
+            flow.args.guild_id = self.guild.map(|guild| guild.to_string());
+        }
+        flow.integration = known;
+        self.activities.oauth = Some(flow);
+        match known {
+            Some(integration) => self.oauth_send_gets(integration),
+            // The default install link: the application's install params name the scopes first.
+            None => {
+                let _ = self.requests.send(Request::Rest {
+                    key: Some("activity:oauth-public:".to_owned()),
+                    method: reqwest::Method::GET,
+                    route: format!("/applications/{client}/public"),
+                    body: None,
+                });
+            }
+        }
+        cx.notify();
         true
     }
 
-    /// The server picker's list opens or closes.
-    fn oauth_toggle_picker(&mut self, cx: &mut Context<Self>) {
-        if let Some(flow) = self.activities.oauth.as_mut() {
-            flow.picker_open = !flow.picker_open;
+    /// A granted standalone grant from a link with a `redirect_uri`: the returned location (the redirect, with its
+    /// code) opens in the browser and the modal closes, as the official client navigates there. True when it was one.
+    fn oauth_redirect_out(&mut self, location: &str, cx: &mut Context<Self>) -> bool {
+        let redirects = self
+            .activities
+            .oauth
+            .as_ref()
+            .is_some_and(|flow| flow.nonce.is_empty() && flow.args.redirect_uri.is_some());
+        if !redirects || reply_for("", location).is_err() {
+            return false;
         }
+        self.activities.oauth = None;
+        cx.open_url(location);
         cx.notify();
+        true
     }
 
     /// A server is picked from the list: the install goes there.
     fn oauth_pick_guild(&mut self, id: String, cx: &mut Context<Self>) {
         if let Some(flow) = self.activities.oauth.as_mut() {
             flow.args.guild_id = Some(id);
-            flow.picker_open = false;
             flow.on_permissions = false;
         }
         cx.notify();
@@ -1406,7 +1559,6 @@ impl Root {
             let (grantable, _) = permission_split(flow.args.permissions, held);
             flow.granted = grantable.iter().fold(0, |all, flag| all | flag);
             flow.on_permissions = true;
-            flow.picker_open = false;
             flow.scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         cx.notify();
@@ -1481,119 +1633,45 @@ fn rich(
 }
 
 impl Root {
-    /// "Add to server:" with its select of the servers the account can manage (`tg`), and the Manage Server note.
+    /// "Add to server:" over the server select and the Manage Server note (`eV` of 610056): the design system's
+    /// combobox (890497) in single selection, `maxOptionsVisible` 5, with the label, helper text and placeholder.
     fn oauth_server_picker(
         &self,
         guilds: &[PickableGuild],
         chosen: Option<&PickableGuild>,
-        open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // The design system's select (as `security_actions_select`): the chosen server's name, or the placeholder,
-        // and the chevron; open, the field takes the focused border and the chevron turns.
-        let field = div()
-            .id("oauth-guild-select")
-            .h(px(40.))
-            .px(px(12.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(color(if open {
-                "--input-border-active"
-            } else {
-                "--input-border-default"
-            }))
-            .bg(color("--input-background-default"))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .text_size(px(16.))
-            .line_height(px(20.))
-            .map(|this| match chosen {
-                Some(guild) => this.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_color(color("--text-strong"))
-                        .child(guild.name.clone()),
-                ),
-                None => this.child(
-                    div()
-                        .flex_1()
-                        .text_color(color("--input-placeholder-text-default"))
-                        .child(plain(spec::SELECT_SERVER, &[])),
-                ),
+        let options = guilds
+            .iter()
+            .filter_map(|guild| {
+                Some(super::ds::combobox::ComboOption {
+                    id: guild.id.parse().ok()?,
+                    label: guild.name.clone(),
+                    leading: None,
+                    trailing: None,
+                })
             })
-            .child(
-                icon("settings_select_chevron", 20., "--text-default").when(open, |this| {
-                    this.with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5)))
+            .collect();
+        let selected = chosen
+            .and_then(|guild| guild.id.parse::<dc_state::Id>().ok())
+            .into_iter()
+            .collect();
+        let select = self.combobox(
+            super::ds::combobox::Spec {
+                key: "oauth-guild".into(),
+                options,
+                selected,
+                required: true,
+                single: true,
+                placeholder: Some(plain(spec::SELECT_SERVER, &[]).into()),
+                on_change: Rc::new(|this, next, cx| {
+                    if let Some(guild) = next.first() {
+                        this.oauth_pick_guild(guild.to_string(), cx);
+                    }
                 }),
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.oauth_toggle_picker(cx)));
-        // The list floats under the field, over the rest of the modal: the server names, the chosen one checked.
-        let list = open.then(|| {
-            deferred(
-                div()
-                    .id("oauth-guild-list")
-                    .occlude()
-                    .absolute()
-                    .top(px(44.))
-                    .left_0()
-                    .right_0()
-                    .max_h(px(5. * 40. + 8.))
-                    .overflow_y_scroll()
-                    .p(px(4.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .bg(color("--background-surface-higher"))
-                    .shadow(vec![super::shadow_high()])
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if let Some(flow) = this.activities.oauth.as_mut() {
-                            flow.picker_open = false;
-                        }
-                        cx.notify();
-                    }))
-                    .flex()
-                    .flex_col()
-                    .children(guilds.iter().enumerate().map(|(at, guild)| {
-                        let id = guild.id.clone();
-                        let picked = chosen.is_some_and(|chosen| chosen.id == guild.id);
-                        div()
-                            .id(("oauth-guild", at))
-                            .flex_none()
-                            .h(px(40.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(color("--interactive-background-hover")))
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .pl(px(8.))
-                                    .truncate()
-                                    .text_size(px(16.))
-                                    .text_color(color("--text-strong"))
-                                    .child(guild.name.clone()),
-                            )
-                            .when(picked, |this| {
-                                this.child(div().px(px(4.)).child(icon(
-                                    "select_check",
-                                    20.,
-                                    "--text-strong",
-                                )))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.oauth_pick_guild(id.clone(), cx);
-                            }))
-                    })),
-            )
-            .with_priority(2)
-        });
+            },
+            cx,
+        );
         div()
             .flex()
             .flex_col()
@@ -1606,7 +1684,7 @@ impl Root {
                     .text_color(color("--text-strong"))
                     .child(plain(spec::ADD_TO_SERVER, &[])),
             )
-            .child(div().relative().child(field).children(list))
+            .child(select)
             .child(
                 div()
                     .mt(px(8.))
@@ -1633,72 +1711,94 @@ impl Root {
         granted: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // `ek` of module 610056 with the stylesheet of 526342: `botPermissions` (a column, 24 between its groups), each
+        // group a `body-sm/medium` heading over `permissionsList` (12 apart), each `permission` 16 down, medium.
         let (grantable, not) = permission_split(asked, guild.permissions);
         let vars = [
             ("applicationName", application.to_owned()),
             ("guildName", guild.name.clone()),
         ];
-        let row = |flag: u64, enabled: bool, cx: &mut Context<Self>| {
-            let checked = enabled && granted & flag == flag;
+        let heading = |id: &'static str, parts: &[P], cx: &mut Context<Self>| {
             div()
-                .id(("oauth-permission", flag.trailing_zeros() as usize))
-                .py(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
                 .text_size(px(14.))
                 .line_height(px(18.))
-                .text_color(color(if enabled {
-                    "--text-default"
-                } else {
-                    "--text-muted"
-                }))
-                .when(enabled, |this| {
-                    this.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.oauth_toggle_permission(flag, cx);
-                        }))
-                })
-                .child(super::server_onboarding::checkbox(checked, !enabled))
-                .child(permission_title(flag))
-        };
-        let mut list = div().flex().flex_col();
-        list = list.child(
-            div()
-                .mb(px(12.))
-                .text_size(px(14.))
-                .line_height(px(18.))
-                .text_color(color("--text-strong"))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-default"))
                 .child(rich(
-                    "oauth-grant-permissions",
-                    &segs(spec::GRANT_PERMISSIONS, &vars),
+                    id,
+                    &segs(parts, &vars),
                     color("--text-link").into(),
                     cx,
-                )),
-        );
-        for flag in grantable {
-            list = list.child(row(flag, true, cx));
+                ))
+        };
+        let row = || {
+            div()
+                .mt(px(16.))
+                .flex()
+                .items_center()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-default"))
+        };
+        let mut groups = div().flex().flex_col().gap(px(24.));
+        if !grantable.is_empty() {
+            // Each with the design system's checkbox: checked unless the person takes it out.
+            let rows = grantable.into_iter().map(|flag| {
+                let checked = granted & flag == flag;
+                row()
+                    .id(("oauth-permission", flag.trailing_zeros() as usize))
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.oauth_toggle_permission(flag, cx);
+                    }))
+                    .child(super::server_onboarding::checkbox(checked, false))
+                    .child(permission_title(flag))
+                    .into_any_element()
+            });
+            let rows: Vec<AnyElement> = rows.collect();
+            groups = groups.child(
+                div()
+                    .child(heading(
+                        "oauth-grant-permissions",
+                        spec::GRANT_PERMISSIONS,
+                        cx,
+                    ))
+                    .child(div().flex().flex_col().gap(px(12.)).children(rows)),
+            );
         }
         if !not.is_empty() {
-            list = list.child(
+            // `disabledPermissionIcon`: an 18px box in `--background-feedback-mod-critical`, 10% round, 8 before the
+            // label, holding the white XSmall icon; the label in `body-md/normal`.
+            let rows: Vec<AnyElement> = not
+                .into_iter()
+                .map(|flag| {
+                    row()
+                        .font_weight(FontWeight(400.))
+                        .child(
+                            div()
+                                .size(px(18.))
+                                .flex_none()
+                                .mr(px(8.))
+                                .rounded(px(1.8))
+                                .bg(color("--background-feedback-mod-critical"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("x_small", 18., "--white")),
+                        )
+                        .child(permission_title(flag))
+                        .into_any_element()
+                })
+                .collect();
+            groups = groups.child(
                 div()
-                    .mt(px(16.))
-                    .mb(px(8.))
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .text_color(color("--text-muted"))
-                    .child(rich(
-                        "oauth-cannot-grant",
-                        &segs(spec::CANNOT_GRANT, &vars),
-                        color("--text-link").into(),
-                        cx,
-                    )),
+                    .child(heading("oauth-cannot-grant", spec::CANNOT_GRANT, cx))
+                    .child(div().flex().flex_col().gap(px(12.)).children(rows)),
             );
-            for flag in not {
-                list = list.child(row(flag, false, cx));
-            }
         }
-        list.into_any_element()
+        groups.into_any_element()
     }
 }
 
@@ -2291,7 +2391,7 @@ impl Root {
         let needs_guild = guild_install && chosen.is_none();
         let permissions_step = has_permissions_step(&requested, integration, flow.args.permissions);
         let on_permissions = permissions_step && flow.on_permissions && chosen.is_some();
-        let (picker_open, granted, asked) = (flow.picker_open, flow.granted, flow.args.permissions);
+        let (granted, asked) = (flow.granted, flow.args.permissions);
         let app_name = get["application"]["name"]
             .as_str()
             .unwrap_or_default()
@@ -2318,7 +2418,7 @@ impl Root {
             .flex_col();
         // The server picker sits in the box under the scope list, past a divider, as the official modal has it.
         let picker = (guild_install && !on_permissions)
-            .then(|| self.oauth_server_picker(&guilds, chosen.as_ref(), picker_open, cx));
+            .then(|| self.oauth_server_picker(&guilds, chosen.as_ref(), cx));
         let content = match (&chosen, on_permissions) {
             (Some(guild), true) => {
                 content.child(self.oauth_permissions(&app_name, guild, asked, granted, cx))
@@ -2542,41 +2642,73 @@ mod tests {
     };
 
     #[test]
-    fn a_bot_install_link_opens_the_consent_flow_as_a_server_install() {
+    fn an_authorize_link_opens_the_consent_flow_as_the_official_client_matches_it() {
         let args = oauth_link_args(
             "https://discord.com/oauth2/authorize?client_id=123&scope=bot+applications.commands&permissions=268454912",
         )
         .unwrap();
-        let parsed = parse_args(&args).unwrap();
-        assert_eq!(parsed.client_id, "123");
-        assert_eq!(parsed.scopes, strings(&["bot", "applications.commands"]));
+        assert_eq!(args.client_id, "123");
+        assert_eq!(args.scopes, strings(&["bot", "applications.commands"]));
         assert_eq!(
-            parsed.permissions,
+            args.permissions,
             VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS | MANAGE_ROLES
         );
-        assert_eq!(parsed.integration_type, Some(GUILD_INSTALL));
-        // The same page on the other hosts and the API path.
+        assert_eq!(args.integration_type, Some(GUILD_INSTALL));
+        // A website's grant opens in the modal too, its redirect kept for after Authorize.
+        let website = oauth_link_args(
+            "https://discord.com/oauth2/authorize?client_id=1&scope=identify&redirect_uri=https%3A%2F%2Fexample.com%2Fcb",
+        )
+        .unwrap();
+        assert_eq!(
+            website.redirect_uri.as_deref(),
+            Some("https://example.com/cb")
+        );
+        // The default install link: no scopes and no install type yet, the application's install params decide.
+        let default = oauth_link_args("https://discord.com/oauth2/authorize?client_id=1").unwrap();
+        assert!(default.scopes.is_empty());
+        assert_eq!(default.integration_type, None);
+        // The primary hosts, `www.` dropped, and the API path.
         for url in [
             "https://canary.discord.com/oauth2/authorize?client_id=1&scope=bot",
-            "https://discordapp.com/api/oauth2/authorize?client_id=1&scope=bot",
-            "https://discord.com/api/v10/oauth2/authorize?client_id=1&scope=bot&integration_type=1",
+            "https://ptb.discord.com/oauth2/authorize?client_id=1&scope=bot",
+            "https://www.discordapp.com/api/oauth2/authorize?client_id=1&scope=bot",
         ] {
             assert!(oauth_link_args(url).is_some(), "{url}");
         }
-        // A website's grant, other pages and other hosts stay links.
+        // A versioned API path, other pages and other hosts stay links.
         for url in [
-            "https://discord.com/oauth2/authorize?client_id=1&scope=identify&redirect_uri=https%3A%2F%2Fexample.com",
-            "https://discord.com/oauth2/authorize?client_id=1",
+            "https://discord.com/api/v10/oauth2/authorize?client_id=1&scope=bot",
             "https://discord.com/oauth2/authorized",
             "https://example.com/oauth2/authorize?client_id=1&scope=bot",
             "https://discord.com/oauth2/authorize?client_id=abc&scope=bot",
+            "https://discord.com/oauth2/authorize?scope=bot",
         ] {
             assert!(oauth_link_args(url).is_none(), "{url}");
         }
     }
 
     #[test]
-    fn a_bot_install_asks_for_the_grantable_permissions_on_the_server_it_goes_to() {
+    fn a_default_install_link_takes_the_application_install_params() {
+        let public = json!({
+            "install_params": {"scopes": ["identify"], "permissions": "0"},
+            "integration_types_config": {
+                "0": {"oauth2_install_params": {"scopes": ["bot", "applications.commands"], "permissions": "2048"}},
+                "1": {}
+            }
+        });
+        assert_eq!(
+            install_params(&public, GUILD_INSTALL),
+            (strings(&["bot", "applications.commands"]), SEND_MESSAGES)
+        );
+        // No entry for the install type: the application's own install params.
+        assert_eq!(
+            install_params(&public, USER_INSTALL),
+            (strings(&["identify"]), 0)
+        );
+    }
+
+    #[test]
+    fn a_bot_install_lists_the_official_permissions_against_the_account_own() {
         let asked = VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS | MANAGE_ROLES;
         assert!(has_permissions_step(
             &strings(&["bot"]),
@@ -2589,34 +2721,44 @@ mod tests {
             GUILD_INSTALL,
             asked
         ));
-        // Without Manage Roles there it cannot be granted; an administrator grants everything.
+        // The modal's order (module 376092 `Q`): Manage Roles comes first, then View Channels, Send Messages, Embed Links.
         let (grantable, not) = permission_split(asked, VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS);
-        assert_eq!(grantable.len(), 3);
+        assert_eq!(grantable, vec![VIEW_CHANNEL, SEND_MESSAGES, EMBED_LINKS]);
         assert_eq!(not, vec![MANAGE_ROLES]);
+        // No administrator shortcut: what the account does not hold itself it cannot grant.
         let (grantable, not) = permission_split(asked, ADMINISTRATOR);
-        assert_eq!(grantable.len(), 4);
-        assert!(not.is_empty());
+        assert!(grantable.is_empty());
+        assert_eq!(not.len(), 4);
+        // Flags the role page leaves out are listed, with the modal's own labels.
+        let request_to_speak = 1 << 32;
+        let insights = 1 << 19;
+        let (grantable, _) =
+            permission_split(request_to_speak | insights, request_to_speak | insights);
+        assert_eq!(grantable, vec![insights, request_to_speak]);
+        assert_eq!(OAUTH_PERMISSIONS.len(), 53);
         assert_eq!(permission_title(MANAGE_ROLES), "Manage Roles");
+        assert_eq!(permission_title(1 << 9), "Video");
+        assert_eq!(permission_title(1), "Create Invite");
     }
 
     #[test]
-    fn a_standalone_grant_needs_no_code_but_a_page_does() {
+    fn a_standalone_grant_reads_the_location_parameters_and_lists_manageable_servers() {
         let authorized = "https://discord.com/oauth2/authorized";
-        assert!(reply_for("", authorized).is_ok());
-        assert!(reply_for("activity-1", authorized).is_err());
-        assert!(
-            reply_for(
-                "",
-                "https://discord.com/oauth2/authorized?error=access_denied"
-            )
-            .is_err()
+        assert_eq!(reply_for("", authorized), Ok(json!({})));
+        assert_eq!(
+            reply_for("", "https://example.com/cb?code=abc&state=s"),
+            Ok(json!({"code": "abc"}))
         );
+        assert!(reply_for("", "https://example.com/cb?error=access_denied").is_err());
+        // A page needs the code.
+        assert!(reply_for("activity-1", authorized).is_err());
         let guilds = pickable_guilds(&json!({"guilds": [
-            {"id": "9", "name": "Test", "icon": null, "permissions": "32"},
-            {"name": "no id"}
+            {"id": "9", "name": "Managed", "icon": null, "permissions": "32"},
+            {"id": "8", "name": "Member only", "icon": null, "permissions": "1024"},
+            {"name": "no id", "permissions": "32"}
         ]}));
         assert_eq!(guilds.len(), 1);
-        assert_eq!(guilds[0].permissions, 32);
+        assert_eq!(guilds[0].name, "Managed");
     }
 
     fn strings(items: &[&str]) -> Vec<String> {
