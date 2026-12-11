@@ -1889,7 +1889,10 @@ impl super::Root {
             match views {
                 Some(views) if !views.is_empty() => wake_tile_views(&views, cx),
                 Some(_) => {}
-                None => super::regions::notify_root(cx),
+                None => {
+                    crate::latency::trigger(crate::latency::Trigger::Sweep);
+                    super::regions::notify_root(cx);
+                }
             }
         });
     }

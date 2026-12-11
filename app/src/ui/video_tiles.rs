@@ -121,6 +121,13 @@ impl<T> Slots<T> {
         self.slots.get(key).is_none_or(|slot| slot.shown < latest)
     }
 
+    /// The sequence number of the picture `key`'s image shows.
+    #[cfg(feature = "capture")]
+    pub fn shown_seq(&self, key: &Key) -> Option<u64> {
+        let slot = self.slots.get(key)?;
+        slot.image.as_ref().map(|_| slot.shown)
+    }
+
     pub fn image(&self, key: &Key) -> Option<&T> {
         self.slots.get(key)?.image.as_ref()
     }
@@ -302,6 +309,11 @@ impl ShownSizes {
         } else {
             notes[0] = (Shown::Whole, now);
         }
+    }
+
+    /// Whether a view drew any source within the last [`SHOWN_FRESH`].
+    pub fn any_fresh(&self, now: std::time::Instant) -> bool {
+        self.notes.keys().any(|key| self.fresh(key, now))
     }
 
     /// Whether a view drew `key` within the last [`SHOWN_FRESH`].

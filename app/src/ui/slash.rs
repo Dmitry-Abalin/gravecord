@@ -646,6 +646,8 @@ pub(super) struct Pending {
     pub cmd: Cmd,
     pub filled: Vec<Filled>,
     pub selected: usize,
+    /// The arrows moved the highlight in the current option's list: Enter picks it rather than skipping the option.
+    pub navigated: bool,
 }
 
 /// The options now being asked: the command's, or those of the sub-command or group chosen so far.
@@ -982,6 +984,19 @@ pub(super) fn should_skip_optional(opt: &Opt, text: &str) -> bool {
     text.trim().is_empty() && !opt.required
 }
 
+/// Whether Tab or Enter leaves an optional option empty (skips it) instead of taking the highlighted choice of its
+/// list. With a list on screen, Tab takes the highlighted choice, as the official autocomplete does, and so does Enter
+/// once the arrows moved the highlight; Enter alone still skips the empty option so the command can be sent.
+pub(super) fn skips_option(
+    opt: &Opt,
+    text: &str,
+    has_choices: bool,
+    tab: bool,
+    navigated: bool,
+) -> bool {
+    should_skip_optional(opt, text) && !(has_choices && (tab || navigated))
+}
+
 impl Root {
     fn slash_context(&self) -> CommandScope {
         let guild = self.current_guild();
@@ -1095,6 +1110,7 @@ impl Root {
             cmd,
             filled: Vec::new(),
             selected: 0,
+            navigated: false,
         });
         self.autocomplete.open = None;
         let text = text.to_owned();
@@ -1179,6 +1195,7 @@ impl Root {
         self.slash.autocomplete_choices = choices;
         if let Some(pending) = self.slash.pending.as_mut() {
             pending.selected = 0;
+            pending.navigated = false;
         }
         cx.notify();
     }
@@ -1302,6 +1319,7 @@ impl Root {
         };
         pending.filled.push(Filled { opt, value, shown });
         pending.selected = 0;
+        pending.navigated = false;
         self.slash.notice = None;
         self.composer
             .update(cx, |composer, _| composer.set_text(""));
@@ -1329,7 +1347,13 @@ impl Root {
             }
             return;
         };
-        if should_skip_optional(&opt, &text) {
+        let needs_pick = matches!(
+            opt.kind,
+            SUB_COMMAND | USER | CHANNEL | ROLE | MENTIONABLE | BOOLEAN
+        ) || !opt.choices.is_empty();
+        let has_choices =
+            (needs_pick || opt.autocomplete) && !self.option_choices(&opt, &text).is_empty();
+        if skips_option(&opt, &text, has_choices, !run, pending.navigated) {
             // An optional option left empty is skipped before auto-selecting fixed/entity choices.
             if let Some(pending) = self.slash.pending.as_mut() {
                 pending.filled.push(Filled {
@@ -1338,6 +1362,7 @@ impl Root {
                     shown: String::new(),
                 });
                 pending.selected = 0;
+                pending.navigated = false;
             }
             if run {
                 self.finish_if_ready(cx);
@@ -1347,10 +1372,6 @@ impl Root {
             cx.notify();
             return;
         }
-        let needs_pick = matches!(
-            opt.kind,
-            SUB_COMMAND | USER | CHANNEL | ROLE | MENTIONABLE | BOOLEAN
-        ) || !opt.choices.is_empty();
         if needs_pick {
             let choices = self.option_choices(&opt, &text);
             let at = pending.selected.min(choices.len().saturating_sub(1));
@@ -1720,6 +1741,7 @@ impl Root {
                     } else {
                         (pending.selected + 1) % count
                     };
+                    pending.navigated = true;
                 }
             }
             "tab" if !keys.modifiers.shift => self.advance_pending(false, cx),
@@ -1742,6 +1764,7 @@ impl Root {
             _ => {
                 if let Some(pending) = self.slash.pending.as_mut() {
                     pending.selected = 0;
+                    pending.navigated = false;
                 }
                 return false;
             }
@@ -2666,6 +2689,29 @@ mod tests {
         assert_eq!(body["data"]["options"], json!([]));
         assert_eq!(body["data"]["application_command"]["name"], "wordle");
         assert_eq!(body["analytics_location"], "slash_ui");
+    }
+
+    #[test]
+    fn tab_or_arrows_take_the_highlighted_choice_of_an_empty_optional_option() {
+        let cleanup = Opt::from_value(&json!({
+            "name": "cleanup",
+            "description": "Also delete roles",
+            "type": BOOLEAN,
+            "required": false
+        }));
+        // Its true / false list is on screen: Tab takes the highlighted choice.
+        assert!(!skips_option(&cleanup, "", true, true, false));
+        // Enter alone leaves the empty option out, so the command can be sent; after the arrows it takes the choice.
+        assert!(skips_option(&cleanup, "", true, false, false));
+        assert!(!skips_option(&cleanup, "", true, false, true));
+        // No list: an empty optional option is skipped by either key.
+        assert!(skips_option(&cleanup, "", false, true, true));
+        // A required option is never skipped; typed text is taken as before.
+        let required = Opt::from_value(&json!({
+            "name": "name", "description": "d", "type": BOOLEAN, "required": true
+        }));
+        assert!(!skips_option(&required, "", true, false, false));
+        assert!(!skips_option(&cleanup, "tr", true, false, false));
     }
 
     #[test]

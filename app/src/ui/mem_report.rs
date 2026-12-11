@@ -245,6 +245,11 @@ impl Root {
             shallow::<dc_state::Message>(stores.previews.len()),
             Accuracy::Shallow,
         ));
+        rows.push(row(
+            "store.members",
+            shallow::<dc_state::members::Member>(stores.members.total_len()),
+            Accuracy::Shallow,
+        ));
         let members: usize = stores
             .member_lists
             .values()

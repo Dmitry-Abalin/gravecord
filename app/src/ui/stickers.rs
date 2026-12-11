@@ -113,6 +113,11 @@ impl Stickers {
         self.staged.is_some()
     }
 
+    /// The sticker waiting in the composer, without taking it.
+    pub(crate) fn staged(&self) -> Option<Id> {
+        self.staged
+    }
+
     pub(super) fn clear_picker(&mut self) {
         self.picker = None;
     }
@@ -312,6 +317,13 @@ impl Root {
     }
 
     fn sticker_sendability(&self, sticker: &Sticker) -> Sendability {
+        // FakeNitro's sticker bypass: the picker stops locking stickers, and `preSend` fakes the ones the account may
+        // not really send (`plugin_hooks/fake_nitro.rs`).
+        if let Some(sendable) =
+            super::plugin_hooks::fake_nitro::unlocked_sendability(self.stores.me().is_some())
+        {
+            return sendable;
+        }
         self.sticker_context().sendability(
             sticker,
             |guild| {
@@ -769,7 +781,17 @@ impl Root {
             self.sticker_ui.staged = Some(id);
         } else {
             let reply = self.take_picker_reply(channel);
-            self.start_local_sticker(channel, reply, id);
+            // FakeNitro's `preSend`: a sticker the account may not send goes out as its CDN link
+            // (`plugin_hooks/fake_nitro.rs`), which this click would otherwise skip.
+            match self.fake_nitro_sticker_link(id) {
+                Some(link) if self.fake_nitro_embed_blocked() => {
+                    self.destructive = Some(super::destructive::Pending::fake_nitro_sticker(
+                        channel, link, reply,
+                    ));
+                }
+                Some(link) => self.start_local_send(channel, link, Vec::new(), reply, Vec::new()),
+                None => self.start_local_sticker(channel, reply, id),
+            }
             // `STICKER_TRACK_USAGE`.
             self.stores.stickers.track(&[id], super::picker::now_ms());
         }

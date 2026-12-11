@@ -4,7 +4,7 @@
 //! the member) and the timeout mask. A member still pending the rules screening keeps only View Channel and Read
 //! Message History. In a guild that requires 2FA for moderation, an account without it loses the elevated bits.
 
-use crate::{Channel, Guild, Id};
+use crate::{Channel, Guild, Id, Thread};
 
 pub const CREATE_INSTANT_INVITE: u64 = 1 << 0;
 pub const KICK_MEMBERS: u64 = 1 << 1;
@@ -362,6 +362,91 @@ pub fn everyone_can(guild: &Guild, channel: &Channel, permission: u64) -> bool {
         total = (total & !everyone.deny) | everyone.allow;
     }
     total & permission == permission
+}
+
+/// `PRIVATE_THREAD` and `MEDIA_THREAD` (channel types 12 and 19, module 652215 `rbe`).
+const PRIVATE_THREAD: u64 = 12;
+pub const MEDIA_THREAD: u64 = 19;
+
+/// Module 488926 `x` (`TJ`): a thread's permissions from its parent's (`G` of the parent). A media thread may only be
+/// viewed and read; a private thread the account has not joined is closed to it without Manage Threads; otherwise
+/// Send Messages follows the parent's Send Messages in Threads, and a locked thread takes it away from anyone without
+/// Manage Threads.
+pub fn thread_permissions(guild: &Guild, parent: &Channel, thread: &Thread, me: Me) -> u64 {
+    thread_bits(thread, channel_permissions(guild, parent, me))
+}
+
+fn thread_bits(thread: &Thread, parent: u64) -> u64 {
+    let manage = parent & MANAGE_THREADS != 0;
+    if thread.kind == MEDIA_THREAD {
+        READ_MESSAGE_HISTORY | VIEW_CHANNEL
+    } else if thread.kind == PRIVATE_THREAD && !thread.joined && !manage {
+        0
+    } else if parent & SEND_MESSAGES_IN_THREADS != 0 && !(thread.locked && !manage) {
+        parent | SEND_MESSAGES
+    } else {
+        parent & !SEND_MESSAGES
+    }
+}
+
+/// What a channel chat's text area allows: `ChannelTextAreaContainer` (module 989161 `nS`) with the NORMAL chat input
+/// type, whose `permissions.requireSendMessages` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatInput {
+    /// `computePermissions` of the channel, a thread's through [`thread_permissions`].
+    pub permissions: u64,
+    /// The text area is read-only: no typing, pasting, uploading or sending, and the buttons go.
+    pub disabled: bool,
+    /// `isPreviewing`: a lurker or a pending member where @everyone may send keeps the channel's own placeholder and
+    /// the usual look over the read-only text area.
+    pub previewing: bool,
+}
+
+impl ChatInput {
+    /// `canCreateThreads`: either thread creation bit. The "+" button stays for it while the text area is disabled.
+    pub fn can_create_threads(&self) -> bool {
+        self.permissions & (CREATE_PUBLIC_THREADS | CREATE_PRIVATE_THREADS) != 0
+    }
+
+    /// Module 316576 `es`: the attach menu offers Upload a File with Attach Files and Send Messages.
+    pub fn can_upload(&self) -> bool {
+        self.permissions & (ATTACH_FILES | SEND_MESSAGES) == ATTACH_FILES | SEND_MESSAGES
+    }
+
+    /// `channelTextAreaDisabled` / `innerDisabled` (989161 `tw`) and placeholder `IYKTTc` (84046 `getPlaceholder`).
+    pub fn shows_disabled(&self) -> bool {
+        self.disabled && !self.previewing
+    }
+}
+
+/// Module 989161 `nS` for a guild channel or one of its threads (`channel` is then the parent), with 406704 `UJ`: the
+/// text area is disabled for a member still pending, without Send Messages, in a media thread, or in a thread that is
+/// archived and locked for one without Manage Threads. A lurker has the lurker mask (488926 `w`).
+pub fn chat_input(
+    guild: &Guild,
+    channel: &Channel,
+    thread: Option<&Thread>,
+    me: Me,
+    lurking: bool,
+) -> ChatInput {
+    let mut permissions = match thread {
+        Some(thread) => thread_permissions(guild, channel, thread, me),
+        None => channel_permissions(guild, channel, me),
+    };
+    if lurking {
+        permissions &= LURKER;
+    }
+    let media = thread.is_some_and(|thread| thread.kind == MEDIA_THREAD);
+    let archived_locked = thread.is_some_and(|thread| thread.archived && thread.locked)
+        && permissions & MANAGE_THREADS == 0;
+    // 488926 `MJ`: a private thread is never open to @everyone; any other thread asks its parent.
+    let everyone_sends = !thread.is_some_and(|thread| thread.kind == PRIVATE_THREAD)
+        && everyone_can(guild, channel, SEND_MESSAGES);
+    ChatInput {
+        permissions,
+        disabled: guild.my_pending || permissions & SEND_MESSAGES == 0 || media || archived_locked,
+        previewing: (lurking || guild.my_pending) && everyone_sends,
+    }
 }
 
 /// 148719: a private channel. A voice or stage channel @everyone cannot connect to, or any channel whose @everyone
@@ -723,6 +808,238 @@ mod role_rank_tests {
         assert!(role_is_higher(&guild, 100, &[], 10));
         assert!(!role_is_higher(&guild, 5, &[], 11));
         assert!(role_is_higher(&guild, 5, &[11], 1));
+    }
+}
+
+#[cfg(test)]
+mod chat_input_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const ME: Me = Me {
+        id: 5,
+        mfa_enabled: false,
+    };
+    const GUILD: Id = 100;
+    const MODS: Id = 200;
+    const ADMINS: Id = 300;
+    const OPEN: Id = 1;
+    const ANNOUNCEMENTS: Id = 2;
+    const NO_THREAD_SENDING: Id = 3;
+
+    fn everyone() -> u64 {
+        VIEW_CHANNEL
+            | SEND_MESSAGES
+            | SEND_MESSAGES_IN_THREADS
+            | ATTACH_FILES
+            | READ_MESSAGE_HISTORY
+            | CREATE_PUBLIC_THREADS
+    }
+
+    fn thread(id: u64, parent: Id, kind: u64, archived: bool, locked: bool, joined: bool) -> Value {
+        let mut thread = json!({
+            "id": id.to_string(), "parent_id": parent.to_string(), "type": kind, "name": "t",
+            "thread_metadata": {"archived": archived, "locked": locked}
+        });
+        if joined {
+            thread["member"] = json!({"flags": 2});
+        }
+        thread
+    }
+
+    /// @everyone may write; #announcements denies Send Messages to @everyone (the read-only announcement and FAQ
+    /// channels), #no-thread-sending denies Send Messages in Threads.
+    fn stores(owner: Id, roles: &[Id]) -> crate::Stores {
+        let mut stores = crate::Stores::default();
+        let deny =
+            |bits: u64| json!([{"id": "100", "type": 0, "allow": "0", "deny": bits.to_string()}]);
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "5", "username": "me"},
+                "guilds": [{
+                    "id": "100",
+                    "properties": {"name": "g", "owner_id": owner.to_string()},
+                    "roles": [
+                        {"id": "100", "name": "@everyone", "permissions": everyone().to_string()},
+                        {"id": "200", "name": "mods", "permissions": MANAGE_THREADS.to_string()},
+                        {"id": "300", "name": "admins", "permissions": ADMINISTRATOR.to_string()}
+                    ],
+                    "channels": [
+                        {"id": "1", "type": 0, "name": "open", "permission_overwrites": []},
+                        {"id": "2", "type": 5, "name": "announcements", "permission_overwrites": deny(SEND_MESSAGES)},
+                        {"id": "3", "type": 0, "name": "no-thread-sending",
+                         "permission_overwrites": deny(SEND_MESSAGES_IN_THREADS)}
+                    ],
+                    "threads": [
+                        thread(10, OPEN, 11, false, false, false),
+                        thread(11, OPEN, 11, false, true, false),
+                        thread(12, OPEN, 11, true, false, false),
+                        thread(13, OPEN, 11, true, true, false),
+                        thread(14, OPEN, 12, false, false, false),
+                        thread(15, OPEN, 12, false, false, true),
+                        thread(20, ANNOUNCEMENTS, 11, false, false, false),
+                        thread(30, NO_THREAD_SENDING, 11, false, false, false)
+                    ]
+                }],
+                "merged_members": [[{"user_id": "5", "roles": roles.iter().map(Id::to_string).collect::<Vec<_>>()}]]
+            }),
+        );
+        stores
+    }
+
+    fn input(stores: &crate::Stores, channel: Id, lurking: bool) -> ChatInput {
+        let guild = stores.guild(GUILD).unwrap();
+        let find = |id: Id| guild.channels.iter().find(|known| known.id == id);
+        match find(channel) {
+            Some(known) => chat_input(guild, known, None, ME, lurking),
+            None => {
+                let thread = guild
+                    .threads
+                    .iter()
+                    .find(|known| known.id == channel)
+                    .unwrap();
+                chat_input(
+                    guild,
+                    find(thread.parent_id).unwrap(),
+                    Some(thread),
+                    ME,
+                    lurking,
+                )
+            }
+        }
+    }
+
+    fn disabled(stores: &crate::Stores, channel: Id) -> bool {
+        input(stores, channel, false).disabled
+    }
+
+    #[test]
+    fn a_channel_denying_send_messages_disables_the_text_area() {
+        let stores = stores(9, &[]);
+        assert!(!disabled(&stores, OPEN));
+        let read_only = input(&stores, ANNOUNCEMENTS, false);
+        assert!(read_only.disabled);
+        assert!(read_only.shows_disabled());
+        // The "+" stays for thread creation; Upload a File needs Send Messages as well as Attach Files.
+        assert!(read_only.can_create_threads());
+        assert!(!read_only.can_upload());
+        assert!(input(&stores, OPEN, false).can_upload());
+    }
+
+    #[test]
+    fn owners_administrators_and_allowed_roles_keep_the_text_area() {
+        assert!(!disabled(&stores(5, &[]), ANNOUNCEMENTS));
+        assert!(!disabled(&stores(9, &[ADMINS]), ANNOUNCEMENTS));
+        let mut stores = stores(9, &[MODS]);
+        assert!(disabled(&stores, ANNOUNCEMENTS));
+        // A role overwrite that allows Send Messages wins over the @everyone deny.
+        stores.dispatch(
+            "CHANNEL_UPDATE",
+            &json!({"id": "2", "guild_id": "100", "type": 5, "name": "announcements", "permission_overwrites": [
+                {"id": "100", "type": 0, "allow": "0", "deny": SEND_MESSAGES.to_string()},
+                {"id": "200", "type": 0, "allow": SEND_MESSAGES.to_string(), "deny": "0"}
+            ]}),
+        );
+        assert!(!disabled(&stores, ANNOUNCEMENTS));
+    }
+
+    #[test]
+    fn channel_role_and_member_updates_change_the_decision() {
+        let mut stores = stores(9, &[]);
+        assert!(disabled(&stores, ANNOUNCEMENTS));
+        // CHANNEL_UPDATE drops the deny.
+        stores.dispatch(
+            "CHANNEL_UPDATE",
+            &json!({"id": "2", "guild_id": "100", "type": 5, "name": "announcements", "permission_overwrites": []}),
+        );
+        assert!(!disabled(&stores, ANNOUNCEMENTS));
+        // GUILD_ROLE_UPDATE takes Send Messages from @everyone everywhere.
+        stores.dispatch(
+            "GUILD_ROLE_UPDATE",
+            &json!({"guild_id": "100", "role": {"id": "100", "name": "@everyone",
+                "permissions": (everyone() & !SEND_MESSAGES).to_string()}}),
+        );
+        assert!(disabled(&stores, OPEN));
+        // GUILD_MEMBER_UPDATE gives the account the administrators' role.
+        stores.dispatch(
+            "GUILD_MEMBER_UPDATE",
+            &json!({"guild_id": "100", "user": {"id": "5"}, "roles": ["300"]}),
+        );
+        assert!(!disabled(&stores, OPEN));
+        // And a timeout leaves only View Channel and Read Message History to a member without Administrator.
+        let until = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        stores.dispatch(
+            "GUILD_MEMBER_UPDATE",
+            &json!({"guild_id": "100", "user": {"id": "5"}, "roles": [],
+                "communication_disabled_until": until}),
+        );
+        stores.dispatch(
+            "GUILD_ROLE_UPDATE",
+            &json!({"guild_id": "100", "role": {"id": "100", "name": "@everyone",
+                "permissions": everyone().to_string()}}),
+        );
+        assert!(disabled(&stores, OPEN));
+    }
+
+    #[test]
+    fn threads_send_with_send_messages_in_threads_of_the_parent() {
+        let stores = stores(9, &[]);
+        // Send Messages in Threads stands for Send Messages, even under a parent that denies the latter.
+        assert!(!disabled(&stores, 10));
+        assert!(!disabled(&stores, 20));
+        assert!(disabled(&stores, 30));
+        // A private thread is closed until joined.
+        assert!(disabled(&stores, 14));
+        assert!(!disabled(&stores, 15));
+    }
+
+    #[test]
+    fn locked_threads_need_manage_threads_and_archived_ones_reopen_unless_locked() {
+        let member = stores(9, &[]);
+        assert!(disabled(&member, 11));
+        assert!(!disabled(&member, 12));
+        assert!(disabled(&member, 13));
+        let moderator = stores(9, &[MODS]);
+        assert!(!disabled(&moderator, 11));
+        assert!(!disabled(&moderator, 13));
+        assert!(!disabled(&moderator, 14));
+    }
+
+    #[test]
+    fn media_threads_are_read_only() {
+        let stores = stores(9, &[]);
+        let guild = stores.guild(GUILD).unwrap();
+        let parent = guild
+            .channels
+            .iter()
+            .find(|known| known.id == OPEN)
+            .unwrap();
+        let media = Thread {
+            id: 40,
+            parent_id: OPEN,
+            kind: MEDIA_THREAD,
+            ..Thread::default()
+        };
+        let input = chat_input(guild, parent, Some(&media), ME, false);
+        assert_eq!(input.permissions, VIEW_CHANNEL | READ_MESSAGE_HISTORY);
+        assert!(input.disabled);
+    }
+
+    #[test]
+    fn pending_members_and_lurkers_preview_where_everyone_may_send() {
+        let mut stores = stores(9, &[]);
+        stores.guilds[0].my_pending = true;
+        let open = input(&stores, OPEN, false);
+        assert!(open.disabled && open.previewing && !open.shows_disabled());
+        let read_only = input(&stores, ANNOUNCEMENTS, false);
+        assert!(read_only.disabled && !read_only.previewing && read_only.shows_disabled());
+        stores.guilds[0].my_pending = false;
+        let lurking = input(&stores, OPEN, true);
+        assert!(lurking.disabled && lurking.previewing);
+        assert!(input(&stores, ANNOUNCEMENTS, true).shows_disabled());
+        // @everyone never reaches a private thread.
+        assert!(!input(&stores, 15, true).previewing);
     }
 }
 

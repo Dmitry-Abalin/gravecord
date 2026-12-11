@@ -755,9 +755,12 @@ impl Root {
                                     .size(px(80.))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .child(self.profile_avatar_in(&user, None, &status, cx))
-                                    .child(super::profile::popout_avatar_hover_overlay(
+                                    .child(self.profile_avatar_hoverable(
+                                        &user,
+                                        None,
+                                        &status,
                                         "status-popout-avatar",
+                                        cx,
                                     ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.status_popout = None;
@@ -1184,8 +1187,14 @@ impl Root {
                         )
                     })
                     .children(
-                        self.game_collection("status-popout", user.id, &palette, cx)
-                            .map(|row| div().mt(px(12.)).child(row)),
+                        self.game_collection(
+                            "status-popout",
+                            super::dm_profile::BreadcrumbSurface::Popout,
+                            user.id,
+                            &palette,
+                            cx,
+                        )
+                        .map(|row| div().mt(px(12.)).child(row)),
                     )
                     // Module 646986 (`ni` in 993382's body, after the bio): the account's own activity cards, the
                     // Spotify track among them, as the user popout draws them.

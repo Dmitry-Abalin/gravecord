@@ -208,6 +208,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::ui::leave_login_theme();
         // A start with a stored login began its session before the window (`main.rs`); a sign in starts it here.
         let net::Session {
             updates: hook_tx,
@@ -334,7 +335,7 @@ impl Shell {
     /// `offline` (a `--login <state>` capture) starts no controller: nothing reaches the network, and the state shown
     /// is the one the preview set.
     fn show_login(&mut self, offline: bool, window: &mut Window, cx: &mut Context<Self>) {
-        crate::ui::set_theme(dc_tokens::Theme::Darker);
+        crate::ui::enter_login_theme();
         let login = self.new_login(offline, cx);
         login.update(cx, |login, cx| login.focus_first(window, cx));
         self._subscriptions =

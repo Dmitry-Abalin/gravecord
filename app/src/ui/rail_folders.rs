@@ -24,6 +24,65 @@ const WIDTH: f32 = 72.;
 #[cfg(feature = "capture")]
 static CAPTURE_UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The gap between the rail's rows, and between the servers of an open folder.
+const GAP: f32 = 8.;
+
+thread_local! {
+    /// Where the first row of `rail_entries` starts in the rail's scrolled content, as last laid out.
+    static ENTRIES_TOP: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The part of the rail's rows that is built, from the top of the first row: the view and a view's height on
+/// either side. `entries_top` is where the rows start in the scrolled content, `scrolled` how far that is scrolled.
+fn near_span(entries_top: f32, scrolled: f32, view: f32) -> (f32, f32) {
+    let top = scrolled - entries_top;
+    (top - view, top + 2. * view)
+}
+
+/// Whether a row of `height` at `top` lies outside the built part (everything is built when there is none).
+fn is_far(near: Option<(f32, f32)>, top: f32, height: f32) -> bool {
+    near.is_some_and(|(from, to)| top + height < from || top > to)
+}
+
+/// Server tiles in a row that are far from view: they take one empty box of their height and gaps.
+#[derive(Default)]
+struct FarRun {
+    tiles: usize,
+    /// The margin over the first tile, when the run starts with the first server of a folder.
+    lead: f32,
+}
+
+impl FarRun {
+    fn add(&mut self, lead: f32) {
+        if self.tiles == 0 {
+            self.lead = lead;
+        }
+        self.tiles += 1;
+    }
+
+    /// The height the run's tiles take with the gaps between them, and the margin over it.
+    fn take(&mut self) -> Option<(f32, f32)> {
+        let run = std::mem::take(self);
+        (run.tiles > 0).then(|| {
+            let tiles = run.tiles as f32;
+            (tiles * AVATAR + (tiles - 1.) * GAP, run.lead)
+        })
+    }
+
+    fn flush(&mut self, out: &mut Vec<AnyElement>) {
+        if let Some((height, lead)) = self.take() {
+            out.push(
+                div()
+                    .flex_none()
+                    .w(px(WIDTH))
+                    .h(px(height))
+                    .mt(px(lead))
+                    .into_any_element(),
+            );
+        }
+    }
+}
+
 /// `FOLDER_ITEM_ANIMATION_DURATION` (module 319060) and `--custom-folder-item-animation-duration` (150ms).
 const FOLDER_MS: f64 = 150.;
 /// The persisted `ExpandedGuildFolderStore` (`persistKey`, module 383394).
@@ -331,12 +390,76 @@ impl Root {
     }
 
     /// The rail's server entries: root servers and folders, in order.
+    /// Marks where the rows of `rail_entries` start: laid over the separator that precedes them.
+    pub(super) fn rail_entries_probe(&self) -> impl IntoElement {
+        let scroll = self.rail_scroll.clone();
+        canvas(
+            move |bounds: Bounds<Pixels>, _, _| {
+                let top = bounds.bottom() - scroll.bounds().top() - scroll.offset().y;
+                ENTRIES_TOP.set(Some(f32::from(top) + GAP));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The part of the rail's rows to build (`near_span`); `None` builds them all: before the first layout, while
+    /// a row is dragged (every row is a drop target) and while the keyboard moves through the rows.
+    fn rail_near(&self) -> Option<(f32, f32)> {
+        if self.rail_folders.drag.is_some() || self.keyboard_mode() {
+            return None;
+        }
+        #[cfg(feature = "capture")]
+        if crate::perf::legacy("rail") {
+            return None;
+        }
+        let view = f32::from(self.rail_scroll.bounds().size.height);
+        let top = ENTRIES_TOP.get().filter(|_| view > 1.)?;
+        Some(near_span(
+            top,
+            -f32::from(self.rail_scroll.offset().y),
+            view,
+        ))
+    }
+
+    /// What building the tile of a server does besides drawing it, for a tile far from view: its icon stays asked
+    /// for, and its pill and mention badge keep their place in their transitions.
+    fn rail_item_far(&self, guild: &dc_state::Guild) {
+        let id = guild.id;
+        if self.images.get(&format!("guild:{id}")).is_none()
+            && let Some(hash) = guild.icon.as_deref()
+        {
+            self.images
+                .want(format!("guild:{id}"), super::guild_icon_url(id, hash));
+        }
+        let selected = self.guild == Some(id) && !self.in_favorites();
+        let counts = self.guild_rail_counts(guild);
+        let row_key = format!("guild-{id}");
+        let hovered = motion::hovered(motion::rail::hover_key(&row_key));
+        motion::rail::pill_pose(
+            &row_key,
+            motion::rail::Mark::of(selected, hovered, counts.unread),
+        );
+        motion::badges::frame_with_tone(
+            motion::key(&("rail-badge", id)),
+            counts.mentions,
+            counts.high_mentions == 0,
+        );
+    }
+
     pub(super) fn rail_entries(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         FRAME.with(|frame| *frame.borrow_mut() = Frame::default());
         let roots = self.stores.folders.roots();
         FRAME.with(|frame| {
             frame.borrow_mut().last_root = roots.last().map(Item::id);
         });
+        let near = self.rail_near();
+        // The top of the next row, from the top of the first.
+        let mut top = 0.;
+        let mut far = FarRun::default();
         let mut out: Vec<AnyElement> = Vec::new();
         for item in roots {
             match item {
@@ -345,21 +468,35 @@ impl Root {
                         continue;
                     }
                     if let Some(guild) = self.stores.guild(*id) {
-                        out.push(
-                            self.rail_draggable(*id, false, None, AVATAR, cx, |this, cx| {
-                                this.rail_item(guild, cx).into_any_element()
-                            }),
-                        );
+                        if is_far(near, top, AVATAR) {
+                            self.rail_item_far(guild);
+                            far.add(0.);
+                        } else {
+                            far.flush(&mut out);
+                            out.push(self.rail_draggable(
+                                *id,
+                                false,
+                                None,
+                                AVATAR,
+                                cx,
+                                |this, cx| this.rail_item(guild, cx).into_any_element(),
+                            ));
+                        }
+                        top += AVATAR + GAP;
                     }
                 }
                 Item::Folder(folder) => {
                     if self.is_rail_folder_hidden(folder) {
                         continue;
                     }
-                    out.push(self.rail_folder(folder, cx));
+                    far.flush(&mut out);
+                    let (group, height) = self.rail_folder(folder, near, top, cx);
+                    out.push(group);
+                    top += height + GAP;
                 }
             }
         }
+        far.flush(&mut out);
         // The target over Add a Server: it sits in the rail's flow with no height, so the tile after it keeps its place.
         out.push(self.rail_below_last(cx));
         out
@@ -573,7 +710,15 @@ impl Root {
     }
 
     /// An open or closed folder: the header row (the pill, the folder button) and, below, its servers.
-    fn rail_folder(&self, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
+    /// The folder's group and its height. `top` is where it starts among the rows; its servers outside `near` are
+    /// not built (`rail_entries`).
+    fn rail_folder(
+        &self,
+        folder: &Folder,
+        near: Option<(f32, f32)>,
+        top: f32,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, f32) {
         let id = folder.id;
         // Not in the pinned client: BetterFolders moves an open folder's servers out (`plugin_hooks/better_folders.rs`).
         let (expanded, listed) = Self::better_folders_rail(self.stores.folders.is_expanded(id));
@@ -664,15 +809,14 @@ impl Root {
                 ));
             group = group.child(strip);
         }
+        let mut height = FOLDER;
         if !dragging && grow > 0. {
-            let mut list = div()
-                .flex_none()
-                .w(px(WIDTH))
-                .h(px(n * FOLDER * grow))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .gap(px(8.));
+            height += n * FOLDER * grow;
+            // While the folder opens or closes its servers move: they are all built.
+            let near = near.filter(|_| grow == 1.);
+            let mut child_top = top + FOLDER;
+            let mut far = FarRun::default();
+            let mut children: Vec<AnyElement> = Vec::new();
             for (index, guild_id) in folder
                 .guilds
                 .iter()
@@ -682,18 +826,38 @@ impl Root {
                 let Some(guild) = self.stores.guild(*guild_id) else {
                     continue;
                 };
-                let child =
-                    self.rail_draggable(*guild_id, false, Some(id), AVATAR, cx, |this, cx| {
-                        this.rail_item(guild, cx).into_any_element()
-                    });
                 // `.folderGuildsList>:first-child { margin-top: calc(var(--space-xs) - var(--custom-folder-padding)) }`.
-                list = list.child(if index == 0 {
-                    div().mt(px(4.)).child(child).into_any_element()
+                let lead = if index == 0 { 4. } else { 0. };
+                child_top += lead;
+                if is_far(near, child_top, AVATAR) {
+                    self.rail_item_far(guild);
+                    far.add(lead);
                 } else {
-                    child
-                });
+                    far.flush(&mut children);
+                    let child =
+                        self.rail_draggable(*guild_id, false, Some(id), AVATAR, cx, |this, cx| {
+                            this.rail_item(guild, cx).into_any_element()
+                        });
+                    children.push(if index == 0 {
+                        div().mt(px(4.)).child(child).into_any_element()
+                    } else {
+                        child
+                    });
+                }
+                child_top += AVATAR + GAP;
             }
-            group = group.child(list);
+            far.flush(&mut children);
+            group = group.child(
+                div()
+                    .flex_none()
+                    .w(px(WIDTH))
+                    .h(px(n * FOLDER * grow))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(GAP))
+                    .children(children),
+            );
         }
         if expanded && !dragging {
             let bottom_line = over == Some(Over::FolderEnd(id));
@@ -723,7 +887,7 @@ impl Root {
                         .child(drop_line(4., WIDTH - 8.))
                 }));
         }
-        group.into_any_element()
+        (group.into_any_element(), height)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1054,6 +1218,50 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_within_a_view_of_the_view_are_near() {
+        // The rows start 200px into the content, the view is 600px high and scrolled by 2000px.
+        let near = Some(near_span(200., 2000., 600.));
+        assert_eq!(near, Some((1200., 3000.)));
+        // A tile that ends above the span or starts below it is far.
+        assert!(is_far(near, 1100., AVATAR));
+        assert!(!is_far(near, 1160., AVATAR));
+        assert!(!is_far(near, 3000., AVATAR));
+        assert!(is_far(near, 3001., AVATAR));
+        // With no span every row is built.
+        assert!(!is_far(None, 9000., AVATAR));
+    }
+
+    #[test]
+    fn far_tiles_keep_the_height_of_the_rows_they_stand_for() {
+        // Twelve tiles with their gaps take 12 * 40 + 11 * 8; cut into far runs around built tiles the column
+        // is as high, the gap between two of its children being the column's own.
+        let column = |built: &[usize]| {
+            let (mut far, mut children) = (FarRun::default(), Vec::new());
+            for tile in 0..12 {
+                if built.contains(&tile) {
+                    children.extend(far.take().map(|(height, _)| height));
+                    children.push(AVATAR);
+                } else {
+                    far.add(0.);
+                }
+            }
+            children.extend(far.take().map(|(height, _)| height));
+            children.iter().sum::<f32>() + (children.len() - 1) as f32 * GAP
+        };
+        let whole = 12. * AVATAR + 11. * GAP;
+        assert_eq!(column(&[]), whole);
+        assert_eq!(column(&[0, 1, 2]), whole);
+        assert_eq!(column(&[4, 5, 9]), whole);
+        assert_eq!(column(&(0..12).collect::<Vec<_>>()), whole);
+        // A run that starts with a folder's first server carries that server's margin.
+        let mut far = FarRun::default();
+        far.add(4.);
+        far.add(0.);
+        assert_eq!(far.take(), Some((2. * AVATAR + GAP, 4.)));
+        assert_eq!(far.take(), None);
+    }
 
     fn row(id: Id, folder: bool, parent: Option<Id>, top: f32, height: f32) -> RowRect {
         RowRect {

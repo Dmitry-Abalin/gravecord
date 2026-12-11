@@ -134,10 +134,15 @@ pub(super) enum Then {
     },
     /// Back to Login of module 784578 (and its close): `AGE_GATE_MODAL_CLOSE`, then the login.
     BackToLogin,
-    /// Accept of "Accept friend request?" (module 691464): the accept again with `confirm_stranger_request`.
+    /// Accept of "Accept friend request?" (module 691464): the accept again with `confirm_stranger_request`, from
+    /// the same place.
     AcceptStranger {
         user: Id,
+        location: &'static str,
     },
+    /// "Enter the verification zone." of module 49229's email verification alert: module 315982 `R`, the Claim
+    /// Account modal (110744).
+    ClaimAccount,
     /// Discard of "Discard unsaved changes?" (module 73028): the Edit Group modal closes without saving.
     DiscardGroupEdit,
     /// The confirm of modules 32167 and 413201 (`gF` of module 365258, after 413201 sets the activity default).
@@ -572,8 +577,8 @@ pub(super) struct State {
     pub strangers: HashMap<Id, (bool, i64)>,
     /// The underage dialog (module 784578) was closed without a button: the next frame goes back to the login.
     pub back_to_login: bool,
-    /// Requests accepted at once whose answer has not come yet (put back if the server asks for the confirmation).
-    pub accepting: std::collections::HashSet<Id>,
+    /// Friend requests and accepts sent whose answer has not come yet, by request key (`relationship_write.rs`).
+    pub relationship_writes: HashMap<String, super::relationship_write::PendingWrite>,
 }
 
 /// A thread action of the context menu.
@@ -965,7 +970,8 @@ impl Root {
             Then::UploadLogs => self.voice_upload_logs(cx),
             Then::SaveSoundboardKeybind => self.soundboard_keybind_save(),
             Then::AcceptMessageRequest { channel } => self.mr_accept_now(channel, cx),
-            Then::AcceptStranger { user } => self.accept_stranger(user, cx),
+            Then::AcceptStranger { user, location } => self.accept_stranger(user, location, cx),
+            Then::ClaimAccount => self.open_claim_account_modal(false, cx),
             Then::OpenArticle { url } => {
                 self.chat_extra.alert = closed;
                 self.follow_link(url, url, cx);

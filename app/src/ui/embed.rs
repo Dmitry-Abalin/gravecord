@@ -680,9 +680,15 @@ impl Root {
         if super::plugin_hooks::image_link_keeps_url() {
             return false;
         }
-        self.pref_on("chat_embeds_render_embeds", true)
+        if !(self.pref_on("chat_embeds_render_embeds", true)
             && self.pref_on("chat_inline_media_links", true)
-            && content_is_inline_media(message)
+            && content_is_inline_media(message))
+        {
+            return false;
+        }
+        // FakeNitro draws the lone link as the emoji or sticker itself, and hides its image embed
+        // (`plugin_hooks/fake_nitro.rs`), so the text must stay. Read last: it parses the message.
+        !super::plugin_hooks::fake_nitro::transforms_message(message, &self.stores)
     }
 
     pub(super) fn embeds(&self, message: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -699,6 +705,10 @@ impl Root {
             .embeds
             .iter()
             .enumerate()
+            // FakeNitro's `shouldIgnoreEmbed`: the image embed of a link drawn as a fake emoji or sticker stays out.
+            .filter(|(_, embed)| {
+                !super::plugin_hooks::fake_nitro::should_ignore_embed(embed, message, &self.stores)
+            })
             .filter(|(_, embed)| !embed_layout::left_out(embed))
             .filter_map(|(index, embed)| self.embed(message, index, embed, suppress, cx))
             .collect();

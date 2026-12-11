@@ -11,7 +11,7 @@
 //! - Escape runs `y()` of module 92960: the top overlay, then the pending edit, reply, scheduled draft or sticker
 //!   preview, then it marks the channel read and scrolls to the newest message.
 
-use super::{Facts, Route, route};
+use super::{Facts, Route, route_where};
 use crate::editor::is_field;
 use crate::ui::Root;
 use dc_state::Id;
@@ -229,6 +229,11 @@ pub(super) fn field_is_undrawn(still_focused: bool, drawn_in_window: bool) -> bo
     still_focused && !drawn_in_window
 }
 
+/// Whether the focused composer, not drawn in the last frame, gets a redraw: only the first time for that focus.
+pub(super) fn redraw_undrawn_composer<T: PartialEq>(redrawn: Option<&T>, focused: &T) -> bool {
+    redrawn != Some(focused)
+}
+
 /// Whether the composer is still focused on an undrawn frame during a transient channel switch and
 /// should refresh for one frame rather than losing focus or overriding a deliberate focus change.
 pub(super) fn keep_undrawn_composer_focus(
@@ -402,6 +407,9 @@ pub(in crate::ui) struct State {
     /// The last text field that took focus, with what had focus before it: where focus goes back when the field's
     /// popout or dialog closes without giving it back itself.
     field_return: Option<(FocusHandle, Anchor)>,
+    /// The composer, focused and not drawn, already redrawn once to give it a frame to be drawn in: it is not redrawn
+    /// again until it is drawn or focus moves.
+    undrawn_composer_redrawn: Option<FocusHandle>,
 }
 
 impl Root {
@@ -721,6 +729,9 @@ impl Root {
     }
 
     pub(in crate::ui) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_disabled() {
+            return;
+        }
         let handle = self.composer.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
     }
@@ -906,6 +917,7 @@ impl Root {
             let still = window.focused(cx).as_ref() == Some(&focused);
             let drawn = this.focus.contains_focused(window, cx);
             if !field_is_undrawn(still, drawn) {
+                this.keys.undrawn_composer_redrawn = None;
                 return;
             }
             if keep_undrawn_composer_focus(
@@ -915,9 +927,20 @@ impl Root {
                 this.composer_drawn(),
                 this.layer_count(),
             ) {
-                window.refresh();
+                // One redraw for a channel switch that draws the new chat a frame later. Redrawing again each frame
+                // would never stop while the composer stays out of the tree; it keeps focus and the next frame that
+                // draws for another reason checks again.
+                if redraw_undrawn_composer(this.keys.undrawn_composer_redrawn.as_ref(), &focused) {
+                    crate::latency::mark("focus.undrawn_composer.redraw");
+                    this.keys.undrawn_composer_redrawn = Some(focused);
+                    window.refresh();
+                } else {
+                    crate::latency::mark("focus.undrawn_composer.kept");
+                }
                 return;
             }
+            crate::latency::mark("focus.undrawn_field.moved");
+            this.keys.undrawn_composer_redrawn = None;
             let back = this
                 .keys
                 .field_return
@@ -1048,7 +1071,8 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.composer_reachable() {
+        // A read-only text area cannot take focus (`canFocus: false`), and a global paste into it does nothing.
+        if !self.composer_reachable() || self.composer_disabled() {
             return false;
         }
         self.focus_composer(window, cx);
@@ -1132,7 +1156,12 @@ impl Root {
         if self.quick_reply_key(keystroke, facts.layers || facts.modal, window, cx) {
             return true;
         }
-        match route(keystroke, facts) {
+        // Read only for a key that matches a bind.
+        let bound = |entry: &super::Entry, combo: &super::Combo| {
+            self.kb_layout_binds()
+                .bound(entry.source, combo.ctrl, combo.alt, combo.shift, &combo.key)
+        };
+        match route_where(keystroke, facts, bound) {
             Route::Global(hit) => {
                 // Plain Escape reaches the chain after the overlays have had it (the end of the root handler).
                 if hit.bind == "esc" {
@@ -1174,7 +1203,6 @@ impl Root {
 
     #[cfg(feature = "capture")]
     fn field_name(&self, handle: &FocusHandle, cx: &Context<Self>) -> String {
-        let _ = cx;
         if let Some(name) = self.keys.stops.describe(handle) {
             return name;
         }
@@ -1187,7 +1215,7 @@ impl Root {
         if self
             .search
             .as_ref()
-            .is_some_and(|search| search.focused && is_field(handle))
+            .is_some_and(|search| search.field.read(cx).focus_handle(cx) == *handle)
         {
             return "channel-search".to_owned();
         }
@@ -1582,6 +1610,10 @@ mod tests {
 
         // Composer is still focused across a transient channel-switch undrawn frame: keep it.
         assert!(keep_undrawn_composer_focus(true, false, true, true, 0));
+        // It is redrawn once for that focus, not on every frame after.
+        assert!(redraw_undrawn_composer(None, &1));
+        assert!(!redraw_undrawn_composer(Some(&1), &1));
+        assert!(redraw_undrawn_composer(Some(&1), &2));
 
         // Overlay open or composer unreachable (e.g. forum view): let normal fallback run.
         assert!(!keep_undrawn_composer_focus(true, false, true, true, 1));

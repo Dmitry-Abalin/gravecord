@@ -12,6 +12,7 @@ use super::{Root, avatar_source, color, icon};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::tooltip::{Side, Tip};
+use dc_markdown::Block;
 use dc_state::{Id, User};
 use gpui::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, Rgba, ScrollHandle, SharedString, Window,
@@ -26,6 +27,74 @@ thread_local! {
 
 /// `lineClamp` of module 501925 (6 unless given), as the classic sidebar draws the bio.
 const CLASSIC_BIO_LINES: usize = 6;
+
+/// The space above and below each block of a bio: 4px on each side of a list item, whether it meets text or
+/// another item (`ul`/`ol` `margin-block: 4px 0`, `li` `margin-bottom: 4px`; the margins between two items or a
+/// nested list collapse to 4px), and none between lines of text, which are one `break-spaces` text.
+pub(super) fn bio_list_gaps(blocks: &[Block]) -> Vec<(f32, f32)> {
+    let listed = |block: Option<&Block>| matches!(block, Some(Block::ListItem { .. }));
+    (0..blocks.len())
+        .map(|at| {
+            let here = listed(blocks.get(at));
+            let before = at.checked_sub(1).and_then(|at| blocks.get(at));
+            let top = if here || listed(before) { 4. } else { 0. };
+            let bottom = if here && at + 1 == blocks.len() {
+                4.
+            } else {
+                0.
+            };
+            (top, bottom)
+        })
+        .collect()
+}
+
+/// How far each block of a bio is indented: a list item sits inside its `ul` (`margin-inline: 16px 0`) or `ol`
+/// (`margin-inline-start: calc(.4em + var(--totalCharacters) * .6em)` at 14px, `--totalCharacters` being the digits of
+/// the list's last number), and a nested list adds its own 16px.
+pub(super) fn bio_list_indents(blocks: &[Block]) -> Vec<f32> {
+    let mut indents = vec![0.; blocks.len()];
+    let mut at = 0;
+    while at < blocks.len() {
+        if !matches!(blocks[at], Block::ListItem { .. }) {
+            at += 1;
+            continue;
+        }
+        let end = (at..blocks.len())
+            .find(|&index| !matches!(blocks[index], Block::ListItem { .. }))
+            .unwrap_or(blocks.len());
+        let last_number = blocks[at..end]
+            .iter()
+            .filter_map(|block| match block {
+                Block::ListItem { number, .. } => *number,
+                _ => None,
+            })
+            .max();
+        let outer = match last_number {
+            // Laid out in 1/64px units, cut down: 22.4px lands at 22.390625px.
+            Some(number) => {
+                let digits = number.to_string().len() as f32;
+                ((0.4 * 14. + 0.6 * 14. * digits) * 64. + 1e-3).floor() / 64.
+            }
+            None => 16.,
+        };
+        for index in at..end {
+            if let Block::ListItem { depth, .. } = blocks[index] {
+                indents[index] = outer + 16. * f32::from(depth);
+            }
+        }
+        at = end;
+    }
+    indents
+}
+
+/// A bullet as the client draws it for `list-style-position: outside` at 14px gg sans, measured on its renderer
+/// against the `li`'s content box: the `disc` a filled 5px circle from x -16 and y 7, the `circle` of a nested list a
+/// 6px ring of 1px from x -16.5 and y 6.5.
+const DISC: (f32, f32, f32) = (-16., 7., 5.);
+const CIRCLE: (f32, f32, f32) = (-16.5, 6.5, 6.);
+/// The advance of the space ending a number marker ("1. "), 14px gg sans: the marker's text ends that far before
+/// the `li`'s content box.
+const MARKER_SPACE: f32 = 3.09375;
 
 /// The bio a profile shows (`R` of module 501925): the changelog account's is the client's own text, "The latest
 /// announcements ..." then "Catch up on past Changelogs here" with "here" linking the product blog, whatever its
@@ -290,16 +359,106 @@ fn games_route(ids: &[String]) -> String {
     format!("/games?{}", url.query().unwrap_or_default())
 }
 
-/// A `GET /games` record's icon hash: `media.icon` of type `hash` (module 997013 `getIconURL`), else the record's
-/// `icon_hash`. The records carry no top-level `icon`; the capture demo's synthetic records still do.
-pub(super) fn game_icon_hash(game: &Value) -> Option<&str> {
-    let media = &game["media"]["icon"];
-    (media["type"] == "hash")
-        .then(|| media["value"].as_str())
-        .flatten()
-        .or_else(|| game["icon_hash"].as_str())
-        .or_else(|| game["icon"].as_str())
-        .filter(|hash| !hash.is_empty())
+/// The size the collection breadcrumb asks its icons at: `getIconURL(48)` in `eo` of module 312294.
+pub(super) const BREADCRUMB_ICON_SIZE: f32 = 48.;
+
+/// A `GET /games` record's icon address (module 997013 `getIconURL`, through module 744700 `A`): only `media.icon`
+/// names one. A `hash` is the application icon on the CDN (module 486020 `k`), a `url` is that address sized by module
+/// 534573 `Ec`; an empty value, or any other type, has none. `side` is `kr(size * devicePixelRatio)`.
+pub(super) fn game_icon_url(game: &Value, side: u32) -> Option<String> {
+    let icon = &game["media"]["icon"];
+    let value = icon["value"].as_str().filter(|value| !value.is_empty())?;
+    match icon["type"].as_str()? {
+        "hash" => {
+            let id = game["id"].as_str().filter(|id| !id.is_empty())?;
+            Some(super::cdn::app_icon(id, value, side))
+        }
+        "url" => Some(super::cdn::sized_picture(value, side)),
+        _ => None,
+    }
+}
+
+/// The user a `profile-games:` answer belongs to, for any of its twenty-id batches.
+pub(super) fn profile_games_user(key: &str) -> Option<Id> {
+    let rest = key.strip_prefix("profile-games:")?;
+    rest.split(':').next()?.parse().ok()
+}
+
+/// Where the collection breadcrumb is drawn: `themeType` of the profile around it (module 996988).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BreadcrumbSurface {
+    /// The profile popouts (`POPOUT`).
+    Popout,
+    /// The DM sidebar (`SIDEBAR`), redesigned or not.
+    Sidebar { redesign: bool },
+}
+
+/// The layout values of the collection breadcrumb on one surface (`innerContainer_s6-upr` and its label).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BreadcrumbMetrics {
+    /// `padding`: 8px, `--space-12` in the sidebar that is not redesigned.
+    pub pad: f32,
+    /// The card's outer height: the 24px row and its padding.
+    pub height: f32,
+    /// The label's `body-sm/medium` (sidebar) or `body-xs/medium` (popouts) size and line height.
+    pub label_size: f32,
+    pub label_line: f32,
+}
+
+impl BreadcrumbSurface {
+    pub(super) fn metrics(self) -> BreadcrumbMetrics {
+        let pad = match self {
+            Self::Sidebar { redesign: false } => 12.,
+            _ => 8.,
+        };
+        let (label_size, label_line) = match self {
+            Self::Sidebar { .. } => (14., 18.),
+            Self::Popout => (12., 16.),
+        };
+        BreadcrumbMetrics {
+            pad,
+            height: BREADCRUMB_ICON_SIDE + pad * 2.,
+            label_size,
+            label_line,
+        }
+    }
+}
+
+/// `icon_s6-upr`: 24px tiles, 4px apart, `--radius-xs` corners.
+pub(super) const BREADCRUMB_ICON_SIDE: f32 = 24.;
+const BREADCRUMB_ICON_GAP: f32 = 4.;
+const BREADCRUMB_ICON_RADIUS: f32 = 4.;
+
+/// The breadcrumb's icons from the widget games in order and the `/games` records that have arrived (`E` of `eo`):
+/// a game whose record has not arrived, or that has no icon, is left out (there is no placeholder), then the first
+/// four. Each is `(id, name, icon address)`. The second value is how many games the widgets name (`d.length`).
+pub(super) fn breadcrumb_icons(
+    ids: &[String],
+    records: &[&Value],
+    side: u32,
+) -> (Vec<(String, String, String)>, usize) {
+    let shown = ids
+        .iter()
+        .filter_map(|id| {
+            let game = records
+                .iter()
+                .find(|game| game["id"].as_str() == Some(id.as_str()))?;
+            let url = game_icon_url(game, side)?;
+            Some((
+                id.clone(),
+                game["name"].as_str().unwrap_or_default().to_owned(),
+                url,
+            ))
+        })
+        .take(BREADCRUMB_GAMES)
+        .collect();
+    (shown, ids.len())
+}
+
+/// `ed`'s `displayCount` and `gameCount`: the last icon shown carries "+N" (N the games not shown) when the widgets
+/// name more than four games.
+pub(super) fn breadcrumb_count(index: usize, shown: usize, total: usize) -> Option<usize> {
+    (index + 1 == shown && total > BREADCRUMB_GAMES).then(|| total.saturating_sub(shown))
 }
 
 /// The cards `renderCards` of module 312294 makes from the widgets: one collection breadcrumb for every game widget
@@ -496,9 +655,96 @@ impl Root {
         }
     }
 
-    /// The bio as markdown in `body-sm/normal`: 14px on 18px lines, links in `--text-link` and clickable.
+    /// The bio as markdown in `body-sm/normal`: 14px on 18px lines, links in `--text-link` and clickable, list
+    /// items behind their markers (`PROFILE_BIO_RULES` keep `list`, module 605275 `ef`).
     pub(super) fn bio(&self, bio: &str, text: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
-        let blocks = dc_markdown::parse(bio);
+        self.bio_blocks(&dc_markdown::parse(bio), text, cx)
+    }
+
+    /// A bio's blocks one under another. A list item sits behind a disc (a circle when nested) or its number, 16px in
+    /// per level, with 4px between it and what is around it (`.markup_ku1OHH ul`: `margin-block: 4px 0`,
+    /// `margin-inline: 16px 0`; `li`: `margin-bottom: 4px`). The marker is drawn as for the 14px text of an embed.
+    fn bio_blocks(&self, blocks: &[Block], text: Hsla, cx: &mut Context<Self>) -> gpui::Div {
+        let gaps = bio_list_gaps(blocks);
+        let indents = bio_list_indents(blocks);
+        div()
+            .flex()
+            .flex_col()
+            .children(blocks.iter().zip(gaps).zip(indents).map(
+                |((block, (top, bottom)), indent)| {
+                    let spans = super::block_spans(block).to_vec();
+                    let pieces = spans
+                        .iter()
+                        .map(|span| self.piece(span, text, 14., 400., 18.))
+                        .collect();
+                    let links = super::link_runs(&spans);
+                    let root = cx.weak_entity();
+                    let line = crate::inline::inline(pieces, px(18.))
+                        .direction(crate::inline::Direction::AutoStart)
+                        .on_piece_click(move |piece, _, cx| {
+                            if let Some(Some((url, _))) = links.get(piece).cloned() {
+                                let _ = root
+                                    .update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
+                            }
+                        });
+                    let Block::ListItem { depth, number, .. } = block else {
+                        return div()
+                            .mt(px(top))
+                            .mb(px(bottom))
+                            .child(line)
+                            .into_any_element();
+                    };
+                    // `::marker`: "{n}. " in tabular figures ending at the content box, or the bullet.
+                    let marker = match number {
+                        Some(number) => div()
+                            .absolute()
+                            .top(px(0.))
+                            .right(gpui::relative(1.))
+                            .pr(px(MARKER_SPACE))
+                            .whitespace_nowrap()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(400.))
+                            .font_features(super::voice_message::tnum())
+                            .text_color(text)
+                            .child(format!("{number}."))
+                            .into_any_element(),
+                        None => {
+                            let (left, top, size) = if *depth == 0 { DISC } else { CIRCLE };
+                            let bullet = div()
+                                .absolute()
+                                .left(px(left))
+                                .top(px(top))
+                                .size(px(size))
+                                .rounded_full();
+                            if *depth == 0 {
+                                bullet.bg(text).into_any_element()
+                            } else {
+                                bullet.border_1().border_color(text).into_any_element()
+                            }
+                        }
+                    };
+                    div()
+                        .relative()
+                        .mt(px(top))
+                        .mb(px(bottom))
+                        .ml(px(indent))
+                        .min_h(px(18.))
+                        .child(marker)
+                        .child(line)
+                        .into_any_element()
+                },
+            ))
+    }
+
+    /// A forum's guidelines: markdown lines one under another, list markers left as they are parsed.
+    pub(super) fn markup_lines(
+        &self,
+        markup: &str,
+        text: Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let blocks = dc_markdown::parse(markup);
         div().flex().flex_col().children(blocks.iter().map(|block| {
             let spans = super::block_spans(block).to_vec();
             let pieces = spans
@@ -530,6 +776,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let blocks = dc_markdown::parse(bio);
+        // A list is a block of its own in the bio's markup: the bio is drawn block by block, and the 55px cap of
+        // `maxBioHeight_BcddaK` (with View Full Bio) cuts it.
+        if blocks
+            .iter()
+            .any(|block| matches!(block, Block::ListItem { .. }))
+        {
+            return self.bio_blocks(&blocks, text, cx).into_any_element();
+        }
         let mut pieces: Vec<crate::inline::Piece> = Vec::new();
         let mut links = Vec::new();
         for (at, block) in blocks.iter().enumerate() {
@@ -1444,28 +1698,14 @@ impl Root {
             .collect()
     }
 
-    /// The games of the collection breadcrumb, once their answer is in: `(id, name, image key)`.
+    /// The icons of the collection breadcrumb, once their games' answer is in (`breadcrumb_icons`), and how many games
+    /// the widgets name.
     fn breadcrumb_games(&self, user: Id) -> (Vec<(String, String, String)>, usize) {
         let Some(body) = self.fetched.get(&format!("profile:{user}")) else {
             return (Vec::new(), 0);
         };
-        let ids = widget_games(body);
-        let records = self.profile_game_records(user);
-        let games: Vec<(String, String, String)> = ids
-            .iter()
-            .filter_map(|id| {
-                let game = records
-                    .iter()
-                    .find(|game| game["id"].as_str() == Some(id))?;
-                game_icon_hash(game)?;
-                Some((
-                    id.clone(),
-                    game["name"].as_str().unwrap_or_default().to_owned(),
-                    format!("profile-game:{id}"),
-                ))
-            })
-            .collect();
-        (games, ids.len())
+        let side = super::cdn::side_for(BREADCRUMB_ICON_SIZE, super::media_image::pixel_ratio());
+        breadcrumb_icons(&widget_games(body), &self.profile_game_records(user), side)
     }
 
     /// Asks for the game data, icons and wishlist a profile's cards need (module 312294's `x`, the wishlist read of
@@ -1488,17 +1728,15 @@ impl Root {
                 });
             }
         }
+        let icon_side =
+            super::cdn::side_for(BREADCRUMB_ICON_SIZE, super::media_image::pixel_ratio());
         let pictures: Vec<(String, String)> = self
             .profile_game_records(user)
             .into_iter()
             .flat_map(|game| {
                 let id = game["id"].as_str().unwrap_or_default();
-                let icon = game_icon_hash(game).map(|icon| {
-                    (
-                        super::profile_board::icon_key(id),
-                        format!("https://cdn.discordapp.com/app-icons/{id}/{icon}.png?size=48"),
-                    )
-                });
+                let icon = game_icon_url(game, icon_side)
+                    .map(|url| (super::profile_board::icon_key(id), url));
                 // `getCoverURL` of module 997013 (the Board's covers, module 201438).
                 let cover = super::inventory_popout::game_cover_url(game)
                     .map(|url| (super::profile_board::cover_key(id), url));
@@ -1581,19 +1819,19 @@ impl Root {
     pub(super) fn game_collection(
         &self,
         place: &str,
+        surface: BreadcrumbSurface,
         user: Id,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (games, total) = self.breadcrumb_games(user);
+        let (shown, total) = self.breadcrumb_games(user);
         let body = self.fetched.get(&format!("profile:{user}"))?;
         if widget_games(body).is_empty() {
             return None;
         }
         let cards = widget_card_count(body);
-        let shown: Vec<_> = games.into_iter().take(BREADCRUMB_GAMES).collect();
-        let last = shown.len().saturating_sub(1);
-        let rest = total.saturating_sub(shown.len());
+        let metrics = surface.metrics();
+        let count = shown.len();
         let light_card = palette
             .theme
             .map_or(super::theme() == dc_tokens::Theme::Light, |theme| {
@@ -1608,38 +1846,39 @@ impl Root {
         } else {
             "--background-mod-strong"
         });
-        let icons = shown.into_iter().enumerate().map(|(index, (_, _, key))| {
-            let counted = index == last && total > BREADCRUMB_GAMES;
+        // The tile's colour shows until the icon has loaded; the "+N" text sits over the last icon at half opacity.
+        let icons = shown.into_iter().enumerate().map(|(index, (id, _, _))| {
+            let rest = breadcrumb_count(index, count, total);
+            let counted = rest.is_some();
+            let key = super::profile_board::icon_key(&id);
             div()
                 .relative()
-                .size(px(24.))
-                .rounded(px(4.))
+                .size(px(BREADCRUMB_ICON_SIDE))
+                .rounded(px(BREADCRUMB_ICON_RADIUS))
                 .bg(tile)
                 .children(self.images.get(&key).cloned().map(|picture| {
                     img(picture)
-                        .size(px(24.))
-                        .rounded(px(4.))
+                        .size(px(BREADCRUMB_ICON_SIDE))
+                        .rounded(px(BREADCRUMB_ICON_RADIUS))
                         .when(counted, |this| this.opacity(0.5))
                 }))
-                .when(counted, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size(px(24.))
-                            .rounded(px(4.))
-                            .bg(hsla(0., 0., 0., 0.6))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--neutral-9"))
-                            .child(format!("+{rest}")),
-                    )
-                })
+                .children(rest.map(|rest| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(BREADCRUMB_ICON_SIDE))
+                        .rounded(px(BREADCRUMB_ICON_RADIUS))
+                        .bg(hsla(0., 0., 0., 0.6))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--neutral-9"))
+                        .child(format!("+{rest}"))
+                }))
         });
         let overlay = palette.token("--user-profile-overlay-background");
         let hover = palette.token("--user-profile-overlay-background-hover");
@@ -1648,8 +1887,8 @@ impl Root {
             .parity("dm-profile-game-collection")
             .relative()
             .cursor_pointer()
-            .h(px(40.))
-            .p(px(8.))
+            .h(px(metrics.height))
+            .p(px(metrics.pad))
             .rounded(px(8.))
             .bg(overlay)
             .hover(move |this| this.bg(hover))
@@ -1662,13 +1901,19 @@ impl Root {
             .justify_between()
             .child(
                 div()
-                    .text_size(px(14.))
-                    .line_height(px(18.))
+                    .text_size(px(metrics.label_size))
+                    .line_height(px(metrics.label_line))
                     .font_weight(FontWeight(500.))
                     .text_color(palette.token("--text-strong"))
                     .child(dc_intl::t!("JjiwFx")),
             )
-            .child(div().flex().items_center().gap(px(4.)).children(icons))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(BREADCRUMB_ICON_GAP))
+                    .children(icons),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.status_popout = None;
                 this.open_full_profile_tab(user, super::full_profile::Tab::Board, window, cx);
@@ -1762,7 +2007,9 @@ impl Root {
                     .when(is_self, |card| {
                         card.child(
                             div()
-                                .id(SharedString::from(format!("{place}-wishlist-details-{sku}")))
+                                .id(SharedString::from(format!(
+                                    "{place}-wishlist-details-{sku}"
+                                )))
                                 .absolute()
                                 .left(px(4.))
                                 .right(px(4.))
@@ -2182,7 +2429,15 @@ impl Root {
             palette.token("--text-strong").into(),
             palette.token("--text-default").into(),
         );
-        let games = self.game_collection("dm-profile", user_id, palette, cx);
+        let games = self.game_collection(
+            "dm-profile",
+            BreadcrumbSurface::Sidebar {
+                redesign: self.sidebar_redesign(),
+            },
+            user_id,
+            palette,
+            cx,
+        );
         let activity = self.live_activity_cards(
             user_id,
             super::live_activity::Surface::Sidebar,
@@ -2930,7 +3185,10 @@ impl Root {
         let names = ["ULTRAKILL", "Signalis", "Hades", "Hollow Knight", "Celeste"];
         let tints = [0x7a9a3a_u32, 0xc0392b, 0xd35400, 0x34495e, 0x8e44ad];
         let games: Vec<Value> = (0..5)
-            .map(|index| serde_json::json!({"id": format!("100{}", index + 1), "name": names[index], "icon": "demo"}))
+            .map(|index| {
+                serde_json::json!({"id": format!("100{}", index + 1), "name": names[index],
+                "media": {"icon": {"type": "hash", "value": "demo"}}})
+            })
             .collect();
         self.fetched
             .insert(format!("profile-games:{user}"), Value::Array(games));
@@ -3016,28 +3274,145 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_games_record_names_its_icon_in_media_not_at_the_top() {
-        // The shape `GET /games` answers with: `icon_hash` and `media.icon`, no top-level `icon`.
+    fn a_games_record_names_its_icon_in_media_only() {
+        // The shape `GET /games` answers with (TRAFFIC/game-fortnite.json): `icon_hash` and `media.icon`, no top-level
+        // `icon`. Module 744700 reads `media.icon` alone.
         let record = json!({
             "id": "5", "name": "Game", "icon_hash": "abc",
             "media": {"icon": {"type": "hash", "value": "def"},
                       "cover": {"type": "url", "value": "https://images-ext-1.discordapp.net/external/x/https/images.igdb.com/c.jpg"}}
         });
-        assert_eq!(game_icon_hash(&record), Some("def"));
         assert_eq!(
-            game_icon_hash(&json!({"id": "5", "icon_hash": "abc"})),
-            Some("abc")
+            game_icon_url(&record, 48).as_deref(),
+            Some("https://cdn.discordapp.com/app-icons/5/def.png?size=48&keep_aspect_ratio=false")
+        );
+        // The pixel ratio picks the step: `kr(48 * 1.5)`.
+        assert_eq!(
+            game_icon_url(&record, crate::ui::cdn::side_for(BREADCRUMB_ICON_SIZE, 1.5)).as_deref(),
+            Some("https://cdn.discordapp.com/app-icons/5/def.png?size=80&keep_aspect_ratio=false")
+        );
+        // A `url` icon (the profile editor writes these) is sized as module 534573 does.
+        assert_eq!(
+            game_icon_url(
+                &json!({"id": "5", "media": {"icon": {"type": "url",
+                    "value": "https://cdn.discordapp.com/app-icons/5/def.png?size=128"}}}),
+                48
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/app-icons/5/def.png?size=48")
         );
         assert_eq!(
-            game_icon_hash(&json!({"id": "5", "media": {"icon": {"type": "url", "value": "x"}}})),
+            game_icon_url(&json!({"id": "5", "icon_hash": "abc"}), 48),
             None
         );
-        assert_eq!(game_icon_hash(&json!({"id": "5"})), None);
+        assert_eq!(
+            game_icon_url(
+                &json!({"id": "5", "media": {"icon": {"type": "hash", "value": ""}}}),
+                48
+            ),
+            None
+        );
+        assert_eq!(game_icon_url(&json!({"id": "5"}), 48), None);
         let cover = crate::ui::inventory_popout::game_cover_url(&record).expect("a cover");
         assert!(
             cover.ends_with("keep_aspect_ratio=true&format=webp"),
             "{cover}"
         );
+    }
+
+    #[test]
+    fn the_popout_dump_asks_for_its_icons_at_48() {
+        // design/dom/popouts/pt-member-multi-darker-cozy.json (dpr 1): Half-Life 2's icon in the breadcrumb.
+        let record = json!({"id": "359510373361254400", "name": "Half-Life 2",
+            "media": {"icon": {"type": "hash", "value": "45ac0bc7f739607366bca0b4dc4c7918"}}});
+        assert_eq!(
+            game_icon_url(&record, crate::ui::cdn::side_for(BREADCRUMB_ICON_SIZE, 1.)).as_deref(),
+            Some(
+                "https://cdn.discordapp.com/app-icons/359510373361254400/45ac0bc7f739607366bca0b4dc4c7918.png?size=48&keep_aspect_ratio=false"
+            )
+        );
+    }
+
+    #[test]
+    fn breadcrumb_icons_leave_out_games_without_one() {
+        let ids: Vec<String> = ["1", "2", "3", "4", "5", "6", "7"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let icon = |id: &str| {
+            json!({"id": id, "name": format!("G{id}"),
+            "media": {"icon": {"type": "hash", "value": "h"}}})
+        };
+        // Game 2 has no icon and game 7's record has not arrived: neither has a tile, and no placeholder is drawn.
+        let records = [
+            icon("1"),
+            json!({"id": "2", "name": "G2", "media": {}}),
+            icon("3"),
+            icon("4"),
+            icon("5"),
+            icon("6"),
+        ];
+        let refs: Vec<&Value> = records.iter().collect();
+        let (shown, total) = breadcrumb_icons(&ids, &refs, 48);
+        assert_eq!(total, 7);
+        let shown_ids: Vec<&str> = shown.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(shown_ids, ["1", "3", "4", "5"]);
+        assert_eq!(shown[0].1, "G1");
+        // Nothing has arrived yet: the label alone.
+        assert!(breadcrumb_icons(&ids, &[], 48).0.is_empty());
+        // "+N" on the last icon only, past four games: the games not shown.
+        assert_eq!(breadcrumb_count(3, 4, 7), Some(3));
+        assert_eq!(breadcrumb_count(2, 4, 7), None);
+        assert_eq!(breadcrumb_count(3, 4, 4), None);
+        // Fewer icons than games (some without one): the count is on the last icon there is.
+        assert_eq!(breadcrumb_count(1, 2, 6), Some(4));
+        // The dump's row: four icons for eleven games, "+7".
+        assert_eq!(breadcrumb_count(3, 4, 11), Some(7));
+    }
+
+    #[test]
+    fn breadcrumb_layout_follows_its_surface() {
+        // `innerContainer_s6-upr` in the popout dump: 268x40 with 8px padding, the label body-xs/medium (16px tall).
+        let popout = BreadcrumbSurface::Popout.metrics();
+        assert_eq!(
+            popout,
+            BreadcrumbMetrics {
+                pad: 8.,
+                height: 40.,
+                label_size: 12.,
+                label_line: 16.
+            }
+        );
+        // The sidebar's label is body-sm/medium; the sidebar that is not redesigned pads with `--space-12`.
+        assert_eq!(
+            BreadcrumbSurface::Sidebar { redesign: true }.metrics(),
+            BreadcrumbMetrics {
+                pad: 8.,
+                height: 40.,
+                label_size: 14.,
+                label_line: 18.
+            }
+        );
+        assert_eq!(
+            BreadcrumbSurface::Sidebar { redesign: false }.metrics(),
+            BreadcrumbMetrics {
+                pad: 12.,
+                height: 48.,
+                label_size: 14.,
+                label_line: 18.
+            }
+        );
+        // `icons_s6-upr`: four 24px tiles 4px apart make the dump's 108px.
+        assert_eq!(4. * BREADCRUMB_ICON_SIDE + 3. * BREADCRUMB_ICON_GAP, 108.);
+        assert_eq!(BREADCRUMB_ICON_RADIUS, 4.);
+    }
+
+    #[test]
+    fn a_games_answer_names_its_profile() {
+        assert_eq!(profile_games_user("profile-games:7"), Some(7));
+        assert_eq!(profile_games_user("profile-games:7:2"), Some(7));
+        assert_eq!(profile_games_user("profile:7"), None);
+        assert_eq!(profile_games_user("profile-games:"), None);
     }
 
     #[test]
@@ -3112,6 +3487,91 @@ mod tests {
                 ("2".to_owned(), true),
                 ("3".to_owned(), false)
             ]
+        );
+    }
+
+    /// A list in a bio is its own block: 4px around each item and none between plain lines (`.markup_ku1OHH`).
+    #[test]
+    fn bio_list_items_take_their_list_margins() {
+        let blocks = dc_markdown::parse("about me\n- one\n  - nested\n- two\nbye\nend");
+        assert!(matches!(
+            blocks[1],
+            Block::ListItem {
+                depth: 0,
+                number: None,
+                ..
+            }
+        ));
+        assert!(matches!(blocks[2], Block::ListItem { depth: 1, .. }));
+        assert_eq!(
+            bio_list_gaps(&blocks),
+            [(0., 0.), (4., 0.), (4., 0.), (4., 0.), (4., 0.), (0., 0.)]
+        );
+        let list = dc_markdown::parse("- a\n- b");
+        assert_eq!(bio_list_gaps(&list), [(4., 0.), (4., 4.)]);
+        let numbered = dc_markdown::parse("1. a\n2. b");
+        assert!(matches!(
+            numbered[1],
+            Block::ListItem {
+                number: Some(2),
+                ..
+            }
+        ));
+    }
+
+    /// Measured on the official renderer with the bio's markup (`bio_qjJ3Wv markup_ku1OHH`, `body-sm/normal`, 14px gg
+    /// sans): `ul` content at 16px and a nested `ul` at 32px, an `ol` of one-digit numbers at 14px and of two-digit
+    /// numbers at 22.390625px (22.4px computed, laid out in 1/64px); the disc's ink at x -16..-11 and y 7..12 of the item, the nested circle's at x -16.5..-10.5
+    /// and y 6.5..12.5, and "1. " 14.875px wide in tabular figures, its space 3.09375px.
+    #[test]
+    fn bio_list_markers_sit_where_the_client_draws_them() {
+        let indents = |markup| bio_list_indents(&dc_markdown::parse(markup));
+        let bulleted = "about me\n- one\n  - nested\n- two\nbye";
+        assert_eq!(indents(bulleted), [0., 16., 32., 16., 0.]);
+        assert_eq!(indents("1. a\n2. b"), [14., 14.]);
+        assert_eq!(indents("9. nine\n- ten"), [22.390625, 22.390625]);
+        assert_eq!(indents("1. a\n  - b"), [14., 30.]);
+        assert_eq!(DISC, (-16., 7., 5.));
+        assert_eq!(CIRCLE, (-16.5, 6.5, 6.));
+        assert_eq!(MARKER_SPACE, 3.09375);
+    }
+
+    /// A bio's line breaks are lines on the profile (`.markup_ku1OHH`: `white-space: break-spaces`; the bio rules of
+    /// module 605275 have no `newline` or `paragraph`): `bio` and `bio_clamped` draw one line per source line, a blank
+    /// line too, and a link on each line stays a link.
+    #[test]
+    fn a_bio_with_line_breaks_renders_one_line_each() {
+        let bio = "https://stellic.cc/x\nhttps://frozi.lol/aching\n\nhttps://www.frail.lol/v.j";
+        let blocks = dc_markdown::parse(bio);
+        let lines: Vec<String> = blocks
+            .iter()
+            .map(|block| {
+                super::super::block_spans(block)
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "https://stellic.cc/x",
+                "https://frozi.lol/aching",
+                "",
+                "https://www.frail.lol/v.j"
+            ]
+        );
+        for at in [0, 1, 3] {
+            let spans = super::super::block_spans(&blocks[at]);
+            let links = super::super::link_runs(spans);
+            assert!(links.iter().all(Option::is_some), "line {at} is one link");
+        }
+        // A list keeps one item per line.
+        let list = dc_markdown::parse("- item\n- item\n- item");
+        assert_eq!(list.len(), 3);
+        assert!(
+            list.iter()
+                .all(|block| matches!(block, dc_markdown::Block::ListItem { depth: 0, .. }))
         );
     }
 

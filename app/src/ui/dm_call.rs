@@ -477,7 +477,7 @@ impl Root {
                     super::modal::Tone::Primary,
                     move |this, _, cx| {
                         this.dmc.not_friend = None;
-                        this.set_relationship(user, Some(1), cx);
+                        this.add_friend(user, super::relationship_write::location::CALL, cx);
                     },
                 ),
             ],
@@ -753,6 +753,37 @@ impl Root {
                     self.call.is_some(),
                     self.controls_shown(),
                     self.call_view_state()
+                )
+            }
+            // The caller's display name, here only (a long one shows how the card's title wraps).
+            ["incoming-name", name @ ..] => {
+                if let Some(user) = self.stores.users.get_mut(&other) {
+                    user.global_name = Some(name.join(" "));
+                }
+                cx.notify();
+                "renamed the caller here; nothing was sent".to_owned()
+            }
+            // The ring's liveliness: how often the ring tick ran, what keeps it running, whether the window renders,
+            // and the incoming pulse at this frame's clock.
+            ["ring-state"] => {
+                let now = super::motion::now();
+                let (opacity, scale) =
+                    super::dm_call_view::pulse(super::dm_call_view::RingKind::Incoming, now);
+                format!(
+                    "ticks {} ticking {} incoming {} outgoing {} pulsing {} focused {} shown {} cards {} leaving {}                      clock {:.0} pulse {:.3}/{:.3} renders {}",
+                    self.dmc.ring_ticks,
+                    self.dmc.ticking,
+                    self.dmc.incoming,
+                    self.dmc.outgoing,
+                    self.dmc.pulsing,
+                    self.notification_focused,
+                    super::memory_release::effective_shown(),
+                    self.dmc.incoming_cards.len(),
+                    self.dmc.incoming_leaving.len(),
+                    now,
+                    opacity,
+                    scale,
+                    crate::perf::RENDERS.load(std::sync::atomic::Ordering::Relaxed),
                 )
             }
             ["controls"] => {
@@ -1094,7 +1125,7 @@ impl Root {
                 json!({ "channel_id": channel.to_string() }),
                 cx,
             ),
-            _ => "usage: dmcall open | start voice|video | leave | state | fake-join | fake-leave | idle-timeout | incoming-modal | outgoing-ring | online | notfriend | group | inject incoming|outgoing|callee|answered|delete"
+            _ => "usage: dmcall open | start voice|video | leave | state | fake-join | fake-leave | idle-timeout | incoming-modal | ring-state | outgoing-ring | online | notfriend | group | inject incoming|outgoing|callee|answered|delete"
                 .to_owned(),
         }
     }

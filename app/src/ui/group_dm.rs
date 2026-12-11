@@ -70,7 +70,7 @@ pub(super) fn candidates(
     friends: &[User],
     affinity: &[(Id, f64)],
     relationships: &std::collections::HashMap<Id, u64>,
-    users: &std::collections::HashMap<Id, User>,
+    users: &dc_state::users::Users,
     me: Option<Id>,
     query: &str,
 ) -> Vec<User> {
@@ -800,6 +800,7 @@ mod tests {
         let mut users = HashMap::new();
         users.insert(3, user(3, "mor"));
         users.insert(4, user(4, "blocked"));
+        let users = dc_state::users::Users::from(users);
         let relationships = HashMap::from([(1, 1), (2, 1), (4, 2)]);
         let affinity = vec![(3, 0.5), (4, 0.9), (1, 0.1)];
         let list = candidates(&friends, &affinity, &relationships, &users, Some(9), "");
@@ -826,7 +827,8 @@ mod tests {
         let mut bot_aff = user(12, "other-bot");
         bot_aff.bot = true;
         let friends = vec![bot_friend, human];
-        let users = HashMap::from([(12, bot_aff), (13, user(13, "bob"))]);
+        let users =
+            dc_state::users::Users::from(HashMap::from([(12, bot_aff), (13, user(13, "bob"))]));
         let relationships = HashMap::from([(10, 1), (11, 1)]);
         let affinity = vec![(12, 0.9), (13, 0.4)];
         let list = candidates(&friends, &affinity, &relationships, &users, Some(9), "");

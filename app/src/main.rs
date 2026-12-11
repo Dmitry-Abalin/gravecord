@@ -22,6 +22,7 @@ mod inert;
 mod inline;
 mod instance;
 mod intl;
+mod latency;
 mod logging;
 mod login_art;
 mod lottie;
@@ -621,6 +622,7 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<()> {
     let process_started = std::time::Instant::now();
     start_trace::init();
+    latency::init();
     heap_trim::start();
     dc_proto::replay::set_stage_hook(start_trace::mark_ago);
     #[cfg(feature = "capture")]
@@ -1211,6 +1213,8 @@ fn run() -> Result<()> {
     drop(instance);
     // Ensure any debounced settings writes hit storage.json before exit.
     storage::flush();
+    // The latency report of the last stretch, when it is logged.
+    latency::flush();
     // The window closed: whatever Global Attenuation lowered goes back, and the call's recordings are written.
     dc_voice::shutdown();
     // A call still open leaves with the gateway's close.

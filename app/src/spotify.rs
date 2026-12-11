@@ -93,6 +93,15 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// The Listen Along generation a sync play or seek belongs to.
+    fn sync_generation(&self) -> Option<u64> {
+        match self {
+            Self::SyncPlay(plan) => Some(plan.generation),
+            Self::SyncSeek(plan) => Some(plan.generation),
+            _ => None,
+        }
+    }
+
     fn account(&self) -> &str {
         match self {
             Self::Play(plan) | Self::SyncPlay(plan) => &plan.account_id,
@@ -187,11 +196,19 @@ fn reply(updates: &mpsc::UnboundedSender<Update>, request: u64, reply: Reply) {
     let _ = updates.send(Update::SpotifyReply { request, reply });
 }
 
-fn sync_confirmed(
+/// A background Listen Along command (request 0) failed: only its own generation may change the session.
+fn sync_failed(
     updates: &mpsc::UnboundedSender<Update>,
+    request: u64,
     generation: u64,
-    drift_ms: Option<i64>,
+    reason: FailureReason,
 ) {
+    if request == 0 && generation != 0 {
+        let _ = updates.send(Update::SpotifySyncFailed { generation, reason });
+    }
+}
+
+fn sync_confirmed(updates: &mpsc::UnboundedSender<Update>, generation: u64, drift_ms: Option<i64>) {
     if generation != 0 {
         let _ = updates.send(Update::SpotifySyncConfirmed {
             generation,
@@ -413,6 +430,8 @@ fn record_seek_latency(
 #[derive(Clone, Copy)]
 struct SyncTiming {
     watch_wait: Duration,
+    /// How long a correction seek waits for its dealer frame before polling the player.
+    seek_watch_wait: Duration,
     poll_interval: Duration,
     poll_attempts: usize,
     desktop_wait: Duration,
@@ -424,6 +443,7 @@ struct SyncTiming {
 impl SyncTiming {
     const LIVE: Self = Self {
         watch_wait: Duration::from_millis(1200),
+        seek_watch_wait: Duration::from_millis(600),
         poll_interval: Duration::from_millis(1200),
         poll_attempts: 2,
         desktop_wait: Duration::from_millis(3600),
@@ -659,11 +679,15 @@ async fn run(
                 continue;
             }
             Command::Perform { request, operation } => {
+                let generation = operation.sync_generation();
                 if let Some(session) = sessions.get(operation.account())
                     && !session.task.0.is_finished()
                     && session.commands.send((request, operation)).is_ok()
                 {
                     continue;
+                }
+                if let Some(generation) = generation {
+                    sync_failed(&updates, request, generation, FailureReason::Transport);
                 }
                 reply(&updates, request, Reply::Failed(FailureReason::Transport));
                 continue;
@@ -760,7 +784,9 @@ pub(crate) fn protocol_registered() -> bool {
     std::process::Command::new("xdg-mime")
         .args(["query", "default", "x-scheme-handler/spotify"])
         .output()
-        .is_ok_and(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+        .is_ok_and(|out| {
+            out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        })
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -898,14 +924,8 @@ async fn confirm_playing(
         if let Ok(state) = api.player().await {
             let (obs, normalized) = capture_observation(api, &state, true, captured_mono);
             let _ = obs_tx.send(Some(obs.clone()));
-            if let Ok(Some(event)) = player_state_event_at(
-                api,
-                account,
-                &normalized,
-                obs.captured_server_ms,
-                last,
-            )
-            .await
+            if let Ok(Some(event)) =
+                player_state_event_at(api, account, &normalized, obs.captured_server_ms, last).await
             {
                 dispatch(updates, "SPOTIFY_PLAYER_STATE", event);
             }
@@ -927,11 +947,7 @@ fn live_plan_position(api: &Spotify, plan: &Play, lead_ms: i64, started: Instant
     }
 }
 
-fn compute_drift_ms(
-    host_start_ms: i64,
-    host_ahead_bias_ms: i64,
-    obs: &ObservedPlayer,
-) -> i64 {
+fn compute_drift_ms(host_start_ms: i64, host_ahead_bias_ms: i64, obs: &ObservedPlayer) -> i64 {
     let host_pos = obs
         .captured_server_ms
         .saturating_sub(host_start_ms)
@@ -1191,45 +1207,137 @@ where
         "SPOTIFY_PLAYER_PLAY",
         json!({"id": working.track_id, "position": confirmed_pos}),
     );
+
+    // Closed-loop startup correction: if Spotify ignored `position_ms` or started off the host, seek to the
+    // host's live position and verify each seek until the listener is within tolerance.
+    if let (Some(host_start), Some(initial_drift)) = (working.host_start_ms, drift_ms) {
+        let target = SettleTarget {
+            device_id: &device_id,
+            track_id: &working.track_id,
+            host_start_ms: host_start,
+            host_end_ms: working.host_end_ms,
+            host_ahead_bias_ms: working.host_ahead_bias_ms,
+        };
+        drift_ms = Some(
+            settle_to_host(
+                api,
+                updates,
+                account,
+                last,
+                obs_tx,
+                watch_rx,
+                latencies,
+                &target,
+                initial_drift,
+                timing,
+            )
+            .await,
+        );
+    }
     sync_confirmed(updates, working.generation, drift_ms);
 
-    // Correct startup drift when >400ms and >8s remain on the track. If Spotify ignored `position_ms`
-    // and started far from the host (>2s, e.g. from 0:00), seek immediately with zero settle sleep.
-    if let (Some(host_start), Some(initial_drift)) = (working.host_start_ms, drift_ms)
-        && initial_drift.abs() > 400
-        && working
+    Ok((drift_ms, confirmed_pos))
+}
+
+/// Where a Listen Along correction seeks to: the host's live position on the shared track.
+struct SettleTarget<'a> {
+    device_id: &'a str,
+    track_id: &'a str,
+    host_start_ms: i64,
+    host_end_ms: Option<i64>,
+    host_ahead_bias_ms: i64,
+}
+
+impl SettleTarget<'_> {
+    fn live_position_ms(&self, server_now_ms: i64, lead_ms: i64) -> i64 {
+        let raw = server_now_ms
+            .saturating_sub(self.host_start_ms)
+            .saturating_add(self.host_ahead_bias_ms)
+            .saturating_add(lead_ms);
+        let duration = self
             .host_end_ms
-            .is_none_or(|end| end.saturating_sub(api.server_now_ms()) > 8_000)
-    {
-        if initial_drift.abs() <= 2_000 && !timing.settle_delay.is_zero() {
+            .map(|end| end.saturating_sub(self.host_start_ms))
+            .filter(|dur| *dur > 0);
+        dc_state::spotify::clamp_position(raw, duration)
+    }
+}
+
+/// A verified Listen Along position within this of the host's needs no correction seek.
+const SETTLE_TOLERANCE_MS: i64 = 400;
+/// Startup drift up to this is corrected after `settle_delay` (Spotify's first reports right after a start can
+/// still move); anything larger was a dropped `position_ms` and is corrected at once.
+const SETTLE_IMMEDIATE_MS: i64 = 2_000;
+/// Correction seeks are not issued with less than this left on the host's track.
+const SETTLE_MIN_REMAINING_MS: i64 = 8_000;
+/// Correction seeks per sync command, each verified before the next.
+const SETTLE_MAX_SEEKS: usize = 3;
+
+/// Seeks to the host's live position until a verified observation is within `SETTLE_TOLERANCE_MS`, at most
+/// `SETTLE_MAX_SEEKS` times. A seek Spotify drops (no dealer frame) is caught by a player poll and retried.
+/// Returns the last verified drift.
+#[allow(clippy::too_many_arguments)]
+async fn settle_to_host(
+    api: &Spotify,
+    updates: &mpsc::UnboundedSender<Update>,
+    account: &str,
+    last: &LastContext,
+    obs_tx: &watch::Sender<Option<ObservedPlayer>>,
+    watch_rx: &mut watch::Receiver<Option<ObservedPlayer>>,
+    latencies: &LatencyMap,
+    target: &SettleTarget<'_>,
+    initial_drift: i64,
+    timing: SyncTiming,
+) -> i64 {
+    let mut drift = initial_drift;
+    for attempt in 0..SETTLE_MAX_SEEKS {
+        if drift.abs() <= SETTLE_TOLERANCE_MS
+            || target.host_end_ms.is_some_and(|end| {
+                end.saturating_sub(api.server_now_ms()) <= SETTLE_MIN_REMAINING_MS
+            })
+        {
+            break;
+        }
+        if attempt == 0 && drift.abs() <= SETTLE_IMMEDIATE_MS && !timing.settle_delay.is_zero() {
             tokio::time::sleep(timing.settle_delay).await;
         }
-        let (_, seek_lead) = device_leads(latencies, &device_id, api.rtt_ms());
-        let settle_pos = working.live_position_ms(api.server_now_ms(), seek_lead);
+        let (_, seek_lead) = device_leads(latencies, target.device_id, api.rtt_ms());
+        let position = target.live_position_ms(api.server_now_ms(), seek_lead);
         let seek_mono = Instant::now();
-        if api.seek(settle_pos, Some(&device_id)).await.is_ok()
-            && let Some(after) = wait_watch_for_track(
-                watch_rx,
-                &working.track_id,
-                seek_mono,
-                timing.watch_wait,
-            )
-            .await
-        {
-            let settled_drift = compute_drift_ms(host_start, working.host_ahead_bias_ms, &after);
-            record_seek_latency(latencies, &device_id, api.rtt_ms(), seek_lead, settled_drift);
-            drift_ms = Some(settled_drift);
-            sync_confirmed(updates, working.generation, drift_ms);
+        if api.seek(position, Some(target.device_id)).await.is_err() {
+            break;
         }
+        let Some(after) = confirm_playing(
+            api,
+            updates,
+            account,
+            last,
+            obs_tx,
+            watch_rx,
+            target.track_id,
+            seek_mono,
+            SyncTiming {
+                watch_wait: timing.seek_watch_wait,
+                poll_attempts: 1,
+                ..timing
+            },
+        )
+        .await
+        else {
+            break;
+        };
+        drift = compute_drift_ms(target.host_start_ms, target.host_ahead_bias_ms, &after);
+        record_seek_latency(latencies, target.device_id, api.rtt_ms(), seek_lead, drift);
     }
-
-    Ok((drift_ms, confirmed_pos))
+    drift
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn sync_seek_verified(
     api: &Spotify,
     updates: &mpsc::UnboundedSender<Update>,
+    account: &str,
+    last: &LastContext,
+    obs_tx: &watch::Sender<Option<ObservedPlayer>>,
     plan: &SeekPlan,
     watch_rx: &mut watch::Receiver<Option<ObservedPlayer>>,
     latencies: &LatencyMap,
@@ -1251,13 +1359,57 @@ async fn sync_seek_verified(
             Err(err) => return Err(FailureReason::from(&err)),
         }
     };
-    let drift = wait_watch_for_track(watch_rx, &plan.track_id, sent_mono, timing.watch_wait)
-        .await
-        .map(|obs| {
+    // A seek Spotify drops sends no dealer frame: the poll fallback sees the old position and the settle loop
+    // seeks again instead of leaving the listener where it was.
+    let observed = confirm_playing(
+        api,
+        updates,
+        account,
+        last,
+        obs_tx,
+        watch_rx,
+        &plan.track_id,
+        sent_mono,
+        SyncTiming {
+            watch_wait: timing.seek_watch_wait,
+            poll_attempts: 1,
+            ..timing
+        },
+    )
+    .await;
+    let drift = match observed {
+        Some(obs) => {
             let d = compute_drift_ms(plan.host_start_ms, plan.host_ahead_bias_ms, &obs);
             record_seek_latency(latencies, &plan.device_id, api.rtt_ms(), seek_lead, d);
-            d
-        });
+            let target = SettleTarget {
+                device_id: &plan.device_id,
+                track_id: &plan.track_id,
+                host_start_ms: plan.host_start_ms,
+                host_end_ms: plan.host_end_ms,
+                host_ahead_bias_ms: plan.host_ahead_bias_ms,
+            };
+            let settle_timing = SyncTiming {
+                settle_delay: Duration::ZERO,
+                ..timing
+            };
+            Some(
+                settle_to_host(
+                    api,
+                    updates,
+                    account,
+                    last,
+                    obs_tx,
+                    watch_rx,
+                    latencies,
+                    &target,
+                    d,
+                    settle_timing,
+                )
+                .await,
+            )
+        }
+        None => None,
+    };
     sync_confirmed(updates, plan.generation, drift);
     Ok(drift)
 }
@@ -1321,7 +1473,10 @@ async fn perform(
                                         json!({"accountId": account}),
                                     );
                                 }
-                                Err(reason) => reply(&updates, request, reply_from_failure(reason)),
+                                Err(reason) => {
+                                    sync_failed(&updates, request, plan.generation, reason);
+                                    reply(&updates, request, reply_from_failure(reason));
+                                }
                             }
                         })));
                     }
@@ -1330,12 +1485,17 @@ async fn perform(
                         let api = api.clone();
                         let updates = updates.clone();
                         let account = account.clone();
+                        let last = last.clone();
+                        let obs_tx = obs_tx.clone();
                         let mut watch_rx = obs_rx.clone();
                         let latencies = latencies.clone();
                         let _ = active_sync_task.insert(OwnedTask(tokio::spawn(async move {
                             match sync_seek_verified(
                                 &api,
                                 &updates,
+                                &account,
+                                &last,
+                                &obs_tx,
                                 &plan,
                                 &mut watch_rx,
                                 &latencies,
@@ -1352,7 +1512,10 @@ async fn perform(
                                         json!({"accountId": account}),
                                     );
                                 }
-                                Err(reason) => reply(&updates, request, reply_from_failure(reason)),
+                                Err(reason) => {
+                                    sync_failed(&updates, request, plan.generation, reason);
+                                    reply(&updates, request, reply_from_failure(reason));
+                                }
                             }
                         })));
                     }
@@ -1662,14 +1825,9 @@ fn scan(
             let state = api.player().await?;
             let (obs, normalized) = capture_observation(&api, &state, true, captured_mono);
             let _ = obs_tx.send(Some(obs.clone()));
-            if let Some(event) = player_state_event_at(
-                &api,
-                &account,
-                &normalized,
-                obs.captured_server_ms,
-                &last,
-            )
-            .await?
+            if let Some(event) =
+                player_state_event_at(&api, &account, &normalized, obs.captured_server_ms, &last)
+                    .await?
             {
                 dispatch(&updates, "SPOTIFY_PLAYER_STATE", event);
             }
@@ -1736,9 +1894,12 @@ async fn connection(
         last.clone(),
         obs_tx.clone(),
     );
-    let mut ping = tokio::time::interval_at(Instant::now() + timing.ping_interval, timing.ping_interval);
-    let mut probe =
-        tokio::time::interval_at(Instant::now() + timing.adaptive_probe, timing.adaptive_probe);
+    let mut ping =
+        tokio::time::interval_at(Instant::now() + timing.ping_interval, timing.ping_interval);
+    let mut probe = tokio::time::interval_at(
+        Instant::now() + timing.adaptive_probe,
+        timing.adaptive_probe,
+    );
     let mut awaiting_pong: Option<Instant> = None;
     let mut last_player_event = Instant::now();
     let mut refresh = false;
@@ -1925,6 +2086,9 @@ async fn connection(
 }
 
 #[cfg(test)]
+mod sim_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
@@ -1960,7 +2124,11 @@ mod tests {
         (format!("http://{addr}"), task)
     }
 
-    fn loopback_spotify(discord_base: String, api_base: String, dealer_base: String) -> Arc<Spotify> {
+    fn loopback_spotify(
+        discord_base: String,
+        api_base: String,
+        dealer_base: String,
+    ) -> Arc<Spotify> {
         let discord = Arc::new(
             Client::new(
                 dc_proto::secrets::Token::new("fixture-discord"),
@@ -1980,6 +2148,7 @@ mod tests {
     fn fast_sync_timing() -> SyncTiming {
         SyncTiming {
             watch_wait: Duration::from_millis(40),
+            seek_watch_wait: Duration::from_millis(40),
             poll_interval: Duration::from_millis(20),
             poll_attempts: 1,
             desktop_wait: Duration::from_millis(40),
@@ -2018,7 +2187,11 @@ mod tests {
             let drift = used - 700;
             lat.update_play(used, drift);
         }
-        assert!((lat.play_lead() - 700).abs() <= 5, "got {}", lat.play_lead());
+        assert!(
+            (lat.play_lead() - 700).abs() <= 5,
+            "got {}",
+            lat.play_lead()
+        );
 
         // True seek latency is 110ms -> listener reports drift = used_lead - 110 (positive = ahead).
         for _ in 0..20 {
@@ -2026,7 +2199,11 @@ mod tests {
             let drift = used - 110;
             lat.update_seek(used, drift);
         }
-        assert!((lat.seek_lead() - 110).abs() <= 5, "got {}", lat.seek_lead());
+        assert!(
+            (lat.seek_lead() - 110).abs() <= 5,
+            "got {}",
+            lat.seek_lead()
+        );
 
         // Outlier drift (> 4000ms) is ignored so manual scrubs do not poison latency.
         let before = lat.play_lead();
@@ -2130,7 +2307,9 @@ mod tests {
             let n = stream.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let _ = stream
-                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
                 .await;
             let _ = play_seen_tx.send(());
             vec![req]
@@ -2197,19 +2376,27 @@ mod tests {
             let n1 = s1.read(&mut buf).await.unwrap();
             let r1 = String::from_utf8_lossy(&buf[..n1]).into_owned();
             let _ = s1
-                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
                 .await;
             let _ = first_seen_tx.send(());
             let (mut s2, _) = listener.accept().await.unwrap();
             let n2 = s2.read(&mut buf).await.unwrap();
             let r2 = String::from_utf8_lossy(&buf[..n2]).into_owned();
             let _ = s2
-                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
                 .await;
             let _ = second_seen_tx.send(());
             (r1, r2)
         });
-        let api = loopback_spotify(discord_base, format!("http://{addr}"), "ws://127.0.0.1:1/".into());
+        let api = loopback_spotify(
+            discord_base,
+            format!("http://{addr}"),
+            "ws://127.0.0.1:1/".into(),
+        );
         let (updates, mut rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (obs_tx, obs_rx) = watch::channel(None);
@@ -2257,12 +2444,95 @@ mod tests {
                 }
             }
         }
-        assert!(saw_b, "trackB should confirm immediately after preempting trackA");
-        assert!(!saw_a_reply, "preempted trackA task should have been aborted");
+        assert!(
+            saw_b,
+            "trackB should confirm immediately after preempting trackA"
+        );
+        assert!(
+            !saw_a_reply,
+            "preempted trackA task should have been aborted"
+        );
         drop(cmd_tx);
         let _ = worker.await;
         let (r1, r2) = server.await.unwrap();
         assert!(r1.contains("trackA") && r2.contains("trackB"));
+    }
+
+    async fn next_update(rx: &mut mpsc::UnboundedReceiver<Update>) -> Option<Update> {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[tokio::test]
+    async fn only_failed_background_sync_commands_report_their_generation() {
+        let (discord_base, _broker) =
+            http_stub(vec![(200, r#"{"access_token":"tok"}"#.into())]).await;
+        // A pause of a player that already stopped is refused; then a sync seek fails.
+        let (api_base, _api) = http_stub(vec![
+            (403, r#"{"error":{"status":403,"reason":"UNKNOWN"}}"#.into()),
+            (500, String::new()),
+        ])
+        .await;
+        let api = loopback_spotify(discord_base, api_base, "ws://127.0.0.1:1/".into());
+        let (updates, mut rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (obs_tx, obs_rx) = watch::channel(None);
+        let worker = tokio::spawn(perform(
+            api,
+            updates,
+            "spot".into(),
+            cmd_rx,
+            LastContext::default(),
+            obs_tx,
+            obs_rx,
+            LatencyMap::default(),
+        ));
+        cmd_tx
+            .send((
+                0,
+                Operation::SyncPause {
+                    account: "spot".into(),
+                    device: Some("pc".into()),
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            next_update(&mut rx).await,
+            Some(Update::SpotifyReply {
+                request: 0,
+                reply: Reply::Failed(FailureReason::Status(403))
+            })
+        ));
+        cmd_tx
+            .send((
+                0,
+                Operation::SyncSeek(SeekPlan {
+                    account_id: "spot".into(),
+                    device_id: "pc".into(),
+                    track_id: "track".into(),
+                    position_ms: 1_000,
+                    host_start_ms: 0,
+                    host_end_ms: None,
+                    host_ahead_bias_ms: 0,
+                    generation: 7,
+                }),
+            ))
+            .unwrap();
+        assert!(matches!(
+            next_update(&mut rx).await,
+            Some(Update::SpotifySyncFailed {
+                generation: 7,
+                reason: FailureReason::Status(500)
+            })
+        ));
+        assert!(matches!(
+            next_update(&mut rx).await,
+            Some(Update::SpotifyReply { request: 0, .. })
+        ));
+        drop(cmd_tx);
+        let _ = worker.await;
     }
 
     #[tokio::test]
@@ -2607,11 +2877,8 @@ mod tests {
     async fn cold_listen_along_silently_transfers_before_play_at_host_position() {
         let (discord_base, _broker) =
             http_stub(vec![(200, r#"{"access_token":"tok"}"#.into())]).await;
-        let (api_base, api_task) = http_stub(vec![
-            (204, String::new()),
-            (204, String::new()),
-        ])
-        .await;
+        let (api_base, api_task) =
+            http_stub(vec![(204, String::new()), (204, String::new())]).await;
         let api = loopback_spotify(discord_base, api_base, "ws://127.0.0.1:1/".into());
         let (updates, _rx) = mpsc::unbounded_channel();
         let (obs_tx, mut obs_rx) = watch::channel(None);
@@ -2622,19 +2889,23 @@ mod tests {
         plan.host_end_ms = Some(host_start_ms + 200_000);
         plan.device_needs_activate = true;
 
+        // The dealer keeps reporting the playing track, so a frame always follows the play request however long
+        // the credential fetch and the silent transfer before it take.
         let pusher = obs_tx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = pusher.send(Some(ObservedPlayer {
-                captured_mono: Instant::now(),
-                captured_server_ms: now_ms + 200,
-                track_id: Some("trkCold".into()),
-                raw_id: Some("trkCold".into()),
-                linked_from_id: None,
-                is_playing: true,
-                is_ad: false,
-                position_ms: 65_200,
-            }));
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = pusher.send(Some(ObservedPlayer {
+                    captured_mono: Instant::now(),
+                    captured_server_ms: now_ms + 200,
+                    track_id: Some("trkCold".into()),
+                    raw_id: Some("trkCold".into()),
+                    linked_from_id: None,
+                    is_playing: true,
+                    is_ad: false,
+                    position_ms: 65_200,
+                }));
+            }
         });
 
         let res = sync_play_verified_with(
@@ -2665,18 +2936,18 @@ mod tests {
         assert!(seen[1].contains("PUT /me/player/play?device_id=pc"));
         let body: Value = serde_json::from_str(seen[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let pos = body["position_ms"].as_i64().unwrap();
-        assert!(pos >= 64_000, "play should start at host timestamp, got {pos}");
+        assert!(
+            pos >= 64_000,
+            "play should start at host timestamp, got {pos}"
+        );
     }
 
     #[tokio::test]
     async fn large_initial_drift_seeks_immediately_without_settle_delay() {
         let (discord_base, _broker) =
             http_stub(vec![(200, r#"{"access_token":"tok"}"#.into())]).await;
-        let (api_base, api_task) = http_stub(vec![
-            (204, String::new()),
-            (204, String::new()),
-        ])
-        .await;
+        let (api_base, api_task) =
+            http_stub(vec![(204, String::new()), (204, String::new())]).await;
         let api = loopback_spotify(discord_base, api_base, "ws://127.0.0.1:1/".into());
         let (updates, _rx) = mpsc::unbounded_channel();
         let (obs_tx, mut obs_rx) = watch::channel(None);

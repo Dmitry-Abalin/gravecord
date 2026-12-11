@@ -187,7 +187,8 @@ impl Root {
     /// `golive <quality> motion|static|text`, `golive stop`, `camera`, `volume <peer> <percent>`,
     /// `peer add <name> [same-account]`, `peer <name> camera on|off`, `peer <name> stream start <quality> <content>`,
     /// `peer <name> stream stop`, `peer <name> watch me|<other>`, `peer <name> unwatch me|<other>`,
-    /// `peer <name> leave`, `peer <name> shot <owner> camera|stream <png>`, `link <name> ...` (see [`shape`]),
+    /// `peer <name> leave`, `peer <name> shot <owner> camera|stream <png>`, `viewers <owner> [name...]`,
+    /// `link <name> ...` (see [`shape`]),
     /// `sfu twcc on|off remb on|off rr on|off`, `server move`, `kick [stay|moved|gone]`, `stats [seconds]`,
     /// `reset`, `state`, `log`.
     pub(crate) fn script_callsim(&mut self, words: &[&str], cx: &mut Context<Self>) -> String {
@@ -272,6 +273,21 @@ impl Root {
                 }
                 None => format!("no participant {name}"),
             },
+            // `viewers <owner> [name...]`: the stream of `owner` is watched by those peers as far as `STREAM_UPDATE`
+            // says; nobody connects to it.
+            ["viewers", owner, names @ ..] => {
+                let Some(owner) = user_of(owner) else {
+                    return format!("no participant {owner}");
+                };
+                let mut viewers = Vec::new();
+                for name in names {
+                    match user_of(name) {
+                        Some(user) => viewers.push(user),
+                        None => return format!("no participant {name}"),
+                    }
+                }
+                sim.stream_viewers(owner, viewers)
+            }
             ["golive", "stop"] => {
                 self.stream_stop(cx);
                 "our stream stops".to_owned()

@@ -164,3 +164,84 @@ fn peer_leave_in_two_person_call_keeps_voice_and_go_live_stream_connected() {
     });
     assert_eq!(dc_voice::sim::refused_endpoints(), 0);
 }
+
+#[test]
+fn repairs_continue_after_an_op_12_moves_the_retransmission_ssrc_mid_stream() {
+    let sim = Sim::start(
+        Setup {
+            me: 1000,
+            my_session: "test-session".into(),
+            guild: 0,
+            channel: 3002,
+            people: vec![2001, 2002],
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    sim.peer_add("a", false);
+    sim.peer_add("b", false);
+    wait("both participants connect", Duration::from_secs(15), || {
+        sim.peer_connected("a") && sim.peer_connected("b")
+    });
+    let session = sim.peer_session("a").unwrap();
+    let owner = sim.peer_user("b").unwrap();
+    let received = || dc_voice::sim::stream_received(&session, owner).unwrap_or_default();
+
+    sim.peer_stream_start("b", 320, 180, 30, dc_media::sim::Content::Motion);
+    std::thread::sleep(Duration::from_millis(300));
+    sim.peer_watch("a", "b");
+    wait(
+        "a's first picture of b's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("a", "b", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+    // Holes in a's path, which retransmissions fill.
+    sim.set_link(
+        "a",
+        dc_callsim::Shape {
+            loss_percent: 5.0,
+            ..dc_callsim::Shape::default()
+        },
+    );
+    wait(
+        "a repairs holes on the announced RTX SSRC",
+        Duration::from_secs(15),
+        || received().repaired >= 3,
+    );
+
+    let moved = sim.stream_move_rtx("b");
+    assert!(moved.contains("moved"), "{moved}");
+    // Retransmissions already on their way when the op 12 lands may arrive first; give it a second.
+    std::thread::sleep(Duration::from_secs(1));
+    let settled = received();
+    wait(
+        "a repairs holes on the moved RTX SSRC",
+        Duration::from_secs(15),
+        || received().repaired >= settled.repaired + 3,
+    );
+    let after = received();
+    assert_eq!(
+        after.rtx_unknown_ssrc,
+        settled.rtx_unknown_ssrc,
+        "retransmissions on the moved SSRC are bound: {after:?}\n{}",
+        sim.log().join("\n")
+    );
+    assert!(after.rtx_received > settled.rtx_received, "{after:?}");
+    let moved = sim
+        .conn_report("b", true)
+        .expect("b's stream connection")
+        .rtx_moved;
+    assert!(
+        moved > 0,
+        "the server forwarded retransmissions on the moved SSRC"
+    );
+
+    sim.peer_leave("a");
+    sim.peer_leave("b");
+    wait("every connection closes", Duration::from_secs(10), || {
+        sim.connections() == 0
+    });
+}

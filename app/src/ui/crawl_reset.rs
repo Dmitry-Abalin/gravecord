@@ -21,6 +21,10 @@ impl Root {
                 self.close_layer(layer, cx);
             }
         }
+        // The activity popout ignores a close request when it showed under the pointer.
+        if self.close_inventory_popout() {
+            closed.push("InventoryPopout".to_owned());
+        }
         self.polls.close_modals();
         macro_rules! drop_all {
             ($($field:ident),* $(,)?) => {$(

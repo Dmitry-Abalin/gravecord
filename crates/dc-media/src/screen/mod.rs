@@ -21,6 +21,8 @@ mod capture;
 #[path = "capture_linux.rs"]
 mod capture;
 #[cfg(windows)]
+mod duplication;
+#[cfg(windows)]
 mod enumerate;
 #[cfg(target_os = "linux")]
 #[path = "enumerate_linux.rs"]

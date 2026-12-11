@@ -888,6 +888,7 @@ impl Root {
             .images
             .get(&avatar_source(&open.message.author).0)
             .cloned();
+        let author_guild = self.guild_of_channel(open.message.channel_id);
         let panel = midnight("--background-surface-highest");
         let zoomed = open.zoomed;
         let (offset_x, offset_y) = (open.offset.x, open.offset.y);
@@ -937,8 +938,14 @@ impl Root {
                             .text_size(px(16.))
                             .line_height(px(22.))
                             .font_weight(FontWeight(500.))
-                            .text_color(midnight("--text-strong"))
-                            .child(open.message.author.display_name().to_owned()),
+                            // `eu.A` of module 2323 (module 943220, over the username of module 315934) is the
+                            // message's own author name: the member's name in the server, in their role colour.
+                            .text_color(self.guild_author_color_for(
+                                author_guild,
+                                open.message.author.id,
+                                "--text-strong",
+                            ))
+                            .child(self.guild_display_name_in(author_guild, &open.message.author)),
                     )
                     .child(
                         div()

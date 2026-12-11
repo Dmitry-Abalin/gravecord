@@ -40,7 +40,7 @@ impl Root {
             .unwrap_or_else(|| dc_state::read_state::snowflake_at(now_ms()))
     }
 
-    fn send_channel_ack(&mut self, channel: Id, message: Id) {
+    pub(super) fn send_channel_ack(&mut self, channel: Id, message: Id) {
         self.stores.read_states.ack_local(channel, message, false);
         super::plugin_hooks::unread_count_badge::on_local_ack(channel, message);
         self.data_revision += 1;
@@ -51,6 +51,71 @@ impl Root {
             mention_count: 0,
             last_viewed: days_since_epoch(now_ms()),
         });
+        // Module 218461 `ack`: a forum post read with every other post opened or older than the forum's ack
+        // (`ACK_FORUM_CHANNEL_NO_UNREAD_POSTS`) reads the forum at its newest post too.
+        if let Some(forum) = self.stores.forum_to_ack_after(channel)
+            && self.has_unread_or_mentions(forum)
+        {
+            let latest = self.ack_target_id(forum);
+            self.send_channel_ack(forum, latest);
+        }
+    }
+
+    /// Module 435470 `V3`: the forum's list on screen acks the forum at the current moment (334738 `hS`) once after
+    /// each channel selection, and again when one of its posts becomes unread past the forum's ack.
+    pub(super) fn ack_shown_forum(&mut self, forum: Id) {
+        let Some(guild) = self.guild else {
+            return;
+        };
+        let wanted = self.forum_can_ack(forum)
+            || self
+                .stores
+                .forum_unread_post_count(guild, forum, chrono::Utc::now())
+                > 0;
+        if !self.forum_ack_turned_on(forum, wanted) {
+            return;
+        }
+        self.forum_acked(forum);
+        self.send_channel_ack(forum, dc_state::read_state::snowflake_at(now_ms()));
+    }
+
+    /// The count module 616740 `sg` shows beside a forum's row, with its colour: "N New" (`GkAbqY`, `text-brand`)
+    /// for posts by others not seen yet when the row is not muted and its unreads count every message, else the
+    /// forum's unread posts (`text-muted`). `None` for any other channel, or when both are zero.
+    pub(super) fn forum_row_count(
+        &self,
+        channel: &dc_state::Channel,
+        muted: bool,
+    ) -> Option<(String, &'static str)> {
+        let guild = self.guild?;
+        if muted || !channel.is_forum() {
+            return None;
+        }
+        let text =
+            |count: u64| super::channel_browser::customize::number_badge_text(count as usize);
+        if self.stores.channel_counts_all_unreads(guild, channel.id) {
+            let new = self
+                .stores
+                .new_thread_count(guild, channel.id, self.channel, now_ms());
+            if new > 0 {
+                let label =
+                    dc_intl::format("GkAbqY", &[("count", dc_intl::Arg::Str(text(new).into()))]);
+                return Some((dc_intl::uppercase(&label), "--text-brand"));
+            }
+        }
+        let unread = self
+            .stores
+            .forum_unread_post_count(guild, channel.id, chrono::Utc::now());
+        (unread > 0).then(|| (text(unread), "--text-muted"))
+    }
+
+    /// `CHANNEL_SELECT` keeps the selected channel's ack (`ackMessageIdAtChannelSelect`, module 218461).
+    pub(super) fn note_channel_selected(&mut self, guild: Id, channel: Id) {
+        let joined = self
+            .stores
+            .guild(guild)
+            .map_or(0, dc_state::Guild::joined_snowflake);
+        self.stores.read_states.channel_selected(channel, joined);
     }
 
     /// Acks the newest message of the open channel, unless Mark Unread holds it, and keeps where the unread
@@ -64,8 +129,12 @@ impl Root {
         };
         self.notification_runtime.clear(channel);
         self.view_new_channel(channel);
+        // `shouldAutomaticallyAck` (module 218461 `eM`): a forum post this account never opened is acked when shown,
+        // read or not, so it stops counting as new.
+        let unopened_post = self.stores.is_forum_post(channel)
+            && !self.stores.read_states.has_opened(channel);
         // A window that stops short of the newest message is not the end of the channel: nothing is read there.
-        if self.window_detached() || !self.has_unread_or_mentions(channel) {
+        if self.window_detached() || !(self.has_unread_or_mentions(channel) || unopened_post) {
             return;
         }
         let state = self.stores.read_states.states.get(&channel).copied();

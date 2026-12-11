@@ -280,6 +280,8 @@ impl Pending {
             path: self.path,
             name,
             description: self.description,
+            is_clip: false,
+            clip: None,
         }
     }
 }
@@ -540,8 +542,8 @@ impl Root {
                         {
                             let _ = apply(stored);
                         }
-                        if let Some(side) = root.thread_side.as_mut() {
-                            updated |= apply(&mut side.pending_files);
+                        for side in root.side_views_mut() {
+                            updated |= apply(&mut side.draft.pending_files);
                         }
                         if updated {
                             cx.notify();

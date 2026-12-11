@@ -1,8 +1,8 @@
 //! The Friends page: the tab bar (Online, All, Pending while requests wait, Add Friend), the people column with its
 //! search, and Add Friend's form. Measured in `design/dom/friends/*-darker-cozy.json` and `home/friends-darker-cozy`.
-//! Requests: `POST /users/@me/relationships {username, discriminator, note}` (module 49229), accept with
-//! `PUT /users/@me/relationships/{id}`, ignore, cancel and remove with `DELETE` on the same route; a DM opens with
-//! `POST /users/@me/channels {recipients}` when none exists.
+//! Requests: `POST /users/@me/relationships {username, discriminator, note}` (module 49229, `relationship_write.rs`),
+//! accept with `PUT /users/@me/relationships/{id}`, ignore, cancel and remove with `DELETE` on the same route; a DM
+//! opens with `POST /users/@me/channels {recipients}` when none exists.
 
 use super::motion::{self, Transitions as _};
 use super::tooltip::{Side, Tip};
@@ -98,47 +98,6 @@ pub(crate) enum FriendRequestError {
     TooManyBlocked,
     TooManyPending,
     InvalidNote,
-}
-
-/// Maps `/users/@me/relationships` failures to official Discord error strings (modules 395422 & 237309).
-fn friend_request_error(
-    code: Option<u64>,
-    note_error: bool,
-    username: String,
-) -> FriendRequestError {
-    if note_error {
-        return FriendRequestError::InvalidNote;
-    }
-    match code {
-        Some(80000) => FriendRequestError::IncomingDisabled(username),
-        Some(30002) => FriendRequestError::TooManyFriends,
-        Some(80007) => FriendRequestError::AlreadyFriends,
-        Some(40068 | 340007) => FriendRequestError::LimitedAccess,
-        Some(30059) => FriendRequestError::TooManyBlocked,
-        Some(30078) => FriendRequestError::TooManyPending,
-        _ => FriendRequestError::Generic,
-    }
-}
-
-/// Normalizes an Add Friend target (`@handle` -> `handle` unless legacy `#1234` tag) and note (237309.js).
-fn normalize_friend_request(raw: &str, note: &str) -> (String, Option<u64>, String) {
-    let trimmed = raw.trim();
-    let cleaned = if !trimmed.contains('#') {
-        trimmed.strip_prefix('@').unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
-    let (name, discriminator) = match cleaned.split_once('#') {
-        Some((name, tag)) => (name.to_owned(), tag.parse::<u64>().ok()),
-        None => (cleaned.to_owned(), None),
-    };
-    let clean_note: String = note
-        .replace('\n', " ")
-        .trim()
-        .chars()
-        .take(NOTE_LIMIT)
-        .collect();
-    (name, discriminator, clean_note)
 }
 
 /// Add Friend's two fields and what the last request answered.
@@ -290,6 +249,8 @@ impl Root {
         field
     }
 
+    /// Send Friend Request (module 596339 with module 237309): a tag or note refused before sending shows its
+    /// reason at once; otherwise the request goes with the page's location.
     pub(super) fn send_friend_request(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.add_friend.as_ref() else {
             return;
@@ -299,24 +260,21 @@ impl Root {
             return;
         }
         let raw_note = form.note.read(cx).text().to_owned();
-        let (name, discriminator, note) = normalize_friend_request(&raw, &raw_note);
-        if name.is_empty() {
-            return;
+        match super::relationship_write::add_friend_request(&raw, &raw_note) {
+            Ok(prepared) => self.send_relationship_write(
+                format!("{FRIEND_REQUEST_KEY}{}", prepared.tag),
+                super::relationship_write::PendingWrite {
+                    method: reqwest::Method::POST,
+                    route: "/users/@me/relationships".to_owned(),
+                    body: prepared.body,
+                    location: super::relationship_write::location::ADD_FRIEND,
+                    user: None,
+                    previous: None,
+                    tag: Some(prepared.tag),
+                },
+            ),
+            Err(reason) => self.friend_request_failed(reason),
         }
-        let shown = match discriminator {
-            Some(tag) => format!("{name}#{tag:04}"),
-            None => name.clone(),
-        };
-        let mut body = json!({"username": name, "discriminator": discriminator});
-        if !note.is_empty() {
-            body["note"] = json!(note);
-        }
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{FRIEND_REQUEST_KEY}{shown}")),
-            method: reqwest::Method::POST,
-            route: "/users/@me/relationships".to_owned(),
-            body: Some(body),
-        });
         cx.notify();
     }
 
@@ -328,22 +286,6 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> bool {
         let ok = report["ok"].as_bool().unwrap_or(false);
-        if let Some(username) = key.strip_prefix(FRIEND_REQUEST_KEY) {
-            tracing::debug!(
-                "friend request answered {}: {}",
-                report["status"],
-                report["body"]["code"]
-            );
-            let outcome = if ok {
-                Ok(username.to_owned())
-            } else {
-                let note_error = !report["body"]["note"].is_null();
-                let code = report["body"]["code"].as_u64();
-                Err(friend_request_error(code, note_error, username.to_owned()))
-            };
-            self.friend_request_answered(outcome, cx);
-            return true;
-        }
         if key == OPEN_DM_KEY {
             if ok {
                 self.stores.add_private_channel(&report["body"]);
@@ -377,6 +319,13 @@ impl Root {
             return true;
         }
         false
+    }
+
+    /// Add Friend's reason for a refused request, under its field.
+    pub(super) fn friend_request_failed(&mut self, reason: FriendRequestError) {
+        if let Some(form) = self.add_friend.as_mut() {
+            form.result = Some(Err(reason));
+        }
     }
 
     /// The answer to a friend request from the network side.
@@ -420,52 +369,26 @@ impl Root {
         cx.notify();
     }
 
-    /// `addRelationship` / `blockUser` / `removeRelationship` of module 49229: `PUT /users/@me/relationships/{id}`
-    /// with `{}` (a friend request, or accepting one) or `{type: 2}` (block), `DELETE` for `None`. The store
-    /// changes at once; the gateway's RELATIONSHIP events confirm it.
-    pub(super) fn set_relationship(&mut self, user: Id, kind: Option<u64>, cx: &mut Context<Self>) {
-        // Accepting an incoming request goes through `maybeConfirmFriendRequestAccept` (module 393426).
-        if matches!(kind, Some(kind) if kind != 2)
-            && self.stores.relationships.get(&user) == Some(&RELATIONSHIP_INCOMING)
-        {
-            self.accept_friend_request(user, cx);
-            return;
-        }
-        let body = match kind {
-            Some(2) => Some(json!({"type": 2})),
-            Some(_) => Some(json!({})),
-            None => None,
-        };
+    /// `blockUser` / `removeRelationship` of module 49229: `PUT /users/@me/relationships/{id}` with `{type: 2}` to
+    /// block, `DELETE` otherwise (a friend request is `add_friend`). The store changes at once; the gateway's
+    /// RELATIONSHIP events confirm it.
+    pub(super) fn set_relationship(&mut self, user: Id, block: bool, cx: &mut Context<Self>) {
         let _ = self.requests.send(Request::Rest {
             key: None,
-            method: if kind.is_some() {
+            method: if block {
                 reqwest::Method::PUT
             } else {
                 reqwest::Method::DELETE
             },
             route: format!("/users/@me/relationships/{user}"),
-            body,
+            body: block.then(|| json!({"type": 2})),
         });
-        // Not in the pinned client: RelationshipNotifier keeps quiet about a removal of your own.
-        if kind.is_none() {
+        if block {
+            self.stores.relationships.insert(user, 2);
+        } else {
+            // Not in the pinned client: RelationshipNotifier keeps quiet about a removal of your own.
             super::plugin_hooks::relationship_removed_by_you(Some(user), None, None);
-        }
-        match kind {
-            Some(2) => {
-                self.stores.relationships.insert(user, 2);
-            }
-            // Accepting makes a friend; otherwise the request waits.
-            Some(_) => {
-                let next = if self.stores.relationships.get(&user) == Some(&RELATIONSHIP_INCOMING) {
-                    RELATIONSHIP_FRIEND
-                } else {
-                    RELATIONSHIP_OUTGOING
-                };
-                self.stores.relationships.insert(user, next);
-            }
-            None => {
-                self.stores.relationships.remove(&user);
-            }
+            self.stores.relationships.remove(&user);
         }
         self.stores.clear_relationship_request_flags(user);
         self.rebuild_rows();
@@ -473,26 +396,16 @@ impl Root {
     }
 
     /// Ignore, cancel and remove are `DELETE` on the relationship (accept is `accept_friend_request`).
-    fn relationship_action(&mut self, user: Id, accept: bool) {
+    fn remove_relationship(&mut self, user: Id) {
         let _ = self.requests.send(Request::Rest {
             key: None,
-            method: if accept {
-                reqwest::Method::PUT
-            } else {
-                reqwest::Method::DELETE
-            },
+            method: reqwest::Method::DELETE,
             route: format!("/users/@me/relationships/{user}"),
-            body: accept.then(|| json!({})),
+            body: None,
         });
         // Not in the pinned client: RelationshipNotifier keeps quiet about a removal of your own.
-        if !accept {
-            super::plugin_hooks::relationship_removed_by_you(Some(user), None, None);
-        }
-        if accept {
-            self.stores.relationships.insert(user, RELATIONSHIP_FRIEND);
-        } else {
-            self.stores.relationships.remove(&user);
-        }
+        super::plugin_hooks::relationship_removed_by_you(Some(user), None, None);
+        self.stores.relationships.remove(&user);
         self.stores.clear_relationship_request_flags(user);
     }
 
@@ -644,7 +557,7 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.accept_friend_request(id, cx);
+                    this.accept_friend_request(id, super::relationship_write::location::FRIENDS, cx);
                 }))
                 .into_any_element(),
                 action(
@@ -654,7 +567,7 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.relationship_action(id, false);
+                    this.remove_relationship(id);
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -667,7 +580,7 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.relationship_action(id, false);
+                    this.remove_relationship(id);
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -1303,6 +1216,34 @@ impl Root {
             .into_any_element()
     }
 
+    /// The part of a people list of `count` rows to build, or `None` to build all of it. Only the sections whose rows
+    /// are all alike are windowed: Pending puts a title between its rows.
+    fn near_people(&self, count: usize) -> Option<NearPeople> {
+        if self.friends_tab == FriendsTab::Pending || count <= PEOPLE_BUILT_UNMEASURED {
+            return None;
+        }
+        let scroll = people_scroll();
+        let viewport = scroll.bounds().size.height;
+        // The first row is always built, so its height is the one every row had in the last layout.
+        let row = scroll
+            .bounds_for_item(0)
+            .map(|bounds| bounds.size.height)
+            .filter(|row| *row > px(0.) && viewport > px(1.));
+        Some(match row {
+            Some(row) => NearPeople {
+                rows: near_people_rows(count, row, -scroll.offset().y, viewport),
+                row,
+                settled: true,
+            },
+            // Never laid out: the first rows now, the rest once their height is known.
+            None => NearPeople {
+                rows: 0..PEOPLE_BUILT_UNMEASURED,
+                row: px(0.),
+                settled: false,
+            },
+        })
+    }
+
     pub(super) fn friends_people(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.friends_tab == FriendsTab::Add {
             return self.add_friend_form(cx);
@@ -1353,6 +1294,7 @@ impl Root {
             }
         }
         let no_results = searching && people.is_empty();
+        let near = self.near_people(people.len());
         div()
             .flex()
             .flex_col()
@@ -1453,10 +1395,7 @@ impl Root {
                             .child(label),
                     )
                     .child({
-                        thread_local! {
-                            static SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
-                        }
-                        let scroll = SCROLL.with(Clone::clone);
+                        let scroll = people_scroll();
                         div()
                             .relative()
                             .flex_1()
@@ -1480,6 +1419,12 @@ impl Root {
                                                 == FriendsTab::Pending
                                                 && received > 0
                                                 && index == received;
+                                            if let Some(near) = &near
+                                                && index != 0
+                                                && !near.rows.contains(&index)
+                                            {
+                                                return far_person_row(near.row, near.settled);
+                                            }
                                             div()
                                                 .flex_none()
                                                 .when(sent_title, |rows| {
@@ -1499,6 +1444,7 @@ impl Root {
                                                     )
                                                 })
                                                 .child(self.person_row(user, *kind, index == 0, cx))
+                                                .into_any_element()
                                         },
                                     )),
                             )
@@ -1664,7 +1610,7 @@ impl Root {
                     super::modal::Tone::Critical,
                     move |this, _, _| {
                         this.confirm_remove_friend = None;
-                        this.relationship_action(user, false);
+                        this.remove_relationship(user);
                     },
                 ),
             ],
@@ -1679,6 +1625,61 @@ impl Root {
 pub(super) enum RemoveFriend {
     Menu(Id),
     Friends(Id),
+}
+
+/// The rows of a people list built before any of them has been measured.
+const PEOPLE_BUILT_UNMEASURED: usize = 64;
+
+thread_local! {
+    static PEOPLE_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+}
+
+/// The scroll handle of the people list.
+fn people_scroll() -> gpui::ScrollHandle {
+    PEOPLE_SCROLL.with(Clone::clone)
+}
+
+/// The rows of a people list that are built; the others are drawn as empty boxes `row` tall, so the list keeps its
+/// height and scroll position.
+struct NearPeople {
+    rows: std::ops::Range<usize>,
+    row: gpui::Pixels,
+    /// False until the rows have been measured once.
+    settled: bool,
+}
+
+/// The rows of a list of `count` rows, each `row` tall, within a viewport of the visible part, which starts `top`
+/// into the list and is `height` tall.
+fn near_people_rows(
+    count: usize,
+    row: gpui::Pixels,
+    top: gpui::Pixels,
+    height: gpui::Pixels,
+) -> std::ops::Range<usize> {
+    let row = f32::from(row);
+    let (top, height) = (f32::from(top).max(0.), f32::from(height));
+    let first = (((top - height) / row).floor().max(0.) as usize).min(count);
+    let last = (((top + height + height) / row).ceil().max(0.) as usize).min(count);
+    first..last
+}
+
+/// An empty stand-in for a row of the people list far from view. Should it come into view before the list is drawn
+/// again (a jump that moves the list without drawing it), or stand for a row not measured yet, it asks for the list
+/// to be drawn again at once.
+fn far_person_row(height: gpui::Pixels, settled: bool) -> AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let viewport = people_scroll().bounds();
+            if !settled || (bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()) {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .flex_none()
+    .w_full()
+    .h(height)
+    .into_any_element()
 }
 
 fn pending_people_rows(
@@ -1831,8 +1832,24 @@ mod section_tests {
 
 #[cfg(test)]
 mod pending_tests {
-    use super::{RELATIONSHIP_INCOMING, RELATIONSHIP_OUTGOING, pending_section_counts};
+    use super::{
+        RELATIONSHIP_INCOMING, RELATIONSHIP_OUTGOING, near_people_rows, pending_section_counts,
+    };
     use dc_state::User;
+    use gpui::px;
+
+    #[test]
+    fn only_people_rows_within_a_viewport_of_view_are_built() {
+        // 328 rows of 62px in a 620px viewport scrolled to row 100 (6200..6820): rows touching 5580..7440 are built.
+        let near = near_people_rows(328, px(62.), px(6200.), px(620.));
+        assert_eq!(near, 90..120);
+        // At the top nothing lies above; at the end nothing lies below.
+        assert_eq!(near_people_rows(328, px(62.), px(0.), px(620.)), 0..20);
+        let end = px(328. * 62. - 620.);
+        assert_eq!(near_people_rows(328, px(62.), end, px(620.)), 308..328);
+        // A list shorter than the window is built whole, and an offset past the top counts as the top.
+        assert_eq!(near_people_rows(5, px(62.), px(-40.), px(620.)), 0..5);
+    }
 
     #[test]
     fn pending_splits_into_received_and_sent() {
@@ -1851,50 +1868,17 @@ mod pending_tests {
     }
 
     #[test]
-    fn add_friend_strips_at_prefix_and_maps_api_error_codes() {
-        assert_eq!(
-            super::normalize_friend_request("  @alice  ", "hello\nworld"),
-            ("alice".to_owned(), None, "hello world".to_owned())
-        );
-        assert_eq!(
-            super::normalize_friend_request("bob#0123", ""),
-            ("bob".to_owned(), Some(123), String::new())
-        );
-        assert_eq!(
-            super::friend_request_error(Some(80000), false, "alice".to_owned()),
-            super::FriendRequestError::IncomingDisabled("alice".to_owned())
-        );
-        assert_eq!(
-            super::friend_request_error(Some(30002), false, "alice".to_owned()),
-            super::FriendRequestError::TooManyFriends
-        );
-        assert_eq!(
-            super::friend_request_error(Some(80007), false, "alice".to_owned()),
-            super::FriendRequestError::AlreadyFriends
-        );
-        assert_eq!(
-            super::friend_request_error(Some(40068), false, "alice".to_owned()),
-            super::FriendRequestError::LimitedAccess
-        );
-        assert_eq!(
-            super::friend_request_error(Some(340007), false, "alice".to_owned()),
-            super::FriendRequestError::LimitedAccess
-        );
-        assert_eq!(
-            super::friend_request_error(Some(30059), false, "alice".to_owned()),
-            super::FriendRequestError::TooManyBlocked
-        );
-        assert_eq!(
-            super::friend_request_error(Some(30078), false, "alice".to_owned()),
-            super::FriendRequestError::TooManyPending
-        );
-        assert_eq!(
-            super::friend_request_error(None, true, "alice".to_owned()),
-            super::FriendRequestError::InvalidNote
-        );
-        assert_eq!(
-            super::friend_request_error(Some(80004), false, "alice".to_owned()),
-            super::FriendRequestError::Generic
-        );
+    fn add_friend_maps_api_error_codes() {
+        use super::super::relationship_write::reason;
+        use super::FriendRequestError as E;
+        assert_eq!(reason(Some(80000), "alice"), E::IncomingDisabled("alice".to_owned()));
+        assert_eq!(reason(Some(30002), "alice"), E::TooManyFriends);
+        assert_eq!(reason(Some(80007), "alice"), E::AlreadyFriends);
+        assert_eq!(reason(Some(40068), "alice"), E::LimitedAccess);
+        assert_eq!(reason(Some(340007), "alice"), E::LimitedAccess);
+        assert_eq!(reason(Some(30059), "alice"), E::TooManyBlocked);
+        assert_eq!(reason(Some(30078), "alice"), E::TooManyPending);
+        assert_eq!(reason(Some(80004), "alice"), E::Generic);
+        assert_eq!(reason(None, "alice"), E::Generic);
     }
 }

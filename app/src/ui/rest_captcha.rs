@@ -28,6 +28,10 @@ pub(super) enum CaptchaContext {
     BoostPurchase,
     GiftRedeem,
     GameGiftRedeem,
+    /// A friend request or an accept, by its request key (`relationship_write.rs`).
+    Relationship {
+        key: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -182,7 +186,7 @@ fn host_watch(elapsed: Duration, script: bool, rendered: bool, reloaded: bool) -
 }
 
 /// The same request again, with the solved token and the challenge's rqtoken and session id.
-fn retry_request(
+pub(super) fn retry_request(
     challenge: CaptchaChallenge,
     pending: PendingRestRequest,
     token: String,
@@ -726,6 +730,7 @@ impl Root {
                     modal.busy = false;
                 }
             }
+            CaptchaContext::Relationship { key } => self.relationship_write_cancelled(key),
         }
         true
     }

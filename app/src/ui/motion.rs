@@ -2086,6 +2086,9 @@ pub fn driver() -> AnyElement {
             |_, _, _| (),
             |_, _, window, cx| {
                 ghosts_step(window);
+                if crate::latency::enabled() {
+                    latency_frame_end(window, cx);
+                }
                 let root = window.current_view();
                 let wake = with(|motion| {
                     let wake = root_wake(
@@ -2119,6 +2122,28 @@ pub fn driver() -> AnyElement {
     .into_any_element()
 }
 
+/// The latency spans' end of a main window frame (this canvas paints last), and the input that will ask for the
+/// next one: listeners last only for the frame they were registered in, so each frame registers them again.
+fn latency_frame_end(window: &mut gpui::Window, cx: &mut gpui::App) {
+    crate::latency::frame_end(
+        window.window_handle().window_id().as_u64(),
+        window.refresh_interval(cx),
+        window.is_window_active(),
+        cx.power_mode() == gpui::PowerMode::LowPower,
+    );
+    use crate::latency::Trigger;
+    fn input(phase: gpui::DispatchPhase, kind: Trigger) {
+        if phase == gpui::DispatchPhase::Capture {
+            crate::latency::trigger(kind);
+        }
+    }
+    window.on_mouse_event(|_: &gpui::MouseDownEvent, phase, _, _| input(phase, Trigger::Input));
+    window.on_mouse_event(|_: &gpui::MouseUpEvent, phase, _, _| input(phase, Trigger::Input));
+    window.on_mouse_event(|_: &gpui::MouseMoveEvent, phase, _, _| input(phase, Trigger::Hover));
+    window.on_mouse_event(|_: &gpui::ScrollEvent, phase, _, _| input(phase, Trigger::Input));
+    window.on_key_event(|_: &gpui::KeyDownEvent, phase, _, _| input(phase, Trigger::Input));
+}
+
 /// Runs `wake` on the next tick of the shared frame clock (the grid of `gif_tiles::shared_epoch` at the refresh
 /// interval of the window's display, 60 a second when the display does not say): a moving thing is drawn no more
 /// often than the display shows frames, however fast the platform hands out frame callbacks, and every animation of
@@ -2136,6 +2161,7 @@ fn paced(
     window
         .spawn(cx, async move |cx| {
             cx.background_executor().timer(wait).await;
+            crate::latency::trigger(crate::latency::Trigger::Timer);
             let _ = cx.update(|_, cx| wake(cx));
         })
         .detach();

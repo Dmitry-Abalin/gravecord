@@ -9,7 +9,8 @@
 //!
 //! The media socket answers IP discovery and forwards every participant's RTP to the others in its room, re-sealed with
 //! each receiver's key and numbered on each receiver's own transport-wide sequence, video only to those whose op 15
-//! asks for video. It keeps the SSRCs it assigned in READY (they are unique per server, so nothing needs rewriting).
+//! asks for video. It keeps the SSRCs it assigned in READY (they are unique per server, so nothing needs rewriting),
+//! except retransmissions a scenario moved to a new SSRC with an op 12 (`VoiceServer::move_rtx`).
 //! Keyframe requests and NACKs from a receiver are relayed to the sender of the source they name; sender reports go to
 //! the receivers. What the server itself tells a sender is selectable, because Discord's choice is not known from the
 //! client: transport-wide feedback (every 100 ms, built by the receiving end `dc-voice` runs), receiver reports (every
@@ -117,6 +118,8 @@ pub struct ConnReport {
     pub receiver_reports_to: u64,
     pub rembs_to: u64,
     pub last_remb_bps: u64,
+    /// Retransmissions of its own the server forwarded on the SSRC `VoiceServer::move_rtx` moved them to.
+    pub rtx_moved: u64,
     /// Datagrams of its uplink and downlink: sent into the path, lost, dropped at the queue.
     pub up: (u64, u64, u64),
     pub down: (u64, u64, u64),
@@ -133,6 +136,9 @@ struct Conn {
     audio_ssrc: u32,
     video_ssrc: u32,
     rtx_ssrc: u32,
+    /// The SSRC the room hears this connection's retransmissions on, when it is not `rtx_ssrc`
+    /// ([`VoiceServer::move_rtx`]).
+    rtx_alias: Option<u32>,
     key: [u8; 32],
     crypto: Option<Crypto>,
     addr: Option<SocketAddr>,
@@ -493,6 +499,38 @@ impl VoiceServer {
         ids.len()
     }
 
+    /// From now on the room hears the retransmissions of `label`'s video on a new SSRC: the server rewrites them
+    /// as it forwards, and announces the move with an op 12 that keeps the video SSRC and the codec. Returns the new
+    /// SSRC, or `None` when `label` sends no video.
+    pub fn move_rtx(&self, label: &str) -> Option<u32> {
+        let mut state = self.shared.lock();
+        let conn_id = state
+            .conns
+            .iter()
+            .find(|(_, conn)| conn.label == label && conn.video.is_some())
+            .map(|(id, _)| *id)?;
+        let alias = state.next_ssrc;
+        state.next_ssrc = state.next_ssrc.wrapping_add(3);
+        let (user, before, announced) = {
+            let conn = state.conns.get_mut(&conn_id)?;
+            conn.rtx_alias = Some(alias);
+            (conn.user, conn.rtx_ssrc, conn.video.clone()?)
+        };
+        let mut forwarded = moved_rtx(&announced, before, Some(alias));
+        forwarded["user_id"] = json!(user.to_string());
+        for other in state.room_of(conn_id) {
+            if other != conn_id
+                && let Some(conn) = state.conns.get_mut(&other)
+            {
+                conn.send(12, forwarded.clone());
+            }
+        }
+        state.note(format!(
+            "{label}: retransmissions moved from {before} to {alias}"
+        ));
+        Some(alias)
+    }
+
     /// Every connection that is up, by label.
     pub fn reports(&self) -> Vec<ConnReport> {
         let state = self.shared.lock();
@@ -682,6 +720,7 @@ fn text_op(
                 audio_ssrc: ssrc,
                 video_ssrc: ssrc + 1,
                 rtx_ssrc: ssrc + 2,
+                rtx_alias: None,
                 key: rand::random(),
                 crypto: None,
                 addr: None,
@@ -779,7 +818,13 @@ fn text_op(
                 .iter()
                 .filter_map(|other| state.conns.get(other))
                 .filter(|other| other.described)
-                .map(|other| (other.user, other.audio_ssrc, other.video.clone()))
+                .map(|other| {
+                    let video = other
+                        .video
+                        .as_ref()
+                        .map(|video| moved_rtx(video, other.rtx_ssrc, other.rtx_alias));
+                    (other.user, other.audio_ssrc, video)
+                })
                 .collect();
             if let Some(conn) = state.conns.get_mut(&conn_id) {
                 if !other_users.is_empty() {
@@ -871,16 +916,16 @@ fn text_op(
         12 => {
             let conn_id = (*id)?;
             let video_ssrc = d["video_ssrc"].as_u64().unwrap_or(0);
-            let (user, label) = {
+            let (user, label, rtx, alias) = {
                 let conn = state.conns.get_mut(&conn_id)?;
                 conn.video = (video_ssrc != 0).then(|| d.clone());
-                (conn.user, conn.label.clone())
+                (conn.user, conn.label.clone(), conn.rtx_ssrc, conn.rtx_alias)
             };
             state.note(format!(
                 "{label}: video {}",
                 if video_ssrc != 0 { "announced" } else { "off" }
             ));
-            let mut forwarded = d;
+            let mut forwarded = moved_rtx(&d, rtx, alias);
             forwarded["user_id"] = json!(user.to_string());
             for other in state.room_of(conn_id) {
                 if other != conn_id
@@ -930,6 +975,25 @@ fn text_op(
             None
         }
     }
+}
+
+/// A sender's op 12 with its retransmission SSRC `from` replaced by `alias`, at the top and in its streams.
+fn moved_rtx(video: &Value, from: u32, alias: Option<u32>) -> Value {
+    let mut d = video.clone();
+    let Some(alias) = alias else {
+        return d;
+    };
+    if d["rtx_ssrc"].as_u64() == Some(u64::from(from)) {
+        d["rtx_ssrc"] = json!(alias);
+    }
+    if let Some(streams) = d["streams"].as_array_mut() {
+        for stream in streams {
+            if stream["rtx_ssrc"].as_u64() == Some(u64::from(from)) {
+                stream["rtx_ssrc"] = json!(alias);
+            }
+        }
+    }
+    d
 }
 
 /// Op 12 as the room hears it: a participant's audio SSRC and, while it sends one, its video source.
@@ -1109,7 +1173,7 @@ fn media(shared: &Shared, from: SocketAddr, bytes: &[u8]) {
             sender.twcc.receive(opened.ssrc, sequence, now);
         }
         let clock = if video { 90_000 } else { 48_000 };
-        if opened.payload_type != wire::H264_RTX {
+        if !wire::is_rtx(opened.payload_type) {
             sender
                 .sources
                 .entry(opened.ssrc)
@@ -1123,7 +1187,22 @@ fn media(shared: &Shared, from: SocketAddr, bytes: &[u8]) {
         };
         Series::add(series, bytes.len());
     }
-    forward(shared, &mut state, sender_id, &opened, video);
+    let alias = state
+        .conns
+        .get(&sender_id)
+        .and_then(|conn| conn.rtx_alias.filter(|_| opened.ssrc == conn.rtx_ssrc));
+    match alias {
+        Some(alias) if opened.header.len() >= 12 => {
+            if let Some(sender) = state.conns.get_mut(&sender_id) {
+                sender.report.rtx_moved += 1;
+            }
+            let mut moved = opened;
+            moved.header[8..12].copy_from_slice(&alias.to_be_bytes());
+            moved.ssrc = alias;
+            forward(shared, &mut state, sender_id, &moved, video);
+        }
+        _ => forward(shared, &mut state, sender_id, &opened, video),
+    }
 }
 
 fn forward(shared: &Shared, state: &mut State, sender_id: u64, opened: &Opened, video: bool) {

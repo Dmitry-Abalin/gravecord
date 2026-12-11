@@ -37,9 +37,12 @@ pub(super) struct Forum {
     retry_at: Option<Instant>,
     scroll: ScrollHandle,
     new_post: Option<NewPost>,
-    /// The forum's ack when it was first shown: `ackMessageIdAtChannelSelect` (module 218461), the line past which
-    /// a post counts as new.
-    ack_at_select: Id,
+    /// `ForumActivePostStore.getCanAckThreads` (module 207777): set when a channel is selected, cleared once the
+    /// list acks the forum.
+    can_ack: bool,
+    /// Whether the list wanted to ack the forum when it was last drawn: the ack goes out only when this turns true,
+    /// as module 435470 `V3`'s effect runs when its condition changes.
+    ack_wanted: bool,
 }
 
 struct NewPost {
@@ -296,12 +299,6 @@ fn unread_count_text(count: Option<u64>, messages: u64) -> String {
         }
         _ => "1+".to_owned(),
     }
-}
-
-/// `isNewForumThread` (module 218461): the post was never acked, is past the forum's ack at selection, and was
-/// created after the account joined the server. No ack at selection, or an unknown join, means nothing is new.
-fn is_new_post(post: Id, acked: Id, ack_at_select: Id, joined: Id) -> bool {
-    acked == 0 && ack_at_select != 0 && post > ack_at_select && joined != 0 && post > joined
 }
 
 /// The width a label takes at a size and weight, as the text system shapes it.
@@ -671,7 +668,6 @@ impl Root {
 
     fn ensure_forum(&mut self, channel: &Channel, cx: &mut Context<Self>) {
         let id = channel.id;
-        let ack_at_select = self.stores.read_states.acked(id, 0);
         // `forum-fixture-empty` shows "Search or create a post..." to a member who may post, `pt-forum-bugs` plain
         // "Search" to one who may not.
         let can_post = !self.screening_pending()
@@ -755,7 +751,8 @@ impl Root {
                 retry_at: None,
                 scroll: ScrollHandle::new(),
                 new_post: None,
-                ack_at_select,
+                can_ack: true,
+                ack_wanted: false,
             });
             self.load_forum_page(id);
         }
@@ -821,6 +818,30 @@ impl Root {
             view.failed = false;
             view.retry_at = None;
         }
+        // `CHANNEL_SELECT` refreshes the list's posts, which lets it ack the forum again.
+        for view in self.forums.values_mut() {
+            view.can_ack = true;
+            view.ack_wanted = false;
+        }
+    }
+
+    pub(super) fn forum_can_ack(&self, forum: Id) -> bool {
+        self.forums.get(&forum).is_some_and(|view| view.can_ack)
+    }
+
+    pub(super) fn forum_acked(&mut self, forum: Id) {
+        if let Some(view) = self.forums.get_mut(&forum) {
+            view.can_ack = false;
+        }
+    }
+
+    /// Records whether the list wants to ack `forum` now; true only when it did not on the previous draw.
+    pub(super) fn forum_ack_turned_on(&mut self, forum: Id, wanted: bool) -> bool {
+        self.forums.get_mut(&forum).is_some_and(|view| {
+            let turned_on = wanted && !view.ack_wanted;
+            view.ack_wanted = wanted;
+            turned_on
+        })
     }
 
     fn reload_forum(&mut self, channel: Id) {
@@ -1083,18 +1104,18 @@ impl Root {
         let view = &self.forums[&channel.id];
         let message = view.posts.get(&thread.id);
         let unread = self.stores.is_unread(thread.id);
-        // `isNewForumThread` (module 218461): never acked, created after the forum's ack at selection and after the
-        // account joined the server.
-        let joined = self
-            .current_guild()
-            .map_or(0, dc_state::Guild::joined_snowflake);
+        // `isNewForumThread` (module 218461): never opened, past the forum's ack when it was selected, and created
+        // after the account joined the server.
+        let joined = self.current_guild().map_or(u64::MAX, |guild| {
+            dc_state::forum_counts::joined_or_now_ms(
+                guild,
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+            )
+        });
         let is_new = !thread.archived
-            && is_new_post(
-                thread.id,
-                self.stores.read_states.acked(thread.id, 0),
-                view.ack_at_select,
-                joined,
-            );
+            && self
+                .stores
+                .is_new_forum_thread(thread.id, channel.id, joined);
         let open = self.channel == Some(thread.id);
         let id = thread.id;
         let guild = self.guild;
@@ -2499,6 +2520,7 @@ impl Root {
         );
         self.ensure_forum(&channel, cx);
         let id = channel.id;
+        self.ack_shown_forum(id);
         let view = &self.forums[&id];
         let gallery = view.gallery;
         let (_, card_width) = gallery_columns(list_width - 48.);
@@ -2813,7 +2835,7 @@ impl Root {
                                     .bg(color("--background-mod-subtle"))
                                     .overflow_hidden()
                                     .child(div().max_h(px(220.)).overflow_hidden().child(
-                                        self.bio(&topic, super::hsla("--text-default"), cx),
+                                        self.markup_lines(&topic, super::hsla("--text-default"), cx),
                                     )),
                             ),
                     )
@@ -3453,15 +3475,6 @@ mod tests {
         assert_eq!(unread_count_text(Some(3), 9), "3");
         assert_eq!(unread_count_text(Some(30), 90), "25+");
         assert_eq!(unread_count_text(Some(30), 4), "4");
-    }
-    #[test]
-    fn a_post_is_new_past_the_forum_ack_and_the_join() {
-        assert!(is_new_post(300, 0, 200, 100));
-        assert!(!is_new_post(300, 250, 200, 100), "already acked");
-        assert!(!is_new_post(150, 0, 200, 100), "older than the forum's ack");
-        assert!(!is_new_post(300, 0, 0, 100), "no ack at selection");
-        assert!(!is_new_post(300, 0, 200, 400), "created before joining");
-        assert!(!is_new_post(300, 0, 200, 0), "join unknown");
     }
     #[test]
     fn a_post_shows_its_most_reacted_emoji() {

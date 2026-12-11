@@ -32,18 +32,6 @@ pub(super) fn profile_key(user: Id) -> String {
     format!("profile:{user}")
 }
 
-/// The circular `--opacity-black-40` darkening overlay shown when hovering a popout avatar.
-pub(super) fn popout_avatar_hover_overlay(group: &'static str) -> gpui::Div {
-    div()
-        .absolute()
-        .inset_0()
-        .size(px(80.))
-        .rounded_full()
-        .opacity(0.)
-        .group_hover(group, |style| style.opacity(1.))
-        .bg(color("--opacity-black-40"))
-}
-
 /// `getBadges` of the display profile (module 527212): the account's badges, then the server profile's
 /// (`guild_badges`, which module 851767 keeps with the guild member profile) when that server is the one in view.
 pub(super) fn display_badges(
@@ -524,8 +512,13 @@ impl Root {
                                     .size(px(80.))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .child(self.profile_avatar(&user, &self.stores.status, cx))
-                                    .child(popout_avatar_hover_overlay("self-popout-avatar"))
+                                    .child(self.profile_avatar_hoverable(
+                                        &user,
+                                        self.guild,
+                                        &self.stores.status,
+                                        "self-popout-avatar",
+                                        cx,
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.profile = None;
                                         this.open_full_profile(user.id, window, cx);
@@ -706,7 +699,13 @@ impl Root {
                 ))
             })
             // Module 646986: the live activity cards (the Spotify track among them) come before the voice card.
-            .children(self.game_collection("popout", user.id, &palette, cx))
+            .children(self.game_collection(
+                "popout",
+                super::dm_profile::BreadcrumbSurface::Popout,
+                user.id,
+                &palette,
+                cx,
+            ))
             .children(self.live_activity_cards(
                 user.id,
                 super::live_activity::Surface::Popout,
@@ -873,6 +872,10 @@ impl Root {
             )
         };
         let card = card.child(self.popout_card_probe(super::keyboard::Layer::Profile));
+        // A user popout opened from the activity popout's header is one of its portals.
+        let card = card.when(self.inventory_profile_child(), |card| {
+            card.child(self.inventory_child_probe(cx))
+        });
         let card = super::keyboard::outside(card, super::keyboard::Layer::Profile, cx);
         Some(
             deferred(

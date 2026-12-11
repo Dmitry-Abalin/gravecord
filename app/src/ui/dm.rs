@@ -400,7 +400,7 @@ impl Root {
                     Tone::Secondary,
                     true,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, None, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, false, cx)))
                 .into_any_element(),
             ),
             // Not in the pinned client: CancelFriendRequest's button (`plugin_hooks.rs`).
@@ -411,7 +411,7 @@ impl Root {
                     Tone::CriticalPrimary,
                     true,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, None, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, false, cx)))
                 .into_any_element(),
             ),
             4 => list.push(
@@ -430,7 +430,7 @@ impl Root {
                     Tone::Primary,
                     true,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_relationship(id, Some(0), cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.add_friend(id, super::relationship_write::location::DM_CHANNEL, cx)))
                 .into_any_element(),
             ),
         }
@@ -438,7 +438,7 @@ impl Root {
             list.push(
                 small_button("welcome-block", dc_intl::tr("Block"), Tone::Secondary, true)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_relationship(id, Some(2), cx);
+                        this.set_relationship(id, true, cx);
                         this.show_success_toast(dc_intl::t!("XXPrIs", username = &name), cx);
                     }))
                     .into_any_element(),

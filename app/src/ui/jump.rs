@@ -363,6 +363,9 @@ impl Root {
         {
             return;
         }
+        // A channel with nothing loaded draws the page kept of it (`page_shelf`) while its page is asked for: the
+        // window stays stale, so the request below still goes out.
+        self.paint_kept_page(channel);
         // 123363 `P` on `CHANNEL_SELECT`: a channel whose messages are loading, or loaded and kept current by the
         // gateway since this session opened (`ready`; READY makes every window stale), is not fetched again.
         if !self

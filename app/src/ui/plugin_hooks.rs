@@ -217,7 +217,7 @@ pub(in crate::ui) use equibop_stream_fixes::{equibop_can_stream, equibop_screen_
 mod experiments;
 pub(in crate::ui) use experiments::experiments_on;
 mod expression_manager;
-mod fake_nitro;
+pub(in crate::ui) mod fake_nitro;
 pub(crate) use expression_manager::sticker_url as expression_sticker_url;
 pub(in crate::ui) use fake_nitro::fake_nitro_stream_quality;
 mod fix_youtube_embeds;
@@ -232,7 +232,8 @@ mod gif_maker;
 pub(in crate::ui) use gif_maker::gif_maker_picker;
 mod gif_provider_switcher;
 pub(in crate::ui) use gif_provider_switcher::{
-    gif_provider, gif_provider_badge, gif_provider_placeholder,
+    PROVIDER_OPTIONS as GIF_PROVIDER_OPTIONS, gif_provider, gif_provider_badge, gif_provider_key,
+    gif_provider_label, gif_provider_placeholder, gif_provider_switcher_on, set_gif_provider,
 };
 mod global_badges;
 mod greet_sticker_picker;

@@ -271,59 +271,70 @@ fn toast_view(
             .right(px(0.))
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .relative()
-                    // A toast blocks no pointer: a web view under it steps aside (`web_frames.rs`).
-                    .child(super::web_frames::layer_probe())
-                    // `padding: var(--space-12)` with the edge on the absolute `baselayer_O41c2-`, so the 1px border
-                    // comes out of the padding: 44 tall for one line (`toasts/forwarded`).
-                    .p(px(11.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .when(!success, |this| {
-                        this.border_color(color("--border-normal"))
-                            .bg(color("--background-surface-highest"))
-                    })
-                    // `.success_O41c2-`: `--background-base-low` under the `baselayer_O41c2- success` wash and edge
-                    // (`--toast-success-background`, `--toast-success-border`).
-                    .when(success, |this| {
-                        this.border_color(color("--toast-success-border"))
-                            .bg(super::settings::client_theme::solid("--background-base-low"))
-                    })
-                    .shadow(vec![super::shadow_high()])
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(success, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(12.))
-                                .bg(color("--toast-success-background")),
-                        )
-                    })
-                    .relative()
-                    .child({
-                        let (path, token) = icon.unwrap_or(if success {
-                            ("icons/toast_success.svg", "--icon-feedback-positive")
-                        } else {
-                            ("icons/toast_forwarded.svg", "--icon-feedback-positive")
-                        });
-                        svg().path(path).size(px(18.)).text_color(color(token))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .line_height(px(20.))
-                            .text_color(color("--text-strong"))
-                            .child(message),
-                    ),
-            ),
+            .child(toast_pill(message, success, icon, true)),
     )
     .with_priority(110)
     .into_any_element()
+}
+
+/// The toast's box (`wrapper_O41c2-`): icon and text. A plain toast that names no icon gets the forwarded one when
+/// `default_icon` is set; otherwise it has none (`v` of module 994484 draws no icon for the default variant).
+pub(super) fn toast_pill(
+    message: AnyElement,
+    success: bool,
+    icon: Option<(&'static str, &'static str)>,
+    default_icon: bool,
+) -> gpui::Div {
+    let icon = icon.or(if success {
+        Some(("icons/toast_success.svg", "--icon-feedback-positive"))
+    } else if default_icon {
+        Some(("icons/toast_forwarded.svg", "--icon-feedback-positive"))
+    } else {
+        None
+    });
+    div()
+        .relative()
+        // A toast blocks no pointer: a web view under it steps aside (`web_frames.rs`).
+        .child(super::web_frames::layer_probe())
+        // `padding: var(--space-12)` with the edge on the absolute `baselayer_O41c2-`, so the 1px border
+        // comes out of the padding: 44 tall for one line (`toasts/forwarded`).
+        .p(px(11.))
+        .rounded(px(12.))
+        .border_1()
+        .when(!success, |this| {
+            this.border_color(color("--border-normal"))
+                .bg(color("--background-surface-highest"))
+        })
+        // `.success_O41c2-`: `--background-base-low` under the `baselayer_O41c2- success` wash and edge
+        // (`--toast-success-background`, `--toast-success-border`).
+        .when(success, |this| {
+            this.border_color(color("--toast-success-border"))
+                .bg(super::settings::client_theme::solid("--background-base-low"))
+        })
+        .shadow(vec![super::shadow_high()])
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .when(success, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(12.))
+                    .bg(color("--toast-success-background")),
+            )
+        })
+        .relative()
+        .children(
+            icon.map(|(path, token)| svg().path(path).size(px(18.)).text_color(color(token))),
+        )
+        .child(
+            div()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .text_color(color("--text-strong"))
+                .child(message),
+        )
 }
 
 impl Root {

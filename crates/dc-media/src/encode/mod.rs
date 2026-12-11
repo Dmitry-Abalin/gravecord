@@ -7,7 +7,7 @@
 //! something to ask for.
 
 use crate::convert::{Chroma, i420_to_nv12, nv12_to_i420};
-use crate::{Error, Result};
+use crate::{Error, Result, VideoCodec};
 use openh264::{
     OpenH264API,
     encoder::{
@@ -52,6 +52,7 @@ pub(crate) enum Content {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Config {
+    pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -60,6 +61,19 @@ pub(crate) struct Config {
     pub max_bytes: usize,
     pub profile: Profile,
     pub content: Content,
+}
+
+/// Probes whether this machine has a hardware video encoder registered for `codec`.
+pub(crate) fn probe_hardware_encode(codec: VideoCodec) -> bool {
+    #[cfg(windows)]
+    {
+        mf::probe_hardware_encoder(codec)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = codec;
+        false
+    }
 }
 
 impl Config {
@@ -314,7 +328,15 @@ impl Encoder {
                     d3d11_manager: active_manager,
                 });
             }
-            Err(error) => tracing::debug!("hardware H.264 encoder unavailable: {error}"),
+            Err(error) => {
+                tracing::debug!(
+                    codec = config.codec.label(),
+                    "hardware encoder unavailable: {error}"
+                );
+                if config.codec != VideoCodec::H264 {
+                    return Err(error);
+                }
+            }
         }
         let mut sw = Self::software_with_gop(config, gop_override)?;
         sw.clips_preset = clips_preset;
@@ -427,6 +449,10 @@ impl Encoder {
             return Backend::Hardware;
         }
         Backend::Software
+    }
+
+    pub(crate) fn codec(&self) -> VideoCodec {
+        self.config.codec
     }
 
     /// Whether openh264 carries the stream because the hardware encoder failed; false again once hardware reopens.
@@ -818,12 +844,21 @@ impl Encoder {
     }
 
     /// Hands the stream to openh264 after a hardware failure and schedules the next hardware attempt.
+    ///
+    /// Non-H.264 codecs (HEVC, AV1) have no software encoder fallback and return `Err` so the caller can switch the
+    /// session back to H.264 and signal `SessionUpdate` (Op 14).
     #[cfg(any(windows, target_os = "linux"))]
     fn fall_back(&mut self) -> Result<()> {
         self.hardware = None;
         #[cfg(windows)]
         {
             self.d3d11_manager = None;
+        }
+        if self.config.codec != VideoCodec::H264 {
+            return Err(Error::unavailable(format!(
+                "hardware {} encoder failed with no software fallback",
+                self.config.codec.label()
+            )));
         }
         self.fell_back = true;
         self.empty_run = 0;
@@ -1056,6 +1091,12 @@ fn software_encoder(
     bitrate: u32,
     gop_override: Option<u32>,
 ) -> Result<SoftwareEncoder> {
+    if config.codec != VideoCodec::H264 {
+        return Err(Error::unavailable(format!(
+            "no software encoder for {}",
+            config.codec.label()
+        )));
+    }
     if !crate::openh264_enabled() {
         return Err(Error::unavailable("openh264 encoder is disabled"));
     }
@@ -1104,6 +1145,7 @@ pub(crate) mod tests {
 
     pub(crate) fn config(width: u32, height: u32) -> Config {
         Config {
+            codec: VideoCodec::H264,
             width,
             height,
             fps: 30,
@@ -1488,6 +1530,7 @@ pub(crate) mod tests {
     #[test]
     fn software_encoder_refuses_to_open_when_openh264_is_disabled() {
         let config = Config {
+            codec: VideoCodec::H264,
             width: 64,
             height: 64,
             fps: 30,

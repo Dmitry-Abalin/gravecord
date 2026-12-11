@@ -75,17 +75,57 @@ impl MentionFilter {
         );
     }
 
-    /// `fetchRecentMentions` query: `guild_id` only for "This Server" inside a server.
-    pub(super) fn route(self, guild: Option<Id>) -> String {
-        let mut route = format!(
-            "/users/@me/mentions?limit=25&roles={}&everyone={}",
-            self.roles, self.everyone
-        );
+    /// `fetchRecentMentions` query (module 378939: `before`, `limit`, `guild_id`, `roles`, `everyone`): `before` for an
+    /// older page, `guild_id` only for "This Server" inside a server.
+    pub(super) fn route(self, guild: Option<Id>, before: Option<Id>) -> String {
+        let mut route = "/users/@me/mentions?".to_owned();
+        if let Some(before) = before {
+            route.push_str(&format!("before={before}&"));
+        }
+        route.push_str(&format!("limit={MENTIONS_PAGE}"));
         if let (false, Some(guild)) = (self.all_servers, guild) {
             route.push_str(&format!("&guild_id={guild}"));
         }
+        route.push_str(&format!("&roles={}&everyone={}", self.roles, self.everyone));
         route
     }
+}
+
+/// `limit` of `fetchRecentMentions`: a page of 25, and a page that full means more may follow
+/// (`hasMoreAfter: n.length >= 25`). Leaving the Mentions list keeps its first 25 (`truncateMentions(25)`).
+const MENTIONS_PAGE: usize = 25;
+/// An older page of mentions, by the id it was asked `before`.
+pub(super) const MENTIONS_MORE_PREFIX: &str = "inbox-mentions-more:";
+/// The Mentions list asks for an older page once less than this much of it is left below the view (`sp` of module
+/// 713024: `scrollHeight - scrollTop - offsetHeight < 250`).
+const MENTIONS_LOAD_DISTANCE: f32 = 250.;
+/// The Unreads list loads more channels while less than this much of it is left below the view (`maybeLoadMore` of
+/// module 713024: `< 2e3`).
+const UNREADS_LOAD_DISTANCE: f32 = 2000.;
+/// `FREQUENT_USER_ACTION` of module 355097: how long the tab's settings write waits.
+const TAB_SAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+/// How many unread channels' messages are asked for at a time.
+const UNREADS_BATCH: usize = 20;
+
+/// `TRUNCATE_MENTIONS` of RecentMentionsStore (module 849171): the first `size` stay, and dropping any means more can
+/// be loaded again.
+fn truncate_mentions(list: &mut Vec<Value>, size: usize) -> bool {
+    if list.len() <= size {
+        return false;
+    }
+    list.truncate(size);
+    true
+}
+
+/// `LOAD_RECENT_MENTIONS_SUCCESS` with `isAfter`: an older page goes after the list. A page asked for before the list
+/// was replaced belongs to the old list and is dropped. Whether more may follow comes back when the page was taken.
+fn append_mentions_page(list: &mut Vec<Value>, before: &str, page: Vec<Value>) -> Option<bool> {
+    if list.last().and_then(|message| message["id"].as_str()) != Some(before) {
+        return None;
+    }
+    let more = page.len() >= MENTIONS_PAGE;
+    list.extend(page);
+    Some(more)
 }
 pub(super) const UNREAD_PREFIX: &str = "inbox-unread:";
 /// The Unreads tutorial card stays dismissed once "Got it!" is pressed.
@@ -107,6 +147,56 @@ pub(crate) enum InboxTab {
     Scheduled,
     /// Not in the pinned client: KeywordNotify's log (`plugin_hooks/keyword_notify.rs`).
     Keywords,
+}
+
+/// `InboxTab` of the settings proto (module 873298 `Y2`).
+const PROTO_MENTIONS: u64 = 1;
+const PROTO_UNREADS: u64 = 2;
+const PROTO_FOR_YOU: u64 = 4;
+const PROTO_GAME_INVITES: u64 = 5;
+const PROTO_BOOKMARKS: u64 = 6;
+const PROTO_SCHEDULED: u64 = 7;
+const PROTO_REMINDERS: u64 = 8;
+
+impl InboxTab {
+    /// The page `inbox.current_tab` opens on. UNSPECIFIED, TODOS, FOR_YOU and GAME_INVITES show the Unreads page
+    /// (the last branch of `s6` in module 713024).
+    pub(super) fn from_proto(value: u64) -> Self {
+        match value {
+            PROTO_MENTIONS => Self::Mentions,
+            PROTO_BOOKMARKS => Self::Bookmarks,
+            PROTO_SCHEDULED => Self::Scheduled,
+            PROTO_REMINDERS => Self::Reminders,
+            _ => Self::Unreads,
+        }
+    }
+
+    /// The value `inbox.current_tab` keeps for this tab; KeywordNotify's tab has none.
+    pub(super) fn proto(self) -> Option<u64> {
+        match self {
+            Self::Unreads => Some(PROTO_UNREADS),
+            Self::Mentions => Some(PROTO_MENTIONS),
+            Self::Bookmarks => Some(PROTO_BOOKMARKS),
+            Self::Reminders => Some(PROTO_REMINDERS),
+            Self::Scheduled => Some(PROTO_SCHEDULED),
+            Self::Keywords => None,
+        }
+    }
+}
+
+/// The tab the Inbox opens on: the account's `inbox.current_tab` (`?? UNREADS` when the account never chose one), or
+/// the tab chosen in this run while the account's settings are unknown. KeywordNotify's tab, which the account cannot
+/// hold, comes back while the plugin is on.
+fn opening_tab(account: Option<u64>, chosen: Option<InboxTab>, keywords_on: bool) -> InboxTab {
+    if chosen == Some(InboxTab::Keywords) && keywords_on {
+        return InboxTab::Keywords;
+    }
+    match account {
+        Some(value) => InboxTab::from_proto(value),
+        None => chosen
+            .filter(|tab| *tab != InboxTab::Keywords)
+            .unwrap_or_default(),
+    }
 }
 
 /// One saved message from the saved-messages answer: the message and its reminder time, if any.
@@ -215,8 +305,22 @@ impl Root {
         collect_unread_channels(&self.stores, &self.inbox_read, chrono::Utc::now())
     }
 
+    /// The first unread channels' messages, then (`load_more_unreads`) the next ones as the list nears its end.
     fn request_unreads(&mut self) {
-        for (_, channel) in self.unread_channels().into_iter().take(20) {
+        self.inbox_unreads_requested = 0;
+        self.load_more_unreads();
+    }
+
+    fn load_more_unreads(&mut self) {
+        let from = self.inbox_unreads_requested;
+        let channels: Vec<(Option<Id>, Id)> = self
+            .unread_channels()
+            .into_iter()
+            .skip(from)
+            .take(UNREADS_BATCH)
+            .collect();
+        self.inbox_unreads_requested = from + channels.len();
+        for (_, channel) in channels {
             let _ = self.requests.send(crate::net::Request::Fetch {
                 key: format!("{UNREAD_PREFIX}{channel}"),
                 route: format!("/channels/{channel}/messages?limit=25"),
@@ -236,14 +340,27 @@ impl Root {
     }
 
     pub(super) fn toggle_inbox(&mut self, cx: &mut Context<Self>) {
+        self.leave_mentions();
         if self.inbox.take().is_none() {
             self.close_competing_popouts(super::keyboard::Layer::Inbox);
             // `onOpen` of the inbox button (module 113367 `Vc`): the overdue reminders' notice stops.
             self.mark_inbox_opened();
             self.inbox_read.clear();
-            self.inbox = Some(InboxTab::default());
+            self.keep_first_mentions_page();
+            *self.inbox_window.borrow_mut() = PageWindow::default();
+            let account = self.account_inbox_tab();
+            let tab = opening_tab(account, self.inbox_last_tab, self.keyword_notify_tab());
+            // Module 938483: FOR_YOU and GAME_INVITES, gone from this build, are set back to UNREADS.
+            if matches!(account, Some(PROTO_FOR_YOU | PROTO_GAME_INVITES)) {
+                self.remember_inbox_tab(InboxTab::Unreads, cx);
+            }
+            self.inbox = Some(tab);
             self.inbox_scroll.set_offset(gpui::point(px(0.), px(0.)));
-            self.request_unreads();
+            self.inbox_scroll_seen.set(f32::NAN);
+            self.load_inbox_tab(tab);
+            if tab != InboxTab::Unreads {
+                self.request_unreads();
+            }
             self.request_image("inbox:join".to_owned(), JOIN_ARROW.to_owned());
             if !self.saved_unavailable() {
                 self.request_saved();
@@ -264,19 +381,98 @@ impl Root {
     }
 
     fn set_inbox_tab(&mut self, tab: InboxTab, cx: &mut Context<Self>) {
+        if self.inbox != Some(tab) {
+            self.leave_mentions();
+        }
         self.inbox = Some(tab);
+        self.remember_inbox_tab(tab, cx);
         self.inbox_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        if tab == InboxTab::Unreads {
-            self.request_unreads();
-        }
-        if tab == InboxTab::Mentions {
-            self.fetch_mentions();
-        }
-        // The Scheduled list is read when its tab opens (`sy` in module 713024).
-        if tab == InboxTab::Scheduled {
-            self.fetch_scheduled_messages();
-        }
+        self.inbox_scroll_seen.set(f32::NAN);
+        self.load_inbox_tab(tab);
         cx.notify();
+    }
+
+    /// What a page asks for when it shows.
+    fn load_inbox_tab(&mut self, tab: InboxTab) {
+        match tab {
+            InboxTab::Unreads => self.request_unreads(),
+            InboxTab::Mentions => self.fetch_mentions(None),
+            // The Scheduled list is read when its tab opens (`sy` in module 713024).
+            InboxTab::Scheduled => self.fetch_scheduled_messages(),
+            InboxTab::Bookmarks | InboxTab::Reminders | InboxTab::Keywords => {}
+        }
+    }
+
+    /// `inbox.current_tab` of the account's settings, `None` while they are unknown or hold no `inbox`.
+    fn account_inbox_tab(&self) -> Option<u64> {
+        let pref = &dc_proto::settings::INBOX_CURRENT_TAB;
+        self.stores.proto_varint(pref.path, pref.field)
+    }
+
+    /// `setTab` of module 938483: `updateAsync("inbox", t => { t.currentTab = e }, FREQUENT_USER_ACTION)`, skipped
+    /// when the account already holds that tab. The account's copy changes at once and is written after
+    /// [`TAB_SAVE_DELAY`] (a write already waiting is not pushed back). The choice is also kept for this run, for
+    /// KeywordNotify's tab and before the settings arrive.
+    fn remember_inbox_tab(&mut self, tab: InboxTab, cx: &mut Context<Self>) {
+        self.inbox_last_tab = Some(tab);
+        let Some(value) = tab.proto() else {
+            return;
+        };
+        if self.account_inbox_tab() == Some(value) {
+            return;
+        }
+        if self
+            .stores
+            .set_pref(&dc_proto::settings::INBOX_CURRENT_TAB, value)
+            .is_empty()
+            || self.inbox_tab_save_scheduled
+        {
+            return;
+        }
+        self.inbox_tab_save_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TAB_SAVE_DELAY).await;
+            let _ = this.update(cx, |this, _| this.write_inbox_tab());
+        })
+        .detach();
+    }
+
+    /// The delayed write: the whole `inbox` message as it is now.
+    fn write_inbox_tab(&mut self) {
+        self.inbox_tab_save_scheduled = false;
+        if crate::storage::settings_writes_blocked() {
+            return;
+        }
+        let Some(value) = self.account_inbox_tab() else {
+            return;
+        };
+        let patch = self
+            .stores
+            .set_pref(&dc_proto::settings::INBOX_CURRENT_TAB, value);
+        if !patch.is_empty() {
+            let _ = self.requests.send(crate::net::Request::Rest {
+                key: None,
+                method: reqwest::Method::PATCH,
+                route: "/users/@me/settings-proto/1".to_owned(),
+                body: Some(serde_json::json!({ "settings": patch })),
+            });
+        }
+    }
+
+    /// The Mentions list unmounting (`useUnmount` of `sp`): `truncateMentions(25)`.
+    fn leave_mentions(&mut self) {
+        if self.inbox == Some(InboxTab::Mentions) {
+            self.keep_first_mentions_page();
+        }
+    }
+
+    /// `truncateMentions(25)`, also when the Inbox opens, since it can close without passing through here.
+    fn keep_first_mentions_page(&mut self) {
+        if let Some(Value::Array(list)) = self.fetched.get_mut(MENTIONS_KEY)
+            && truncate_mentions(list, MENTIONS_PAGE)
+        {
+            self.mentions_has_more = true;
+        }
     }
 
     /// RecentMentionsStore (module 398269): `MESSAGE_DELETE`, `RECENT_MENTION_DELETE {message_id}` and
@@ -317,18 +513,112 @@ impl Root {
         }
     }
 
-    fn fetch_mentions(&mut self) {
+    /// `fetchRecentMentions` (module 378939): the newest page, or the page older than `before`.
+    fn fetch_mentions(&mut self, before: Option<Id>) {
+        let key = match before {
+            Some(before) => format!("{MENTIONS_MORE_PREFIX}{before}"),
+            None => MENTIONS_KEY.to_owned(),
+        };
+        self.mentions_pending = Some(key.clone());
         let _ = self.requests.send(crate::net::Request::Fetch {
-            key: MENTIONS_KEY.to_owned(),
-            route: self.mention_filter.route(self.guild),
+            key,
+            route: self.mention_filter.route(self.guild, before),
         });
+    }
+
+    /// The answer to `fetch_mentions`, already under its key in `fetched`: the newest page is the list, an older page
+    /// joins its end (`LOAD_RECENT_MENTIONS_SUCCESS`); a failed read only ends the loading.
+    pub(super) fn mentions_fetched(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.mentions_pending.as_deref() == Some(key) {
+            self.mentions_pending = None;
+        }
+        if key == MENTIONS_KEY {
+            if let Some(list) = self.fetched.get(MENTIONS_KEY).and_then(Value::as_array) {
+                self.mentions_has_more = list.len() >= MENTIONS_PAGE;
+            }
+            cx.notify();
+            return;
+        }
+        let Some(before) = key.strip_prefix(MENTIONS_MORE_PREFIX) else {
+            return;
+        };
+        if let Some(Value::Array(page)) = self.fetched.remove(key)
+            && let Some(Value::Array(list)) = self.fetched.get_mut(MENTIONS_KEY)
+            && let Some(more) = append_mentions_page(list, before, page)
+        {
+            self.mentions_has_more = more;
+        }
+        cx.notify();
+    }
+
+    /// The Mentions list's `onScroll` and "Load more messages": the page older than the last mention, while more may
+    /// follow and none is on its way.
+    fn load_more_mentions(&mut self, cx: &mut Context<Self>) {
+        if !self.mentions_has_more || self.mentions_pending.is_some() {
+            return;
+        }
+        let last = self
+            .fetched
+            .get(MENTIONS_KEY)
+            .and_then(Value::as_array)
+            .and_then(|list| list.last())
+            .and_then(|message| message["id"].as_str())
+            .and_then(|id| id.parse::<Id>().ok());
+        if let Some(last) = last {
+            self.fetch_mentions(Some(last));
+            cx.notify();
+        }
+    }
+
+    /// Whether the page in view is close enough to its end to load more: `scrollHeight - scrollTop - offsetHeight`
+    /// under the page's distance.
+    fn inbox_near_end(&self, distance: f32) -> bool {
+        let max = f32::from(self.inbox_scroll.max_offset().y).max(0.);
+        let scrolled = -f32::from(self.inbox_scroll.offset().y);
+        max - scrolled < distance
+    }
+
+    /// The pages' `onScroll` (module 713024), checked after each frame: Mentions asks for its next page, Unreads for
+    /// the next channels' messages.
+    fn inbox_load_on_scroll(&mut self, cx: &mut Context<Self>) {
+        match self.inbox {
+            Some(InboxTab::Mentions) if self.inbox_near_end(MENTIONS_LOAD_DISTANCE) => {
+                self.load_more_mentions(cx);
+            }
+            Some(InboxTab::Unreads)
+                if self.inbox_near_end(UNREADS_LOAD_DISTANCE)
+                    && self.inbox_unreads_requested < self.unread_channels().len() =>
+            {
+                self.load_more_unreads();
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_inbox_state(&self) -> String {
+        let mentions = self
+            .fetched
+            .get(MENTIONS_KEY)
+            .and_then(Value::as_array)
+            .map(Vec::len);
+        format!(
+            "inbox tab={:?} account_tab={:?} mentions={mentions:?} has_more={} pending={:?} scroll={:.0}/{:.0} page_h={:.0}",
+            self.inbox,
+            self.account_inbox_tab(),
+            self.mentions_has_more,
+            self.mentions_pending,
+            -f32::from(self.inbox_scroll.offset().y),
+            f32::from(self.inbox_scroll.max_offset().y),
+            f32::from(self.inbox_scroll.bounds().size.height),
+        )
     }
 
     /// `setGuildFilter`: the choice is kept and the list asked for again.
     fn set_mention_filter(&mut self, filter: MentionFilter, cx: &mut Context<Self>) {
         self.mention_filter = filter;
         filter.store();
-        self.fetch_mentions();
+        self.fetch_mentions(None);
         cx.notify();
     }
 
@@ -1590,50 +1880,42 @@ impl Root {
                     .collect()
             }
             InboxTab::Mentions => {
-                let list: Vec<Message> = self
-                    .fetched
-                    .get(MENTIONS_KEY)
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Message::from_value)
-                    .collect();
-                if list.is_empty() {
+                let loaded = self.fetched.get(MENTIONS_KEY).and_then(Value::as_array);
+                let raw: Vec<&Value> = loaded.into_iter().flatten().collect();
+                let loading = self.mentions_pending.is_some();
+                // `sp` of module 713024: the spinner until the first answer (or while an empty list loads again).
+                if loaded.is_none() || (loading && raw.is_empty()) {
+                    return vec![mentions_loading()];
+                }
+                if raw.is_empty() {
                     return vec![self.mentions_empty()];
                 }
-                list.iter()
+                let footer = if loading {
+                    Some(mentions_loading())
+                } else if self.mentions_has_more {
+                    Some(self.mentions_load_more(cx))
+                } else {
+                    None
+                };
+                let ids: Vec<u64> = raw
+                    .iter()
                     .map(|message| {
-                        let jump = message.clone();
-                        let id = message.id;
-                        // Module 713024: Jump to Message, then Mark As Read (`deleteRecentMention`).
-                        let buttons = vec![
-                            self.inbox_button(
-                                format!("mention-jump-{}", message.id),
-                                "inbox_jump",
-                                cx,
-                                move |this, cx| {
-                                    this.inbox = None;
-                                    this.jump_to_message_checked(&jump, cx);
-                                },
-                            ),
-                            self.inbox_button(
-                                format!("mention-read-{}", message.id),
-                                "inbox_mark_read",
-                                cx,
-                                move |this, cx| this.delete_recent_mention(id, cx),
-                            ),
-                        ];
-                        div()
-                            .mb(px(16.))
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(color("--border-subtle"))
-                            .bg(color("--background-surface-higher"))
-                            .overflow_hidden()
-                            .child(self.inbox_channel_header(message, buttons))
-                            .child(self.inbox_message(message, cx))
-                            .into_any_element()
+                        message["id"]
+                            .as_str()
+                            .and_then(|id| id.parse().ok())
+                            .unwrap_or_default()
                     })
+                    .collect();
+                let shown = self.inbox_rows_in_view(tab, &ids);
+                raw.into_iter()
+                    .zip(shown)
+                    .filter_map(|(raw, shown)| match shown {
+                        Some(height) => Some(div().mb(px(16.)).h(px(height)).into_any_element()),
+                        None => {
+                            Message::from_value(raw).map(|message| self.mention_card(&message, cx))
+                        }
+                    })
+                    .chain(footer)
                     .collect()
             }
             InboxTab::Scheduled => {
@@ -1816,6 +2098,103 @@ impl Root {
         }
     }
 
+    /// One mention: its channel's header with Jump to Message and Mark As Read (`deleteRecentMention`), over the
+    /// message (`sy` of module 713024).
+    fn mention_card(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
+        let jump = message.clone();
+        let id = message.id;
+        let buttons = vec![
+            self.inbox_button(
+                format!("mention-jump-{id}"),
+                "inbox_jump",
+                cx,
+                move |this, cx| {
+                    this.inbox = None;
+                    this.jump_to_message_checked(&jump, cx);
+                },
+            ),
+            self.inbox_button(
+                format!("mention-read-{id}"),
+                "inbox_mark_read",
+                cx,
+                move |this, cx| this.delete_recent_mention(id, cx),
+            ),
+        ];
+        div()
+            .mb(px(MENTION_GAP))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(color("--background-surface-higher"))
+            .overflow_hidden()
+            .child(self.inbox_channel_header(message, buttons))
+            .child(self.inbox_message(message, cx))
+            .into_any_element()
+    }
+
+    /// The page's rows by id, `None` for each to draw and the last drawn height for each far from the view, which
+    /// keeps its place as an empty box. The heights the last frame laid out are learnt first.
+    fn inbox_rows_in_view(&self, tab: InboxTab, ids: &[u64]) -> Vec<Option<f32>> {
+        let mut guard = self.inbox_window.borrow_mut();
+        let window = &mut *guard;
+        let scroll = &self.inbox_scroll;
+        let page_top = scroll.bounds().top();
+        let mut first_top = None;
+        if window.tab == Some(tab) {
+            for (index, id) in window.ids.iter().enumerate() {
+                if let Some(bounds) = scroll.bounds_for_item(index) {
+                    window.heights.insert(*id, f32::from(bounds.size.height));
+                    if index == 0 && window.ids.first() == ids.first() {
+                        first_top = Some(f32::from(bounds.top() - page_top));
+                    }
+                }
+            }
+        } else {
+            window.heights.clear();
+        }
+        window.tab = Some(tab);
+        window.ids = ids.to_vec();
+        let height = f32::from(scroll.bounds().size.height);
+        let top = -f32::from(scroll.offset().y);
+        rows_in_view(
+            ids,
+            &window.heights,
+            first_top,
+            (top, top + height),
+            MENTION_GAP,
+        )
+    }
+
+    /// "Load more messages" under the Mentions list while more may follow (`hasMore_OeC0C1`, `margin-bottom: 16px`,
+    /// around a full-width `secondary` `sm` button of module 821609).
+    fn mentions_load_more(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .mb(px(16.))
+            .child(
+                div()
+                    .id("inbox-mentions-load-more")
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(11.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(color("--control-secondary-border-default"))
+                    .bg(color("--control-secondary-background-default"))
+                    .hover(|style| style.bg(color("--control-secondary-background-hover")))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--control-secondary-text-default"))
+                    .on_click(cx.listener(|this, _, _, cx| this.load_more_mentions(cx)))
+                    .child(dc_intl::t("XBlaiC")),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn inbox_popout(
         &self,
         window: &mut Window,
@@ -1922,7 +2301,9 @@ impl Root {
                 }
             }))
             .child(
+                // The header keeps its height; the page under it takes what is left.
                 div()
+                    .flex_none()
                     .pt(px(16.))
                     .child(
                         div()
@@ -2018,32 +2399,96 @@ impl Root {
                             .children(tabs),
                     ),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(
-                        div()
-                            .id("inbox-page")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.inbox_scroll)
-                            // `scrollbarGutterStable`: 8px kept for the thin scrollbar on the right.
-                            .pl(px(16.))
-                            .pr(px(24.))
-                            .pt(px(16.))
-                            .children(page),
-                    )
-                    // `scroller_0JZW4Z` (`516521.Ch`, `thin_tqapBM`).
-                    .child(super::scrollbar::thin_vertical(self.inbox_scroll.clone())),
-            );
+            .child(page_scroller(&self.inbox_scroll, page));
+        // `onScroll` of the pages: a frame drawn at a new scroll position checks whether to load more.
+        let scrolled = f32::from(self.inbox_scroll.offset().y);
+        if self.inbox_scroll_seen.get() != scrolled {
+            self.inbox_scroll_seen.set(scrolled);
+            cx.defer_in(window, |this, _, cx| this.inbox_load_on_scroll(cx));
+        }
         Some(
             deferred(div().absolute().top(px(36.)).right(px(right)).child(popout))
                 .with_priority(2)
                 .into_any_element(),
         )
     }
+}
+
+/// The space under each mention card (`box_0JZW4Z`: `margin-bottom: var(--space-16)`).
+const MENTION_GAP: f32 = 16.;
+
+/// The rows of a long page drawn last frame and the heights they were laid out at, so that rows far from the view
+/// can be left out.
+#[derive(Default)]
+pub(super) struct PageWindow {
+    tab: Option<InboxTab>,
+    ids: Vec<u64>,
+    heights: std::collections::HashMap<u64, f32>,
+}
+
+/// Which rows to draw, `first_top` being where the first row starts in the page and `view` the span of the page in
+/// view. A row within one view's height of it is drawn (`None`), and so is every row from the first one never
+/// measured; the others keep their place with their last height (`Some`).
+fn rows_in_view(
+    ids: &[u64],
+    heights: &std::collections::HashMap<u64, f32>,
+    first_top: Option<f32>,
+    view: (f32, f32),
+    gap: f32,
+) -> Vec<Option<f32>> {
+    let reach = view.1 - view.0;
+    let (from, to) = (view.0 - reach, view.1 + reach);
+    let mut y = first_top;
+    ids.iter()
+        .map(|id| {
+            let (Some(top), Some(&height)) = (y, heights.get(id)) else {
+                y = None;
+                return None;
+            };
+            y = Some(top + height + gap);
+            (top + height < from || top > to).then_some(height)
+        })
+        .collect()
+}
+
+/// The spinner of a page that is loading (`loading_0JZW4Z`: centred, 48px around).
+fn mentions_loading() -> AnyElement {
+    div()
+        .m(px(48.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(super::login::wandering_cubes())
+        .into_any_element()
+}
+
+/// The page under the tabs (`scroller_0JZW4Z`: `516521.Ch` with `thin_tqapBM`, `padding: 16px 16px 0`). The scroller
+/// is itself the flexed child, so it takes the height the column leaves under the header and its content scrolls
+/// inside that.
+fn page_scroller(scroll: &gpui::ScrollHandle, page: Vec<AnyElement>) -> gpui::Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("inbox-page")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                // `scrollbarGutterStable`: 8px kept for the thin scrollbar on the right.
+                .pl(px(16.))
+                .pr(px(24.))
+                .pt(px(16.))
+                .children(page)
+                // The scroll range ends at the last child's border box; this empty row sits under the last
+                // card's 16px bottom margin so the end of the list keeps that gap, as `box_0JZW4Z` does.
+                .child(div()),
+        )
+        .child(super::scrollbar::thin_vertical(scroll.clone()))
 }
 
 impl Root {
@@ -2190,7 +2635,7 @@ mod tests {
     fn the_mentions_query_follows_the_filter() {
         let all = MentionFilter::default();
         assert_eq!(
-            all.route(Some(5)),
+            all.route(Some(5), None),
             "/users/@me/mentions?limit=25&roles=true&everyone=true"
         );
         let narrow = MentionFilter {
@@ -2198,14 +2643,165 @@ mod tests {
             roles: true,
             all_servers: false,
         };
+        // Module 378939's query order: before, limit, guild_id, roles, everyone.
         assert_eq!(
-            narrow.route(Some(5)),
-            "/users/@me/mentions?limit=25&roles=true&everyone=false&guild_id=5"
+            narrow.route(Some(5), Some(77)),
+            "/users/@me/mentions?before=77&limit=25&guild_id=5&roles=true&everyone=false"
         );
         assert_eq!(
-            narrow.route(None),
+            narrow.route(None, None),
             "/users/@me/mentions?limit=25&roles=true&everyone=false"
         );
+    }
+
+    #[test]
+    fn the_inbox_tab_maps_to_the_settings_enum_both_ways() {
+        for tab in [
+            InboxTab::Unreads,
+            InboxTab::Mentions,
+            InboxTab::Bookmarks,
+            InboxTab::Reminders,
+            InboxTab::Scheduled,
+        ] {
+            assert_eq!(InboxTab::from_proto(tab.proto().unwrap()), tab);
+        }
+        assert_eq!(InboxTab::Mentions.proto(), Some(1));
+        assert_eq!(InboxTab::Unreads.proto(), Some(2));
+        assert_eq!(InboxTab::Bookmarks.proto(), Some(6));
+        assert_eq!(InboxTab::Scheduled.proto(), Some(7));
+        assert_eq!(InboxTab::Reminders.proto(), Some(8));
+        assert_eq!(InboxTab::Keywords.proto(), None);
+        // UNSPECIFIED, TODOS, FOR_YOU and GAME_INVITES open the Unreads page.
+        for value in [0, 3, 4, 5, 99] {
+            assert_eq!(InboxTab::from_proto(value), InboxTab::Unreads);
+        }
+    }
+
+    #[test]
+    fn the_inbox_reopens_on_the_tab_last_chosen() {
+        // The account's choice wins, even over a tab picked in this run before the settings arrived.
+        assert_eq!(opening_tab(Some(8), None, false), InboxTab::Reminders);
+        assert_eq!(
+            opening_tab(Some(1), Some(InboxTab::Bookmarks), false),
+            InboxTab::Mentions
+        );
+        // No `inbox` in the account: UNREADS, or this run's choice while the settings are unknown.
+        assert_eq!(opening_tab(None, None, false), InboxTab::Unreads);
+        assert_eq!(
+            opening_tab(None, Some(InboxTab::Scheduled), false),
+            InboxTab::Scheduled
+        );
+        // KeywordNotify's tab comes back only while the plugin is on.
+        assert_eq!(
+            opening_tab(Some(6), Some(InboxTab::Keywords), true),
+            InboxTab::Keywords
+        );
+        assert_eq!(
+            opening_tab(Some(6), Some(InboxTab::Keywords), false),
+            InboxTab::Bookmarks
+        );
+        assert_eq!(
+            opening_tab(None, Some(InboxTab::Keywords), false),
+            InboxTab::Unreads
+        );
+    }
+
+    #[test]
+    fn choosing_a_tab_writes_it_to_the_account_and_a_restart_reads_it_back() {
+        let mut stores = dc_state::Stores::default();
+        // The fixture account's READY: `inbox { current_tab: MENTIONS }`.
+        stores.dispatch(
+            "READY",
+            &json!({"users": [], "user_settings_proto": "CgIYVBICCAE="}),
+        );
+        let pref = &dc_proto::settings::INBOX_CURRENT_TAB;
+        let account = |stores: &dc_state::Stores| stores.proto_varint(pref.path, pref.field);
+        assert_eq!(
+            opening_tab(account(&stores), None, false),
+            InboxTab::Mentions
+        );
+        let patch = stores.set_pref(pref, InboxTab::Scheduled.proto().unwrap());
+        assert_eq!(
+            dc_proto::settings::varint_at(&patch, pref.path, pref.field),
+            Some(7)
+        );
+        assert_eq!(
+            opening_tab(account(&stores), None, false),
+            InboxTab::Scheduled
+        );
+        // The next run's READY carries what was written.
+        let saved = stores.settings_base64().unwrap();
+        let mut next = dc_state::Stores::default();
+        next.dispatch("READY", &json!({"users": [], "user_settings_proto": saved}));
+        assert_eq!(
+            opening_tab(account(&next), None, false),
+            InboxTab::Scheduled
+        );
+    }
+
+    #[test]
+    fn only_rows_near_the_view_are_drawn() {
+        let ids: Vec<u64> = (1..=10).collect();
+        let heights: std::collections::HashMap<u64, f32> =
+            ids.iter().map(|id| (*id, 100.)).collect();
+        // Rows start at 16 and every 116px; the view shows 1000..1400, so 600..1800 is drawn.
+        let shown = rows_in_view(&ids, &heights, Some(16.), (1000., 1400.), 16.);
+        let drawn: Vec<u64> = ids
+            .iter()
+            .zip(&shown)
+            .filter(|(_, shown)| shown.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        // Row n spans 16 + 116 (n - 1) to that + 100: row 5 ends at 580, row 6 starts at 596.
+        assert_eq!(drawn, vec![6, 7, 8, 9, 10]);
+        assert_eq!(shown[0], Some(100.));
+        // Nothing measured yet, or the first row unplaced: everything is drawn.
+        assert!(
+            rows_in_view(&ids, &Default::default(), Some(16.), (1000., 1400.), 16.)
+                .iter()
+                .all(Option::is_none)
+        );
+        assert!(
+            rows_in_view(&ids, &heights, None, (1000., 1400.), 16.)
+                .iter()
+                .all(Option::is_none)
+        );
+        // An unmeasured row draws itself and every row after it.
+        let mut partial = heights.clone();
+        partial.remove(&3);
+        let shown = rows_in_view(&ids, &partial, Some(16.), (3000., 3400.), 16.);
+        assert_eq!(shown[0], Some(100.));
+        assert!(shown[2..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn older_mentions_join_the_list_and_leaving_keeps_the_first_page() {
+        let page = |from: u64, count: u64| -> Vec<Value> {
+            (from..from + count)
+                .map(|n| json!({"id": (1000 - n).to_string()}))
+                .collect()
+        };
+        let mut list = page(0, 25);
+        // A full page: more may follow.
+        assert_eq!(
+            append_mentions_page(&mut list, "976", page(25, 25)),
+            Some(true)
+        );
+        assert_eq!(list.len(), 50);
+        // A page asked for after an older last mention is dropped.
+        assert_eq!(append_mentions_page(&mut list, "976", page(50, 10)), None);
+        assert_eq!(list.len(), 50);
+        // A short page is the end.
+        assert_eq!(
+            append_mentions_page(&mut list, "951", page(50, 10)),
+            Some(false)
+        );
+        assert_eq!(list.len(), 60);
+        assert_eq!(list.last().unwrap()["id"], "941");
+        // `truncateMentions(25)`.
+        assert!(truncate_mentions(&mut list, 25));
+        assert_eq!(list.len(), 25);
+        assert!(!truncate_mentions(&mut list, 25));
     }
     use serde_json::json;
 
@@ -2275,5 +2871,79 @@ mod tests {
         let found = collect_unread_channels(&stores, &Default::default(), chrono::Utc::now());
         // The DM first, as `sortOrder` puts private channels before the server's.
         assert_eq!(found, vec![(None, 300), (Some(1), 100), (Some(1), 200)]);
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod layout_tests {
+    use super::page_scroller;
+    use gpui::{
+        AnyElement, Context, IntoElement, Render, ScrollHandle, TestAppContext, Window, div,
+        prelude::*, px,
+    };
+
+    const MAX_HEIGHT: f32 = 504.;
+    const HEADER: f32 = 101.6;
+
+    /// The popout's column as `inbox_popout` builds it: a header over the page, at most `MAX_HEIGHT` tall, in an
+    /// absolutely placed box under the title bar.
+    struct Column {
+        scroll: ScrollHandle,
+        rows: usize,
+    }
+
+    impl Render for Column {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let page: Vec<AnyElement> = (0..self.rows)
+                .map(|_| div().mb(px(16.)).h(px(120.)).into_any_element())
+                .collect();
+            div().size_full().child(
+                div().absolute().top(px(36.)).right(px(12.)).child(
+                    div()
+                        .w(px(560.))
+                        .max_h(px(MAX_HEIGHT))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_none().h(px(HEADER)))
+                        .child(page_scroller(&self.scroll, page)),
+                ),
+            )
+        }
+    }
+
+    fn laid_out(rows: usize, cx: &mut TestAppContext) -> ScrollHandle {
+        let scroll = ScrollHandle::new();
+        let handle = scroll.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Column {
+            scroll: handle,
+            rows,
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        scroll
+    }
+
+    #[gpui::test]
+    fn a_long_page_is_the_height_left_under_the_header_and_scrolls(cx: &mut TestAppContext) {
+        let scroll = laid_out(30, cx);
+        let height = f32::from(scroll.bounds().size.height);
+        assert!(
+            (height - (MAX_HEIGHT - HEADER)).abs() < 0.5,
+            "page height {height}"
+        );
+        // 30 rows of 136 and the 16px top padding, less the page in view.
+        let max = f32::from(scroll.max_offset().y);
+        assert!(
+            (max - (30. * 136. + 16. - height)).abs() < 0.5,
+            "scrollable {max}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_short_page_keeps_its_own_height(cx: &mut TestAppContext) {
+        let scroll = laid_out(2, cx);
+        assert!((f32::from(scroll.bounds().size.height) - (2. * 136. + 16.)).abs() < 0.5);
+        assert_eq!(f32::from(scroll.max_offset().y), 0.);
     }
 }

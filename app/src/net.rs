@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 
 pub(crate) mod file_upload;
 mod song_spotlight;
+pub(crate) mod warm_pages;
 
 pub enum Update {
     SpotifyReply {
@@ -25,6 +26,11 @@ pub enum Update {
     SpotifySyncConfirmed {
         generation: u64,
         drift_ms: Option<i64>,
+    },
+    /// A background Listen Along play or seek of `generation` failed.
+    SpotifySyncFailed {
+        generation: u64,
+        reason: crate::spotify::FailureReason,
     },
     GatewayConnected(bool),
     /// Gateway dropped or could not connect and will retry after `delay_ms` (from `Event::Reconnecting`).
@@ -168,6 +174,9 @@ pub enum Update {
         message: dc_state::Id,
         emoji: String,
         add: bool,
+        burst: bool,
+        /// Whose reaction a moderator's removal was taking back (`None`: the account's own).
+        user: Option<u64>,
     },
     /// The gateway closed with 4004 or a request came back 401: the stored login is dead.
     AuthFailed,
@@ -501,6 +510,9 @@ pub enum Request {
         location: &'static str,
         /// A Super Reaction: `type=1` instead of `0`.
         burst: bool,
+        /// Whose reaction a removal takes back: `None` for the account's own (`@me`), someone else's for a moderator
+        /// (MANAGE_MESSAGES) in the Reactions modal.
+        user: Option<u64>,
     },
     LoadMessages {
         channel: u64,
@@ -510,6 +522,11 @@ pub enum Request {
     /// `Update::Messages`; the view's own `LoadMessages` of that channel before READY is answered by it instead of a
     /// second request (`StartPage`). After READY every load goes to the server again.
     PrefetchMessages {
+        channel: u64,
+    },
+    /// The newest page of a channel about to open, asked for when it is pressed or the pointer rests on it
+    /// (`warm_pages`): the open's `LoadMessages` of that channel takes this answer instead of a second request.
+    WarmMessages {
         channel: u64,
     },
     /// `fetchMessages` for a page `before` or `after` the window, or `around` a message (`jumpToMessage`).
@@ -1012,11 +1029,10 @@ fn injected_image_failure(key: &str) -> bool {
 }
 /// A body that failed the end-marker check (`image_retry::complete`) and came back the same length on the next try
 /// is the whole file after all (a valid picture with an unusual trailer): it is accepted, so a check that is wrong
-/// about one file can only cost one download, never a picture that is fetched for ever and never drawn.
+/// about one file can only cost one download, never a picture that is fetched for ever and never drawn. Only a body
+/// whose end the protocol did not announce gets here.
 fn same_length_again(url: &str, length: usize) -> bool {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> =
-        std::sync::Mutex::new(None);
-    let Ok(mut seen) = SEEN.lock() else {
+    let Ok(mut seen) = CUT_LENGTHS.lock() else {
         return true;
     };
     let seen = seen.get_or_insert_with(Default::default);
@@ -1026,6 +1042,80 @@ fn same_length_again(url: &str, length: usize) -> bool {
     }
     seen.insert(url.to_owned(), length);
     false
+}
+
+/// The length each address's last body that failed the end-marker check had (`same_length_again`).
+static CUT_LENGTHS: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> =
+    std::sync::Mutex::new(None);
+
+/// A whole body arrived for `url`: a length kept from an earlier cut one no longer stands for it.
+fn forget_cut_length(url: &str) {
+    if let Ok(mut seen) = CUT_LENGTHS.lock()
+        && let Some(seen) = seen.as_mut()
+    {
+        seen.remove(url);
+    }
+}
+
+/// One download of a picture: its whole body, or why not and the HTTP status (0 when there was no answer). No answer
+/// within `image_fetch_timeout`, a transport error and an error status are failures. A body whose end the protocol
+/// announced (`PublicFetch::framed`) arrived whole, or it would have been a transport error. One that ran until the
+/// connection closed may have been cut there: it is a failure too unless the picture's own ending is there
+/// (`image_retry::complete`) or it comes back the same length (`same_length_again`). So nothing partial reaches the
+/// memory or disk caches. A signed attachment link that expired is signed again once.
+async fn download_image(
+    client: &dc_http::Client,
+    key: &str,
+    url: &str,
+    #[cfg(feature = "capture")] asked: std::time::Instant,
+) -> Result<Vec<u8>, (String, u16)> {
+    #[cfg(feature = "capture")]
+    let started = std::time::Instant::now();
+    // The client has no timeout of its own: a request that stalls would hold its slot for ever and its picture would
+    // never arrive. It fails after `timeout` instead (`IMAGE_PICKER_TIMEOUT` for picker tiles, `IMAGE_TIMEOUT`
+    // elsewhere), and the UI asks again.
+    let timeout = image_fetch_timeout(key);
+    let mut answer =
+        tokio::time::timeout(timeout, client.fetch_public_hedged(url, IMAGE_HEADER_HEDGE)).await;
+    // Signed Discord CDN attachment URLs (`?ex=...`) expire after hours in a long-running session: refresh via
+    // `POST /attachments/refresh-urls` once on 403/404 and retry.
+    if let Ok(Err(ref error)) = answer
+        && matches!(http_status(error), 403 | 404)
+        && is_refreshable_discord_attachment_url(url)
+        && let Some(refreshed) = refresh_discord_attachment_url(client, url).await
+    {
+        answer = tokio::time::timeout(
+            timeout,
+            client.fetch_public_hedged(&refreshed, IMAGE_HEADER_HEDGE),
+        )
+        .await;
+    }
+    #[cfg(feature = "capture")]
+    note_image_timing(key, url, asked, started, &answer);
+    let fetched = match answer {
+        Ok(Ok(fetched)) if fetched.framed => {
+            forget_cut_length(url);
+            return Ok(fetched.bytes);
+        }
+        Ok(Ok(fetched)) => fetched.bytes,
+        Ok(Err(error)) => return Err((error.to_string(), http_status(&error))),
+        Err(_) => {
+            if dc_http::plain::is_discord_url(url) {
+                client.reset_host_pool(url);
+            }
+            return Err((format!("no answer in {} s", timeout.as_secs()), 0));
+        }
+    };
+    // A body cut short by the connection closing would be stored and fail to decode for good, or decode as the top
+    // of the picture: it is a failure to retry instead.
+    if crate::ui::image_retry::complete(&fetched) {
+        forget_cut_length(url);
+        Ok(fetched)
+    } else if same_length_again(url, fetched.len()) {
+        Ok(fetched)
+    } else {
+        Err((format!("body cut short at {} bytes", fetched.len()), 0))
+    }
 }
 
 /// The HTTP status of a failed download, 0 when there was no answer.
@@ -1205,7 +1295,7 @@ async fn fetch_cached_sheet(
                 tokio::spawn(async move {
                     if let Ok(fresh) = refresh_client.fetch_public(&refresh_url).await {
                         save_to_disk_cache(move || {
-                            crate::ui::shop::art_cache::write_raw(&refresh_url, &fresh);
+                            crate::ui::shop::art_cache::write_raw_if_whole(&refresh_url, &fresh);
                         });
                     }
                 });
@@ -1218,7 +1308,7 @@ async fn fetch_cached_sheet(
         let save_url = url.to_owned();
         let save_bytes = Arc::clone(&bytes);
         save_to_disk_cache(move || {
-            crate::ui::shop::art_cache::write_raw(&save_url, &save_bytes);
+            crate::ui::shop::art_cache::write_raw_if_whole(&save_url, &save_bytes);
         });
     }
     Ok(bytes)
@@ -1416,9 +1506,26 @@ pub fn request_channel() -> (Requests, RequestQueue) {
     )
 }
 
+#[cfg(all(test, feature = "capture"))]
+impl RequestQueue {
+    /// The next request sent, if one is waiting.
+    pub fn try_recv(&mut self) -> Option<Request> {
+        self.receiver.try_recv().ok()
+    }
+}
+
 impl Requests {
     pub fn send(&self, request: Request) -> Result<(), Closed> {
         use std::sync::atomic::Ordering;
+        if crate::latency::enabled() {
+            match &request {
+                Request::Image { key, .. } => crate::latency::image_requested(key),
+                Request::EmojiCells(keys) => keys
+                    .iter()
+                    .for_each(|key| crate::latency::image_requested(key)),
+                _ => {}
+            }
+        }
         let counted = is_settings_write(&request);
         if counted {
             self.settings_writes.fetch_add(1, Ordering::SeqCst);
@@ -1552,6 +1659,7 @@ impl Request {
             Request::React { .. } => "React",
             Request::LoadMessages { .. } => "LoadMessages",
             Request::PrefetchMessages { .. } => "PrefetchMessages",
+            Request::WarmMessages { .. } => "WarmMessages",
             Request::FetchMessages { .. } => "FetchMessages",
             Request::Send { .. } => "Send",
             Request::SendLocal { .. } => "SendLocal",
@@ -1609,6 +1717,7 @@ impl Request {
             | Request::PluginProbeUrl { .. }
             | Request::LoadMessages { .. }
             | Request::PrefetchMessages { .. }
+            | Request::WarmMessages { .. }
             | Request::FetchMessages { .. }
             | Request::SoundboardSounds { .. }
             | Request::GuildMembers { .. }
@@ -2572,6 +2681,44 @@ const EMOJI_SPRITE: &str = "https://discordapp.com/assets/decf85f79e02d276.png";
 /// `spriteColored_SjG8Ug` (module 346089): the same 20 by 4 layout in color.
 const EMOJI_SPRITE_COLORED: &str = "https://discordapp.com/assets/1b05b930a77fbff9.png";
 
+/// A reaction's request (module 649963): `BB` puts the account's own on `REACTION` (`.../reactions/{emoji}/@me`)
+/// with `location` and `type`; `et` deletes on `REACTION_WITH_TYPE` (`.../reactions/{emoji}/{type}/{user}`, `@me` for
+/// the account's own) with `location` and `burst`.
+pub(crate) fn reaction_request(
+    channel: u64,
+    message: u64,
+    emoji: &str,
+    add: bool,
+    location: &str,
+    burst: bool,
+    user: Option<u64>,
+) -> (reqwest::Method, String) {
+    let base = format!(
+        "/channels/{channel}/messages/{message}/reactions/{}",
+        percent_encode(emoji)
+    );
+    if add {
+        (
+            reqwest::Method::PUT,
+            format!(
+                "{base}/@me?location={}&type={}",
+                percent_encode(location),
+                u8::from(burst)
+            ),
+        )
+    } else {
+        let user = user.map_or_else(|| "@me".to_owned(), |user| user.to_string());
+        (
+            reqwest::Method::DELETE,
+            format!(
+                "{base}/{}/{user}?location={}&burst={burst}",
+                u8::from(burst),
+                percent_encode(location)
+            ),
+        )
+    }
+}
+
 fn percent_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -2761,14 +2908,73 @@ async fn send_voice(
     }
 }
 
+/// The clip fields of a shared clip's attachment, as module 762555 makes them for both the upload request
+/// (`getUploadPayload`, module 122924) and the message (`OW`, module 292348).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ClipUploadMeta {
+    /// The clip's own name; an unnamed clip sends none.
+    pub title: Option<String>,
+    pub application_id: Option<String>,
+    pub created_at_iso: Option<String>,
+    /// At most 100, muted speakers left out (`gD`).
+    pub participant_ids: Vec<String>,
+    pub remote_clip_id: Option<String>,
+    /// Already in the API's shape: `{timestamp_ms, speaking | game | emotion}` (`lz`).
+    pub events_timeline: Option<Vec<Value>>,
+    pub sync_timestamp_iso: Option<String>,
+}
+
+impl ClipUploadMeta {
+    /// The fields with a value; an unset one is left out, as `JSON.stringify` drops `undefined`.
+    pub(crate) fn fields(&self) -> serde_json::Map<String, Value> {
+        let mut fields = serde_json::Map::new();
+        fields.insert("is_clip".into(), json!(true));
+        let text = |value: &Option<String>| value.clone().filter(|text| !text.trim().is_empty());
+        if let Some(title) = text(&self.title) {
+            fields.insert("title".into(), json!(title));
+        }
+        if let Some(application) = text(&self.application_id) {
+            fields.insert("application_id".into(), json!(application));
+        }
+        if let Some(created) = text(&self.created_at_iso) {
+            fields.insert("clip_created_at".into(), json!(created));
+        }
+        let participants: Vec<&str> = self
+            .participant_ids
+            .iter()
+            .take(100)
+            .map(String::as_str)
+            .collect();
+        fields.insert("clip_participant_ids".into(), json!(participants));
+        if let Some(remote) = text(&self.remote_clip_id) {
+            fields.insert("clip_remote_id".into(), json!(remote));
+        }
+        if let Some(timeline) = self
+            .events_timeline
+            .as_ref()
+            .filter(|events| !events.is_empty())
+        {
+            fields.insert("clip_events_timeline".into(), json!(timeline));
+        }
+        if let Some(synced) = text(&self.sync_timestamp_iso) {
+            fields.insert("clip_sync_timestamp".into(), json!(synced));
+        }
+        fields
+    }
+}
+
 /// A file to upload with a message: where it is, the name it goes by (the composer's Modify and spoiler actions rename
 /// it) and its alt text.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Upload {
     pub path: std::path::PathBuf,
     /// The name the message shows; empty means the file's own.
     pub name: String,
     pub description: Option<String>,
+    /// True for Discord Clips uploads (`is_clip: true` in attachment reservation).
+    pub is_clip: bool,
+    /// Optional Discord Clips attachment metadata (`292348.OW`).
+    pub clip: Option<ClipUploadMeta>,
 }
 
 pub(crate) struct RejectedDraft {
@@ -2796,6 +3002,18 @@ pub(crate) fn attachment_entry(
     uploaded: &str,
     description: Option<&str>,
 ) -> Value {
+    attachment_entry_with_clip(index, filename, uploaded, description, false, None)
+}
+
+/// One entry of the message's `attachments` (`OW` in module 292348) with optional Discord Clips metadata.
+pub(crate) fn attachment_entry_with_clip(
+    index: usize,
+    filename: &str,
+    uploaded: &str,
+    description: Option<&str>,
+    is_clip: bool,
+    clip: Option<&ClipUploadMeta>,
+) -> Value {
     let mut entry = json!({
         "id": index.to_string(),
         "filename": filename,
@@ -2804,15 +3022,37 @@ pub(crate) fn attachment_entry(
     if let Some(description) = description.filter(|text| !text.trim().is_empty()) {
         entry["description"] = json!(description);
     }
+    if is_clip || clip.is_some() {
+        entry["is_clip"] = json!(true);
+    }
+    if let (Some(meta), Some(object)) = (clip, entry.as_object_mut()) {
+        object.extend(meta.fields());
+    }
     entry
 }
 
-/// A fresh nonce: the snowflake of now, as the client stamps outgoing messages and interactions.
+/// A fresh, strictly monotonic snowflake nonce (`195880.fromTimestampWithSequence`), so rapid multi-recipient
+/// forwards and batch clip shares in the same millisecond never collide on `nonce`.
 pub(crate) fn nonce() -> String {
+    static LAST_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
-    pin::nonce_at(now)
+    let base = now.saturating_sub(pin::SNOWFLAKE_EPOCH_MS) << 22;
+    let next = LAST_NONCE
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |prev| Some(if base > prev { base } else { prev.saturating_add(1) }),
+        )
+        .map_or(base, |prev| {
+            if base > prev {
+                base
+            } else {
+                prev.saturating_add(1)
+            }
+        });
+    next.to_string()
 }
 
 pub(crate) fn send_body(
@@ -2820,15 +3060,12 @@ pub(crate) fn send_body(
     content: &str,
     reply: Option<(Option<u64>, u64, bool)>,
 ) -> Value {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64);
     // A leading `@silent` is sent as the SUPPRESS_NOTIFICATIONS flag (module 339200's silentPrefix, 677413).
     let (silent, content) = dc_state::split_silent_prefix(content);
     let mut body = json!({
         "mobile_network_type": "unknown",
         "content": content,
-        "nonce": pin::nonce_at(now),
+        "nonce": nonce(),
         "tts": false,
     });
     if let Some((guild, message, ping)) = reply {
@@ -2943,8 +3180,9 @@ async fn send_local(
                 if retries > 0 && status_is_retried(status.as_u16()) {
                     Failure::from_response(status.as_u16(), &answer)
                 } else {
-                    warn!("sending failed: {status}");
-                    return Outcome::Failed(Failure::from_response(status.as_u16(), &answer));
+                    let failure = Failure::from_response(status.as_u16(), &answer);
+                    warn!(code = ?failure.code, "sending failed: {status}");
+                    return Outcome::Failed(failure);
                 }
             }
             Ok(Err(dc_http::Error::RateLimited { retry_after, .. })) => {
@@ -3131,6 +3369,125 @@ impl StartPage {
     }
 }
 
+/// The request an open sends for a channel's newest page (`GET /channels/{id}/messages?limit=50`) and when it was
+/// sent (Unix milliseconds). An open and a request ahead of it (`warm_pages`) send exactly this.
+pub(crate) async fn newest_page(
+    client: &Client,
+    channel: u64,
+) -> Result<(Value, u64), dc_http::Error> {
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default();
+    let route = format!("/channels/{channel}/messages?limit={MESSAGE_PAGE}");
+    client
+        .get_hedged(&route, PAGE_HEDGE_AFTER)
+        .await
+        .map(|page| (page, started_ms))
+}
+
+/// The pages asked for ahead of their channels' opens.
+type SharedWarm = Arc<std::sync::Mutex<warm_pages::WarmPages>>;
+
+/// `Request::WarmMessages`: asks for `channel`'s newest page ahead of its open, unless it is on its way or held. The
+/// answer is held for the open, or delivered at once when the open already waits for it.
+fn warm_ahead(
+    warm: &SharedWarm,
+    client: Arc<Client>,
+    channel: u64,
+    updates: mpsc::UnboundedSender<Update>,
+) {
+    let start = warm
+        .lock()
+        .map(|mut warm| warm.warm(channel, std::time::Instant::now()));
+    let Ok(warm_pages::Warm::Start { seq }) = start else {
+        return;
+    };
+    let shared = warm.clone();
+    let task = tokio::spawn(async move {
+        match newest_page(&client, channel).await {
+            Ok((page, started_ms)) => {
+                let waited = shared.lock().ok().and_then(|mut warm| {
+                    warm.arrived(seq, page, started_ms, std::time::Instant::now())
+                });
+                if let Some(page) = waited {
+                    let _ = updates.send(Update::Messages {
+                        channel,
+                        page,
+                        started_ms,
+                    });
+                } else {
+                    // Held: dropped once `HELD_FOR` has passed, even when nothing is hovered or opened after it.
+                    drop((client, updates));
+                    let expiry = warm_pages::HELD_FOR + std::time::Duration::from_secs(1);
+                    tokio::time::sleep(expiry).await;
+                    if let Ok(mut warm) = shared.lock() {
+                        warm.drop_expired(std::time::Instant::now());
+                    }
+                }
+            }
+            Err(error) => {
+                debug!(
+                    rate_limited = matches!(error, dc_http::Error::RateLimited { .. }),
+                    "a page asked for ahead did not load"
+                );
+                let waited = shared.lock().is_ok_and(|mut warm| {
+                    warm.failed(
+                        seq,
+                        warm_pages::rate_limit_wait(&error),
+                        std::time::Instant::now(),
+                    )
+                });
+                if waited {
+                    load_messages(&client, channel, &updates).await;
+                }
+            }
+        }
+    });
+    if let Ok(mut warm) = warm.lock() {
+        warm.started(seq, task.abort_handle());
+    }
+}
+
+/// `Request::LoadMessages` of `channel` (its open) takes what was asked ahead: waits for the request on its way, or
+/// delivers the held page (and asks again behind one that may miss changes). Returns `false` when nothing was asked
+/// ahead and the load goes on as usual.
+fn claim_ahead(
+    warm: &SharedWarm,
+    client: &Arc<Client>,
+    channel: u64,
+    updates: &mpsc::UnboundedSender<Update>,
+) -> bool {
+    let claim = warm
+        .lock()
+        .map(|mut warm| warm.claim(channel, std::time::Instant::now()))
+        .unwrap_or(warm_pages::Claim::Fetch);
+    match claim {
+        warm_pages::Claim::Fetch => false,
+        warm_pages::Claim::Wait => true,
+        warm_pages::Claim::Deliver { page, started_ms } => {
+            let _ = updates.send(Update::Messages {
+                channel,
+                page,
+                started_ms,
+            });
+            true
+        }
+        warm_pages::Claim::DeliverThenFetch { page, started_ms } => {
+            let _ = updates.send(Update::Messages {
+                channel,
+                page,
+                started_ms,
+            });
+            let (client, updates) = (client.clone(), updates.clone());
+            tokio::spawn(async move {
+                load_messages(&client, channel, &updates).await;
+            });
+            true
+        }
+    }
+}
+
 /// `GET /channels/{id}/messages`, the newest page, delivered as `Update::Messages` (or `MessagesFailed`).
 async fn load_messages(
     client: &Client,
@@ -3138,13 +3495,8 @@ async fn load_messages(
     updates: &mpsc::UnboundedSender<Update>,
 ) -> bool {
     crate::start_trace::mark("msgs_req");
-    let started_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or_default();
-    let route = format!("/channels/{channel}/messages?limit={MESSAGE_PAGE}");
-    match client.get_hedged(&route, PAGE_HEDGE_AFTER).await {
-        Ok(page) => {
+    match newest_page(client, channel).await {
+        Ok((page, started_ms)) => {
             crate::start_trace::mark("msgs_recv");
             let _ = updates.send(Update::Messages {
                 channel,
@@ -3396,13 +3748,28 @@ fn dispatch_rest_request(
             }
             Err(error) => {
                 warn!("{} failed: {error}", dc_http::redact::url(&route));
-                json!({"ok": false, "status": 0, "body": null})
+                rest_failure_report(&error)
             }
         };
         if let Some(key) = key {
             let _ = updates.send(Update::Fetched { key, body: report });
         }
     });
+}
+
+/// The envelope of a request that got no usable answer: status 0, and `rate_limited` with the last wait asked for
+/// when every attempt (or the only one, for a request sent once) was answered 429.
+fn rest_failure_report(error: &dc_http::Error) -> Value {
+    match error {
+        dc_http::Error::RateLimited { retry_after, .. } => json!({
+            "ok": false,
+            "status": 0,
+            "body": null,
+            "rate_limited": true,
+            "retry_after": retry_after,
+        }),
+        _ => json!({"ok": false, "status": 0, "body": null}),
+    }
 }
 
 pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests: RequestQueue) {
@@ -3463,6 +3830,8 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
     let forward = updates.clone();
     let gw_client = client.clone();
     let start_page = Arc::new(std::sync::Mutex::new(StartPage::None));
+    let warm: SharedWarm = Arc::new(std::sync::Mutex::new(warm_pages::WarmPages::default()));
+    let gw_warm = warm.clone();
     let in_flight_fetches = InFlightFetches::default();
     let ready_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_ready = ready_seen.clone();
@@ -3488,6 +3857,17 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         _ => {}
                     }
                     let connected = matches!(name.as_str(), "READY" | "RESUMED");
+                    if name == "READY" {
+                        if let Ok(mut warm) = gw_warm.lock() {
+                            warm.all_stale();
+                        }
+                    } else if warm_pages::makes_page_stale(&name)
+                        && let Some(channel) =
+                            data["channel_id"].as_str().and_then(|id| id.parse().ok())
+                        && let Ok(mut warm) = gw_warm.lock()
+                    {
+                        warm.stale(channel);
+                    }
                     if connected {
                         saw_ready.store(true, std::sync::atomic::Ordering::SeqCst);
                         if disconnected && ever_ready {
@@ -3511,6 +3891,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 Event::Reconnecting { delay } => {
                     warn!("gateway reconnecting in {delay:?}");
                     disconnected = true;
+                    if let Ok(mut warm) = gw_warm.lock() {
+                        warm.all_stale();
+                    }
                     GATEWAY_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::GatewayConnected(false));
                     let _ = forward.send(Update::GatewayReconnecting {
@@ -3523,6 +3906,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 }
                 Event::Closed { .. } => {
                     disconnected = true;
+                    if let Ok(mut warm) = gw_warm.lock() {
+                        warm.all_stale();
+                    }
                     GATEWAY_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
                     let _ = forward.send(Update::GatewayConnected(false));
                 }
@@ -3558,6 +3944,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 }
             }
             Request::LoadMessages { channel } => {
+                if claim_ahead(&warm, &client, channel, &updates) {
+                    continue;
+                }
                 let ready = ready_seen.load(std::sync::atomic::Ordering::SeqCst);
                 let used = start_page
                     .lock()
@@ -3631,6 +4020,12 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             }
                         }
                     });
+                }
+            }
+            Request::WarmMessages { channel } => {
+                // Before READY the start page (`StartPage`) owns the first loads.
+                if ready_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                    warm_ahead(&warm, client, channel, updates);
                 }
             }
             Request::FetchMessages { spec } => {
@@ -4150,19 +4545,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 add,
                 location,
                 burst,
+                user,
             } => {
                 tokio::spawn(async move {
-                    let route = format!(
-                        "/channels/{channel}/messages/{message}/reactions/{}/@me?location={}&type={}",
-                        percent_encode(&emoji),
-                        percent_encode(location),
-                        u8::from(burst),
-                    );
-                    let method = if add {
-                        reqwest::Method::PUT
-                    } else {
-                        reqwest::Method::DELETE
-                    };
+                    let (method, route) =
+                        reaction_request(channel, message, &emoji, add, location, burst, user);
                     if let Err(error) = client.request(method, &route, None).await {
                         warn!("reaction failed: {error}");
                         let _ = updates.send(Update::ReactFailed {
@@ -4170,6 +4557,8 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             message,
                             emoji,
                             add,
+                            burst,
+                            user,
                         });
                     }
                 });
@@ -5165,6 +5554,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let _flight = flight;
                     // A `data:` picture (UserPFP's uploaded avatars) is decoded here, never fetched.
                     if let Some(bytes) = data_url_bytes(&url) {
+                        crate::latency::image_bytes(&key, crate::latency::Source::Inline);
                         let _ = updates.send(Update::Image { key, bytes });
                         return;
                     }
@@ -5172,6 +5562,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     if let Some(bytes) =
                         crate::plugins::message_logger_enhanced::saved_image_bytes(&url)
                     {
+                        crate::latency::image_bytes(&key, crate::latency::Source::Inline);
                         let _ = updates.send(Update::Image { key, bytes });
                         return;
                     }
@@ -5190,6 +5581,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             let flattened_anim = is_shop_animated_url(&url)
                                 && !crate::ui::gif_tiles::animated(&cached.bytes);
                             if !flattened_anim {
+                                crate::latency::image_bytes(&key, crate::latency::Source::Disk);
                                 let _ = updates.send(Update::Image {
                                     key: key.clone(),
                                     bytes: cached.bytes,
@@ -5211,6 +5603,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             .await
                             .flatten();
                             if let Some(still) = still {
+                                crate::latency::image_bytes(&key, crate::latency::Source::Disk);
                                 let _ = updates.send(Update::Image {
                                     key: key.clone(),
                                     bytes: still.bytes,
@@ -5259,6 +5652,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                         );
                                     });
                                 }
+                                crate::latency::image_bytes(&key, crate::latency::Source::Disk);
                                 let _ = updates.send(Update::Image {
                                     key: key.clone(),
                                     bytes,
@@ -5324,56 +5718,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             };
                             let _slot = IMAGE_FETCHES.acquire().await;
                             #[cfg(feature = "capture")]
-                            let started = std::time::Instant::now();
-                            // The client has no timeout of its own: a request that stalls would hold its slot for ever
-                            // and its picture would never arrive. It fails after `timeout` instead (`IMAGE_PICKER_TIMEOUT`
-                            // for picker tiles, `IMAGE_TIMEOUT` elsewhere), and the UI asks again.
-                            let timeout = image_fetch_timeout(&key);
-                            let mut answer = tokio::time::timeout(
-                                timeout,
-                                client.fetch_public_hedged(&url, IMAGE_HEADER_HEDGE),
-                            )
-                            .await;
-                            // Signed Discord CDN attachment URLs (`?ex=...`) expire after hours in a long-running
-                            // session: refresh via `POST /attachments/refresh-urls` once on 403/404 and retry.
-                            if let Ok(Err(ref error)) = answer
-                                && matches!(http_status(error), 403 | 404)
-                                && is_refreshable_discord_attachment_url(&url)
-                                && let Some(refreshed) =
-                                    refresh_discord_attachment_url(&client, &url).await
-                            {
-                                answer = tokio::time::timeout(
-                                    timeout,
-                                    client.fetch_public_hedged(&refreshed, IMAGE_HEADER_HEDGE),
-                                )
-                                .await;
-                            }
-                            #[cfg(feature = "capture")]
-                            note_image_timing(&key, &url, asked, started, &answer);
-                            let raw_fetched = match answer {
-                                Ok(Ok(fetched)) => Ok(fetched.bytes),
-                                Ok(Err(error)) => {
-                                    let status = http_status(&error);
-                                    Err((error.to_string(), status))
-                                }
-                                Err(_) => {
-                                    if dc_http::plain::is_discord_url(&url) {
-                                        client.reset_host_pool(&url);
-                                    }
-                                    Err((format!("no answer in {} s", timeout.as_secs()), 0))
-                                }
-                            };
-                            // A body cut short (a connection dropped mid-transfer) would be stored and fail to decode for
-                            // good, on disk too: it is a failure to retry instead.
-                            let checked = raw_fetched.and_then(|bytes| {
-                                if crate::ui::image_retry::complete(&bytes)
-                                    || same_length_again(&url, bytes.len())
-                                {
-                                    Ok(bytes)
-                                } else {
-                                    Err((format!("body cut short at {} bytes", bytes.len()), 0))
-                                }
-                            });
+                            let checked = download_image(&client, &key, &url, asked).await;
+                            #[cfg(not(feature = "capture"))]
+                            let checked = download_image(&client, &key, &url).await;
                             let shared = checked
                                 .as_ref()
                                 .map(|b| Arc::new(b.clone()))
@@ -5382,6 +5729,9 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             checked
                         }
                     };
+                    if fetched.is_ok() {
+                        crate::latency::image_bytes(&key, crate::latency::Source::Network);
+                    }
                     match fetched {
                         // (`nitro-art:gift-box` is the Gift Inventory's PNG, a different picture.)
                         Ok(bytes)
@@ -5928,11 +6278,9 @@ pub(crate) fn is_lottie_still(key: &str, url: &str) -> bool {
             .is_some_and(|path| path.ends_with(".json"))
 }
 
+/// What a picture read from the disk cache is drawn from. The cache itself discards a copy cut short
+/// (`art_cache::read_from`).
 fn cached_image_bytes(key: &str, lottie_still: bool, bytes: Vec<u8>) -> Option<Vec<u8>> {
-    // A file cut short on disk (written by a build before the completeness check) is fetched again.
-    if !crate::ui::image_retry::complete(&bytes) {
-        return None;
-    }
     if lottie_still {
         return crate::lottie::first_frame_png(&bytes, 192);
     }
@@ -6486,6 +6834,8 @@ async fn add_attachments(
             path,
             name: String::new(),
             description: None,
+            is_clip: false,
+            clip: None,
         })
         .collect();
     if uploads.is_empty() {
@@ -7006,7 +7356,282 @@ async fn song_spotlight_http(
 }
 
 #[cfg(test)]
+mod reaction_request_tests {
+    use super::reaction_request;
+
+    #[test]
+    fn adding_puts_the_account_s_own_reaction() {
+        let (method, route) = reaction_request(1, 2, "blob:9", true, "Message", false, None);
+        assert_eq!(method, reqwest::Method::PUT);
+        assert_eq!(
+            route,
+            "/channels/1/messages/2/reactions/blob:9/@me?location=Message&type=0"
+        );
+    }
+
+    #[test]
+    fn removing_deletes_on_the_typed_route() {
+        let (method, route) = reaction_request(1, 2, "\u{1f602}", false, "Message", true, None);
+        assert_eq!(method, reqwest::Method::DELETE);
+        assert_eq!(
+            route,
+            "/channels/1/messages/2/reactions/%F0%9F%98%82/1/@me?location=Message&burst=true"
+        );
+        let (_, route) = reaction_request(1, 2, "x", false, "Message", false, Some(77));
+        assert_eq!(
+            route,
+            "/channels/1/messages/2/reactions/x/0/77?location=Message&burst=false"
+        );
+    }
+
+    /// A moderator's removal of someone else's reaction reaches a local server as the official client sends it.
+    #[test]
+    fn a_removal_of_someone_else_s_reaction_reaches_a_mock_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let seen = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let host = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mut buffer = [0_u8; 2048];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+                String::from_utf8_lossy(&seen).into_owned()
+            });
+            let client = dc_http::Client::new(
+                dc_proto::secrets::Token::new("fixture"),
+                dc_proto::identity::Identity::new(),
+            )
+            .unwrap()
+            .with_api_base(format!("http://{address}/api/v9"));
+            let (method, route) =
+                reaction_request(10, 20, "blob:9", false, "Message", false, Some(30));
+            client
+                .request(method, &route, None)
+                .await
+                .expect("the mock server takes it");
+            host.await.unwrap()
+        });
+        let line = seen.lines().next().unwrap_or_default();
+        assert_eq!(
+            line,
+            "DELETE /api/v9/channels/10/messages/20/reactions/blob:9/0/30?location=Message&burst=false HTTP/1.1"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    /// A picture host that misbehaves the way a very bad connection does, then recovers: by `phase`, it announces the
+    /// whole picture and drops the connection half-way, twice sends part of it as a body that ends with the connection
+    /// (no length announced, so only the picture's own segments tell), drops the connection before answering, answers
+    /// 503, and finally sends the picture. A JPEG cut short still decodes, as its top part.
+    #[test]
+    fn a_picture_cut_short_or_refused_is_a_failure_and_arrives_whole_once_the_host_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut whole = Vec::new();
+        image::RgbImage::from_fn(120, 120, |x, y| {
+            image::Rgb([x as u8 * 2, y as u8 * 2, (x ^ y) as u8])
+        })
+        .write_to(
+            &mut std::io::Cursor::new(&mut whole),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        assert!(crate::ui::image_retry::complete(&whole));
+        let picture = std::sync::Arc::new(whole);
+        let phase = std::sync::Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (served, picture_for_host) = (phase.clone(), picture.clone());
+            let host = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let (phase, picture) = (served.clone(), picture_for_host.clone());
+                    tokio::spawn(async move {
+                        let mut seen = Vec::new();
+                        let mut buffer = [0_u8; 2048];
+                        while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                            }
+                        }
+                        let step = phase.load(Ordering::SeqCst);
+                        // Each cut falls somewhere else, as on a real connection.
+                        let half = &picture[..picture.len() / 2 + step * 97];
+                        match step {
+                            0 => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\ncontent-length: {}\r\n\r\n",
+                                    picture.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(half).await;
+                            }
+                            1 | 2 => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\nconnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.write_all(half).await;
+                            }
+                            3 => {}
+                            4 => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            _ => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\ncontent-length: {}\r\n\r\n",
+                                    picture.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&picture).await;
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            let client = std::sync::Arc::new(
+                dc_http::Client::new(
+                    dc_proto::secrets::Token::new("fixture"),
+                    dc_proto::identity::Identity::new(),
+                )
+                .unwrap(),
+            );
+            let url = format!("http://{address}/image/album-art.jpg");
+            let fetch = |url: String| {
+                let client = client.clone();
+                async move {
+                    #[cfg(feature = "capture")]
+                    let answer = super::download_image(
+                        &client,
+                        "spotify-art",
+                        &url,
+                        std::time::Instant::now(),
+                    )
+                    .await;
+                    #[cfg(not(feature = "capture"))]
+                    let answer = super::download_image(&client, "spotify-art", &url).await;
+                    answer
+                }
+            };
+            // Cut short with its length announced, cut short twice where the body ends with the connection, dropped,
+            // refused: all failures worth asking again, and never a body.
+            for expected in ["cut short", "cut short", "cut short elsewhere", "dropped", "refused"] {
+                let answer = fetch(url.clone()).await;
+                let failure = answer.as_ref().map(Vec::len).expect_err(expected);
+                assert_eq!(
+                    crate::ui::image_retry::Failure::of_status(failure.1),
+                    crate::ui::image_retry::Failure::Transient,
+                    "{expected}: {failure:?}"
+                );
+                phase.fetch_add(1, Ordering::SeqCst);
+            }
+            // The host recovered: the whole picture arrives.
+            let answer = fetch(url.clone()).await.expect("the picture after recovery");
+            assert_eq!(answer, *picture);
+            host.abort();
+        });
+    }
+
+    /// A JPEG without its end marker (decoders draw it whole) served with a `Content-Length` it meets is taken on the
+    /// first try, kept on disk, and read back from there by the next run.
+    #[test]
+    fn a_jpeg_without_its_end_marker_served_whole_is_taken_and_kept_across_a_restart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([x as u8 * 4, y as u8 * 4, 5]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        jpeg.truncate(jpeg.len() - 2);
+        assert!(!crate::ui::image_retry::complete(&jpeg));
+        assert!(image::load_from_memory(&jpeg).is_ok());
+        let picture = std::sync::Arc::new(jpeg);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fetched = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let served = picture.clone();
+            let host = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let picture = served.clone();
+                    tokio::spawn(async move {
+                        let mut seen = Vec::new();
+                        let mut buffer = [0_u8; 2048];
+                        while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                            }
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\ncontent-length: {}\r\n\r\n",
+                            picture.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&picture).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            let client = dc_http::Client::new(
+                dc_proto::secrets::Token::new("fixture"),
+                dc_proto::identity::Identity::new(),
+            )
+            .unwrap();
+            let url = format!("http://{address}/image/no-end-marker.jpg");
+            #[cfg(feature = "capture")]
+            let answer =
+                super::download_image(&client, "spotify-art", &url, std::time::Instant::now())
+                    .await;
+            #[cfg(not(feature = "capture"))]
+            let answer = super::download_image(&client, "spotify-art", &url).await;
+            host.abort();
+            answer.expect("taken on the first try")
+        });
+        assert_eq!(fetched, *picture);
+
+        let dir = std::env::temp_dir().join(format!(
+            "gravecord-net-no-eoi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://i.scdn.co/image/no-end-marker";
+        // Written the way the image download writes what it took, then read as the next run reads it.
+        assert!(crate::ui::shop::art_cache::write_to(
+            &dir, url, None, &fetched, true
+        ));
+        let next_run = crate::ui::shop::art_cache::read_from(&dir, url, None).map(|hit| hit.bytes);
+        assert_eq!(next_run, Some(fetched));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn missing_notes_screens_and_indexes_are_not_failures() {
         use super::expected_empty_reply as empty;
@@ -7170,8 +7795,6 @@ Connection: close
             super::cached_image_bytes("gif:still", false, b"GIF89a;".to_vec()).unwrap(),
             b"GIF89a;"
         );
-        // A picture cut short on disk is fetched again instead of drawn.
-        assert!(super::cached_image_bytes("gif:cut", false, b"GIF89a".to_vec()).is_none());
     }
 
     #[test]
@@ -7365,6 +7988,17 @@ Connection: close
     }
 
     #[test]
+    fn a_rate_limited_request_says_so_in_its_envelope() {
+        let limited = crate::net::rest_failure_report(&dc_http::Error::RateLimited {
+            route: "/users/@me/relationships".to_owned(),
+            retry_after: Some(2.5),
+        });
+        assert_eq!(limited["status"], 0);
+        assert_eq!(limited["rate_limited"], true);
+        assert_eq!(limited["retry_after"], 2.5);
+    }
+
+    #[test]
     fn a_harness_run_cannot_write_to_the_account_unless_it_says_so() {
         let refused = |capture, allowed, method: Method, route: &str| {
             account_write_refused(capture, allowed, &method, route, None)
@@ -7489,6 +8123,45 @@ Connection: close
         assert_eq!(plain["content"], "@silently");
         assert_eq!(plain["flags"], 0);
     }
+
+    #[test]
+    fn rapid_nonces_are_strictly_increasing_and_unique() {
+        let mut prev = 0u64;
+        for _ in 0..32 {
+            let n: u64 = super::nonce().parse().expect("numeric snowflake nonce");
+            assert!(n > prev, "nonces must never collide within the same ms");
+            prev = n;
+        }
+    }
+
+    #[test]
+    fn clip_attachment_entry_carries_official_clip_fields() {
+        let meta = super::ClipUploadMeta {
+            title: Some("Clutch".to_owned()),
+            application_id: Some("123456".to_owned()),
+            created_at_iso: Some("2026-12-09T14:00:00Z".to_owned()),
+            participant_ids: vec!["111".to_owned(), "222".to_owned()],
+            events_timeline: Some(vec![serde_json::json!({
+                "timestamp_ms": 0,
+                "speaking": {"user_id": "111", "speaking_flags": 1}
+            })]),
+            ..Default::default()
+        };
+        let entry = super::attachment_entry_with_clip(
+            0,
+            "Clutch.mp4",
+            "abc/Clutch.mp4",
+            None,
+            true,
+            Some(&meta),
+        );
+        assert_eq!(entry["is_clip"], true);
+        assert_eq!(entry["title"], "Clutch");
+        assert_eq!(entry["application_id"], "123456");
+        assert_eq!(entry["clip_created_at"], "2026-12-09T14:00:00Z");
+        assert_eq!(entry["clip_participant_ids"], serde_json::json!(["111", "222"]));
+        assert_eq!(entry["clip_events_timeline"].as_array().unwrap().len(), 1);
+    }
 }
 
 /// The preview upload's body: `{thumbnail: "data:image/jpeg;base64,..."}`.
@@ -7587,12 +8260,16 @@ mod preview_tests {
             path: "cat.png".into(),
             name: "SPOILER_cat.png".to_owned(),
             description: Some("a cat".to_owned()),
+            is_clip: false,
+            clip: None,
         };
         assert_eq!(upload.filename(), "SPOILER_cat.png");
         let plain = Upload {
             path: "cat.png".into(),
             name: String::new(),
             description: None,
+            is_clip: false,
+            clip: None,
         };
         assert_eq!(plain.filename(), "cat.png");
         let entry = attachment_entry(0, &upload.filename(), "up/1", upload.description.as_deref());
@@ -7603,6 +8280,108 @@ mod preview_tests {
                 .get("description")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod send_local_tests {
+    use super::{Upload, send_local};
+    use crate::send_policy::{ChannelFacts, Followup, Outcome, clyde_notice, followup};
+    use crate::upload_flow::test_server::{Put, client, fixture, serve_with_messages};
+    use serde_json::{Value, json};
+
+    /// Sends `files` to channel 77 through a local server that answers the message create with `messages`, and
+    /// returns the outcome and the body of the create.
+    async fn send(files: &[Upload], messages: (u16, Value)) -> (Outcome, Value) {
+        let (origin, seen, server) = serve_with_messages(200, Put::Ok, messages).await;
+        let (updates, _keep) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = send_local(
+            &client(&origin),
+            77,
+            ("1450000000000000000", &updates),
+            "",
+            files,
+            None,
+            (&[], None, None),
+        )
+        .await;
+        server.abort();
+        let seen = seen.lock().unwrap().clone();
+        let created = seen
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/channels/77/messages")
+            .expect("the message create");
+        (outcome, serde_json::from_slice(&created.body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_plain_video_is_created_with_the_bare_attachment_entry() {
+        let path = fixture("send-plain.mp4", &[1; 512]);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let file = Upload {
+            path: path.clone(),
+            ..Upload::default()
+        };
+        let (outcome, created) = send(&[file], (200, json!({"id": "9"}))).await;
+        assert!(matches!(outcome, Outcome::Sent(_)));
+        assert_eq!(
+            created["attachments"],
+            json!([{"id": "0", "filename": name, "uploaded_filename": "up/abc/notes.txt"}])
+        );
+        assert_eq!(created["nonce"], "1450000000000000000");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_shared_clip_is_created_with_its_clip_fields() {
+        let path = fixture("send-clip.mp4", &[2; 512]);
+        let file = Upload {
+            path: path.clone(),
+            name: "Clip from Jan 2, 3_04 PM.mp4".to_owned(),
+            description: None,
+            is_clip: true,
+            clip: Some(super::ClipUploadMeta {
+                created_at_iso: Some("2023-11-14T22:13:20.000Z".to_owned()),
+                participant_ids: vec!["1001".to_owned()],
+                ..Default::default()
+            }),
+        };
+        let (outcome, created) = send(&[file], (200, json!({"id": "9"}))).await;
+        assert!(matches!(outcome, Outcome::Sent(_)));
+        assert_eq!(
+            created["attachments"],
+            json!([{
+                "id": "0",
+                "filename": "Clip from Jan 2, 3_04 PM.mp4",
+                "uploaded_filename": "up/abc/notes.txt",
+                "is_clip": true,
+                "clip_created_at": "2023-11-14T22:13:20.000Z",
+                "clip_participant_ids": ["1001"],
+            }])
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_refused_create_keeps_the_code_and_gets_the_default_notice() {
+        let path = fixture("send-refused.mp4", &[3; 512]);
+        let file = Upload {
+            path: path.clone(),
+            ..Upload::default()
+        };
+        let refusal = json!({"code": 50035, "message": "Invalid Form Body"});
+        let (outcome, _) = send(&[file], (400, refusal)).await;
+        let Outcome::Failed(failure) = outcome else {
+            panic!("a refused create fails the message");
+        };
+        assert_eq!((failure.status, failure.code), (Some(400), Some(50035)));
+        // `sendClydeError` of module 138399 with a code its table lacks: the default text.
+        assert_eq!(followup(&failure, false), Followup::Clyde(50035));
+        assert_eq!(
+            clyde_notice(50035, ChannelFacts::default()).name,
+            "SEND_FAILED (50035)"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -8313,5 +9092,156 @@ mod sheet_tests {
                 .join("/games?game_ids=1", "game-profile-batch:2".to_owned())
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod warm_page_replay_tests {
+    use super::{SharedWarm, Update, claim_ahead, warm_ahead, warm_pages};
+    use dc_http::Client;
+    use dc_proto::identity::Identity;
+    use dc_proto::secrets::Token;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    /// A server that answers every `GET /channels/<id>/messages?limit=50` with `page` after `delay`, as a recording is
+    /// replayed, and counts the requests (with the paths it saw).
+    pub(crate) async fn serve_page(
+        page: Value,
+        delay: Duration,
+    ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (counted, seen) = (count.clone(), paths.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (page, counted, seen) = (page.clone(), counted.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 4096];
+                    loop {
+                        let mut head = Vec::new();
+                        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut buffer).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => head.extend_from_slice(&buffer[..read]),
+                            }
+                        }
+                        let line = String::from_utf8_lossy(&head)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                        if path.contains("/messages") {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                        seen.lock().unwrap().push(path);
+                        tokio::time::sleep(delay).await;
+                        let body = page.to_string();
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (origin, count, paths)
+    }
+
+    pub(crate) fn client(origin: &str) -> Arc<Client> {
+        Arc::new(
+            Client::new(Token::new("fixture"), Identity::new())
+                .unwrap()
+                .with_api_base(origin.to_owned()),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_press_and_the_open_after_it_send_one_request() {
+        let page = json!([{"id": "101", "channel_id": "10", "content": "newest"}]);
+        let (origin, count, paths) = serve_page(page.clone(), Duration::from_millis(250)).await;
+        let client = client(&origin);
+        let warm: SharedWarm = Arc::default();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        // The row is pressed: the page is asked for.
+        warm_ahead(&warm, client.clone(), 10, updates.clone());
+        // A second press (or the pointer resting on the row) asks nothing more.
+        warm_ahead(&warm, client.clone(), 10, updates.clone());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // The click lands: the open's load waits for the answer on its way.
+        assert!(claim_ahead(&warm, &client, 10, &updates));
+        let update = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .expect("the page lands")
+            .unwrap();
+        let Update::Messages {
+            channel,
+            page: landed,
+            started_ms,
+        } = update
+        else {
+            panic!("a page of messages");
+        };
+        assert_eq!((channel, &landed), (10, &page));
+        assert!(started_ms > 0);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // The same request an open sends.
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            ["/channels/10/messages?limit=50"]
+        );
+        // Delivered once: the next load of the channel asks the server.
+        assert!(!claim_ahead(&warm, &client, 10, &updates));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_landed_before_the_click_is_drawn_without_a_request() {
+        let page = json!([{"id": "7", "channel_id": "20"}]);
+        let (origin, count, _) = serve_page(page.clone(), Duration::from_millis(10)).await;
+        let client = client(&origin);
+        let warm: SharedWarm = Arc::default();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        warm_ahead(&warm, client.clone(), 20, updates.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Nothing reached the view while the channel was only hovered.
+        assert!(received.try_recv().is_err());
+        assert!(claim_ahead(&warm, &client, 20, &updates));
+        let Ok(Update::Messages { page: landed, .. }) = received.try_recv() else {
+            panic!("delivered at the click");
+        };
+        assert_eq!(landed, page);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_edit_while_held_draws_the_page_and_asks_again() {
+        let page = json!([{"id": "7", "channel_id": "30"}]);
+        let (origin, count, _) = serve_page(page, Duration::from_millis(10)).await;
+        let client = client(&origin);
+        let warm: SharedWarm = Arc::default();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        warm_ahead(&warm, client.clone(), 30, updates.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        warm.lock().unwrap().stale(30);
+        assert!(claim_ahead(&warm, &client, 30, &updates));
+        for _ in 0..2 {
+            let update = tokio::time::timeout(Duration::from_secs(5), received.recv())
+                .await
+                .expect("two pages land")
+                .unwrap();
+            assert!(matches!(update, Update::Messages { channel: 30, .. }));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(warm_pages::makes_page_stale("MESSAGE_UPDATE"));
     }
 }

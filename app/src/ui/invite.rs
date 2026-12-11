@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 pub(super) const CREATE_KEY: &str = "invite-create";
-/// Thirty days, the default the recording sends.
-const MAX_AGE: u64 = 2_592_000;
+/// Seven days: the dialog's default, and the longest expiry the public invite route takes.
+const MAX_AGE: u64 = 604_800;
 /// `TOO_MANY_INVITES` (module 652215).
 const TOO_MANY_INVITES: u64 = 30016;
 /// `INVITES_HELP` (module 652215).
@@ -98,10 +98,10 @@ pub(crate) enum InviteSelect {
 }
 
 /// `MAX_AGE_OPTIONS` of module 558213 as `getMaxAgeOptions` (module 735547) keeps them: 14, 30 and 60 days only when
-/// the guild's default-expiration experiment names them. The recorded default is 30 days (`MAX_AGE`), so 30 days
-/// stays and 14 and 60 go.
-pub(super) const MAX_AGE_OPTIONS: [u64; 8] =
-    [1800, 3600, 21_600, 43_200, 86_400, 604_800, MAX_AGE, 0];
+/// the guild's default-expiration experiment names them. The app cannot read that experiment, and Discord answers 30
+/// days with "Invalid Form Body" (50035) when the guild lacks it, so only the week the route documents stays; 14, 30
+/// and 60 days go.
+pub(super) const MAX_AGE_OPTIONS: [u64; 7] = [1800, 3600, 21_600, 43_200, 86_400, MAX_AGE, 0];
 /// `MAX_USES_OPTIONS` of module 558213.
 pub(super) const MAX_USES_OPTIONS: [u64; 7] = [0, 1, 5, 10, 25, 50, 100];
 
@@ -334,17 +334,23 @@ impl Root {
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
+            // a new query means new rows, and each row asks for its own avatar.
+            let mut rows_changed = false;
             if let Some(invite) = this.invite.as_mut() {
                 match event {
                     EditorEvent::Edited => {
                         invite.query = editor.read(cx).text().to_owned();
                         invite.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                        rows_changed = true;
                     }
                     EditorEvent::Submit(text) => {
                         editor.update(cx, |editor, _| editor.set_text(text))
                     }
                     EditorEvent::Cancel => this.invite = None,
                 }
+            }
+            if rows_changed {
+                this.request_images();
             }
             cx.notify();
         });
@@ -410,6 +416,9 @@ impl Root {
                 body: Some(body),
             });
         }
+        // The rows ask for their avatars (`invite_row`), and nothing on the chat screen asks for them: the picture
+        // requests are made here and on each search change.
+        self.request_images();
         cx.notify();
     }
 
@@ -1334,28 +1343,13 @@ impl Root {
         )
     }
 
-    pub(super) fn invite_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let invite = self.invite.as_ref()?;
-        if invite.page == InvitePage::Settings {
-            return self.invite_settings_modal(cx);
-        }
-        let guild_name = self
-            .invite_guild()
-            .map(|guild| guild.name.clone())
-            .unwrap_or_default();
-        let channel_name = self
-            .invite_guild()
-            .and_then(|guild| {
-                guild
-                    .channels
-                    .iter()
-                    .find(|channel| channel.id == invite.channel)
-            })
-            .map(|channel| channel.name.clone())
-            .unwrap_or_default();
+    /// The people the dialog offers: friends, then the people of DMs that have a message. Whoever is already in the
+    /// server is left out (`Us` of module 735547), so is a system DM, and the search narrows the rest.
+    pub(super) fn invite_people(&self) -> Vec<User> {
+        let Some(invite) = self.invite.as_ref() else {
+            return Vec::new();
+        };
         let query = invite.query.trim().to_lowercase();
-        // Friends, then the people of open DMs, as the official list offers them. Without a query, `Us` of module
-        // 735547 leaves out whoever is already in the server (`P`: the member store), bots, and DMs without a message.
         let guild = self.invite_guild().map(|guild| guild.id);
         let member = |user: &User| {
             query.is_empty() && guild.is_some_and(|guild| self.stores.members.get(guild, user.id).is_some())
@@ -1400,6 +1394,30 @@ impl Root {
                 || user.display_name().to_lowercase().contains(&query)
                 || user.username.to_lowercase().contains(&query)
         });
+        people
+    }
+
+    pub(super) fn invite_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let invite = self.invite.as_ref()?;
+        if invite.page == InvitePage::Settings {
+            return self.invite_settings_modal(cx);
+        }
+        let guild_name = self
+            .invite_guild()
+            .map(|guild| guild.name.clone())
+            .unwrap_or_default();
+        let channel_name = self
+            .invite_guild()
+            .and_then(|guild| {
+                guild
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == invite.channel)
+            })
+            .map(|channel| channel.name.clone())
+            .unwrap_or_default();
+        let query = invite.query.trim().to_lowercase();
+        let people = self.invite_people();
         let rows: Vec<AnyElement> = people
             .iter()
             .map(|user| self.invite_row(user, cx))
@@ -1927,7 +1945,6 @@ mod tests {
                 "12 hours",
                 "1 day",
                 "7 days",
-                "30 days",
                 "Never"
             ]
         );
@@ -1943,7 +1960,7 @@ mod tests {
         );
         assert_eq!(
             expiry_line(MAX_AGE, 0),
-            "Your invite link expires in 30 days."
+            "Your invite link expires in 7 days."
         );
         assert_eq!(
             expiry_line(86_400, 1),

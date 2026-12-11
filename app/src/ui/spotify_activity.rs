@@ -372,6 +372,69 @@ impl Root {
         cx.notify();
     }
 
+    /// A background sync play or seek failed. Only the session's current command changes its phase; a rate
+    /// limit retries once its wait is over, a missing device once one is active again (`spotify_devices_changed`).
+    pub(super) fn spotify_sync_failed(
+        &mut self,
+        generation: u64,
+        reason: FailureReason,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .stores
+            .spotify
+            .syncing_with()
+            .is_none_or(|sync| sync.generation != generation)
+        {
+            return;
+        }
+        let now = dc_http::spotify::server_now_ms();
+        let (issue, retry_at) = match reason {
+            FailureReason::PremiumRequired => {
+                self.stop_listen_along(cx);
+                self.spotify_actions.premium_dialog = true;
+                cx.notify();
+                return;
+            }
+            // The revoke dispatch that follows removes the account and the session with it.
+            FailureReason::Revoked => return,
+            FailureReason::RateLimited(wait) => (
+                SyncIssue::RateLimited,
+                Some(now.saturating_add(wait.as_millis().min(i64::MAX as u128) as i64)),
+            ),
+            FailureReason::NoActiveDevice => (SyncIssue::DeviceUnavailable, None),
+            FailureReason::DeviceIgnored
+            | FailureReason::Restricted
+            | FailureReason::Transport
+            | FailureReason::Status(_) => (SyncIssue::Transport, None),
+        };
+        tracing::info!("Spotify listen along command failed; waiting to resync");
+        if !self
+            .stores
+            .spotify
+            .sync_command_failed(generation, issue, retry_at)
+        {
+            return;
+        }
+        if let Some(at) = retry_at {
+            let wait = Duration::from_millis(u64::try_from(at.saturating_sub(now)).unwrap_or(0));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .stores
+                        .spotify
+                        .take_reconnect(dc_http::spotify::server_now_ms().max(at))
+                    {
+                        this.listen_along_recheck(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     fn handle_sync_step(&mut self, step: SyncStep, cx: &mut Context<Self>) {
         match step {
             SyncStep::Nothing => {}
@@ -513,6 +576,17 @@ impl Root {
         self.update_spotify_member_subscription();
         self.spotify_sync_hint();
         self.spotify_presence_changed(cx);
+        cx.notify();
+    }
+
+    /// Opens or closes the Listen Along bar's device list, refreshing every connected account's devices on open.
+    pub(super) fn toggle_listen_along_device_picker(&mut self, cx: &mut Context<Self>) {
+        self.spotify_actions.device_picker_open = !self.spotify_actions.device_picker_open;
+        if self.spotify_actions.device_picker_open {
+            for account in self.stores.spotify.connected_account_ids() {
+                self.spotify_perform(0, Operation::RefreshDevices(account));
+            }
+        }
         cx.notify();
     }
 
@@ -960,6 +1034,14 @@ impl Root {
     }
 
     pub(super) fn spotify_devices_changed(&mut self, cx: &mut Context<Self>) {
+        // A session that lost its device, or waited out a rate limit, tries again (`take_reconnect`).
+        if self
+            .stores
+            .spotify
+            .take_reconnect(dc_http::spotify::server_now_ms())
+        {
+            self.listen_along_recheck(cx);
+        }
         if !self
             .spotify_actions
             .pending
@@ -1188,46 +1270,9 @@ impl Root {
 
     pub(super) fn spotify_reply(&mut self, request: u64, reply: Reply, cx: &mut Context<Self>) {
         if request == 0 {
-            // Background sync reply (host track switch / seek / auto-drift).
-            let account = self
-                .stores
-                .spotify
-                .syncing_with()
-                .map(|sync| sync.account_id.clone());
-            match reply {
-                Reply::PremiumRequired | Reply::Failed(FailureReason::PremiumRequired) => {
-                    self.stop_listen_along(cx);
-                    self.spotify_actions.premium_dialog = true;
-                }
-                Reply::RateLimited(wait) | Reply::Failed(FailureReason::RateLimited(wait)) => {
-                    if let Some(acc) = account {
-                        let retry_at = dc_http::spotify::server_now_ms()
-                            .saturating_add(wait.as_millis().min(i64::MAX as u128) as i64);
-                        self.stores.spotify.set_sync_reconnecting(
-                            &acc,
-                            SyncIssue::RateLimited,
-                            Some(retry_at),
-                        );
-                    }
-                }
-                Reply::Failed(FailureReason::NoActiveDevice) => {
-                    if let Some(acc) = account {
-                        self.stores.spotify.set_sync_reconnecting(
-                            &acc,
-                            SyncIssue::DeviceUnavailable,
-                            None,
-                        );
-                    }
-                }
-                Reply::Failed(FailureReason::Transport | FailureReason::Status(_)) => {
-                    if let Some(acc) = account {
-                        self.stores
-                            .spotify
-                            .set_sync_reconnecting(&acc, SyncIssue::Transport, None);
-                    }
-                }
-                _ => {}
-            }
+            // Background commands share request 0 (sync play and seek, the delayed host pause, repeat restore,
+            // device refreshes, player controls). Their replies never move the Listen Along session: a failed sync
+            // command arrives separately with its generation (`spotify_sync_failed`).
             cx.notify();
             return;
         }
@@ -1516,8 +1561,32 @@ impl Root {
                 )),
                 cx,
             );
-
+            let resync_btn = self.with_tip(
+                "listen-along-resync-tip",
+                tooltip::Tip::text("Re-sync playback", tooltip::Side::Top),
+                panel_btn("listen-along-resync", "overlay_refresh")
+                    .when(is_drifted, |button| {
+                        button.bg(color("--control-secondary-background-hover"))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.resync_listen_along(cx);
+                    })),
+                cx,
+            );
             let picker_open = self.spotify_actions.device_picker_open;
+            let device_btn = self.with_tip(
+                "listen-along-device-tip",
+                tooltip::Tip::text("Switch Spotify device", tooltip::Side::Top),
+                panel_btn("listen-along-device", "golive_tab_devices")
+                    .when(picker_open, |button| {
+                        button.bg(color("--control-secondary-background-hover"))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_listen_along_device_picker(cx);
+                    })),
+                cx,
+            );
+
             let device_picker = picker_open.then(|| {
                 let devices: Vec<(String, String, String, String, bool)> = self
                     .stores
@@ -1658,14 +1727,7 @@ impl Root {
                     .on_mouse_up(
                         gpui::MouseButton::Right,
                         cx.listener(|this, _, _, cx| {
-                            this.spotify_actions.device_picker_open =
-                                !this.spotify_actions.device_picker_open;
-                            if this.spotify_actions.device_picker_open {
-                                for account in this.stores.spotify.connected_account_ids() {
-                                    this.spotify_perform(0, Operation::RefreshDevices(account));
-                                }
-                            }
-                            cx.notify();
+                            this.toggle_listen_along_device_picker(cx);
                             cx.stop_propagation();
                         }),
                     )
@@ -1722,6 +1784,8 @@ impl Root {
                                     .ml(px(4.))
                                     .flex()
                                     .items_center()
+                                    .child(resync_btn)
+                                    .child(device_btn)
                                     .child(stop_btn),
                             ),
                     )

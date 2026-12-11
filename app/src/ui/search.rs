@@ -10,8 +10,8 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use dc_state::{Id, Message};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, StyledText, Subscription,
-    TextRun, Window, deferred, div, img, prelude::*, px,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, SharedString, StyledText,
+    Subscription, TextRun, Window, deferred, div, img, prelude::*, px,
 };
 
 mod inline;
@@ -333,10 +333,25 @@ impl Root {
     }
 
     /// Capture only: `search last` names the last request; `search answer <total>` answers it as the server would
-    /// (no messages), in the shape of the route it went to.
+    /// (no messages), in the shape of the route it went to; `search state` reads the field, the query of the last
+    /// search, the number of searches sent and whether the filters popout is open.
     #[cfg(feature = "capture")]
-    pub(crate) fn script_search(&mut self, words: &[&str]) -> String {
+    pub(crate) fn script_search(&mut self, words: &[&str], cx: &App) -> String {
         match words {
+            ["state"] => self.search.as_ref().map_or_else(
+                || "no search".to_owned(),
+                |search| {
+                    let field = search.field.read(cx);
+                    format!(
+                        "field={:?} caret={:?} searched={:?} requests={} popout={}",
+                        field.text(),
+                        field.collapsed_caret(),
+                        search.shown,
+                        search.request_generation,
+                        search.focused,
+                    )
+                },
+            ),
             ["last"] => self
                 .search
                 .as_ref()
@@ -358,7 +373,7 @@ impl Root {
                 self.fetched.insert(RESULTS_KEY.to_owned(), answer);
                 format!("answered with {total}")
             }
-            _ => "usage: search last | search answer <total>".to_owned(),
+            _ => "usage: search last | search answer <total> | search state".to_owned(),
         }
     }
 
@@ -376,21 +391,22 @@ impl Root {
             field.set_ellipsis_placeholder(true);
             field.set_reports_all_edits(true);
             field.set_single_line(true);
+            // Enter leaves the query as typed, trailing space included (module 586944 `K` never edits it).
+            field.set_keeps_text(true);
             field.set_token_fallback(tokens::lenient);
             field
         });
-        let events = cx.subscribe_in(&field, window, |this, editor, event: &EditorEvent, window, cx| {
+        let events = cx.subscribe(&field, |this, editor, event: &EditorEvent, cx| {
             match event {
-                EditorEvent::Submit(text) => {
-                    editor.update(cx, |editor, _| editor.set_text(text));
-                    this.run_search(text.clone(), cx);
-                    if this.search.as_ref().is_some_and(|search| !search.focused) {
-                        window.focus(&this.focus, cx);
-                    }
+                // Module 586944 `K`: the search runs and `B` closes the filters popout, but the field keeps the
+                // focus, so the query can be edited and searched again.
+                EditorEvent::Submit(_) => {
+                    let query = editor.read(cx).text().trim().to_owned();
+                    this.run_search(query, cx);
                 }
                 EditorEvent::Cancel => this.clear_search(cx),
                 EditorEvent::Edited => {
-                    this.refresh_search_tokens(editor, cx);
+                    this.refresh_search_tokens(&editor, cx);
                     if let Some(search) = this.search.as_mut() {
                         search.focused = true;
                         search.selected_option = 0;
@@ -453,8 +469,25 @@ impl Root {
     }
 
     pub(super) fn search_placeholder(&self) -> String {
-        if self.current_dm().is_some() {
-            dc_intl::t!("m7OrlR").to_owned()
+        // Module 586944: "Search <name>" for the channel searched, a DM by its person's tag (`E3` of module 822382,
+        // `getUserTag`) and a group DM by its name; "Search in DMs" is the search of all DMs.
+        if let Some(channel) = self.current_dm() {
+            let name = if channel.kind == 1 {
+                channel
+                    .recipients
+                    .first()
+                    .and_then(|id| self.stores.users.get(id))
+                    .map(|user| match user.discriminator.as_str() {
+                        "" | "0" => user.username.clone(),
+                        legacy => format!("{}#{legacy}", user.username),
+                    })
+            } else {
+                Some(self.private_channel_name(channel))
+            };
+            match name {
+                Some(name) => dc_intl::t!("LDZtFO", name = name.as_str()).to_owned(),
+                None => dc_intl::t!("m7OrlR").to_owned(),
+            }
         } else {
             dc_intl::t!(
                 "LDZtFO",
@@ -489,6 +522,33 @@ impl Root {
         window.focus(&gpui::Focusable::focus_handle(field.read(cx), cx), cx);
         if let Some(search) = self.search.as_mut() {
             search.focused = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn search_field_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search.as_ref().is_some_and(|search| {
+            gpui::Focusable::focus_handle(search.field.read(cx), cx).is_focused(window)
+        })
+    }
+
+    /// Escape in the message search field (module 586944 `X`). A typed query is cleared and the filters popout opens
+    /// (`Y(""), I(!0)`), the field keeping the focus. An empty one takes the focus off the field (`q`); its blur (`B`)
+    /// finds no query and cleans the search up, which closes the results.
+    pub(super) fn search_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        if search.field.read(cx).text().is_empty() {
+            self.clear_search(cx);
+            window.focus(&self.focus, cx);
+        } else {
+            search.field.update(cx, |field, cx| {
+                field.set_text("");
+                cx.notify();
+            });
+            search.focused = true;
+            search.selected_option = 0;
         }
         cx.notify();
     }
@@ -1701,5 +1761,147 @@ mod tests {
                 ("secret rust", false, false),
             ]
         );
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod focus_tests {
+    use super::Root;
+    use crate::net::{Request, RequestQueue, request_channel};
+    use gpui::{AppContext, Entity, Focusable, VisualTestContext};
+
+    const GUILD: dc_state::Id = 81_384_788_765_712_384;
+
+    fn root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
+        let (requests, queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| Root::new(requests, updates, cx)));
+        root.update_in(cx, |root, window, cx| {
+            root.guild = Some(GUILD);
+            root.focus_search(window, cx);
+        });
+        (root, queue, cx)
+    }
+
+    fn field(root: &Entity<Root>, cx: &mut VisualTestContext) -> Entity<crate::editor::Editor> {
+        root.read_with(cx, |root, _| root.search.as_ref().unwrap().field.clone())
+    }
+
+    fn type_and_enter(root: &Entity<Root>, text: &str, cx: &mut VisualTestContext) {
+        let field = field(root, cx);
+        field.update(cx, |field, cx| field.insert(text, cx));
+        assert!(
+            root.read_with(cx, |root, _| root.search.as_ref().unwrap().focused),
+            "typing opens the filters popout"
+        );
+        field.update(cx, |field, cx| field.submit(cx));
+        cx.run_until_parked();
+    }
+
+    fn searched(queue: &mut RequestQueue) -> Vec<String> {
+        std::iter::from_fn(|| queue.try_recv())
+            .filter_map(|request| match request {
+                Request::Fetch { route, .. } if route.contains("/messages/search?") => Some(route),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_field_kept(root: &Entity<Root>, text: &str, cx: &mut VisualTestContext) {
+        let field = field(root, cx);
+        let (focused, root_focused, kept, caret, popout) = cx.update(|window, cx| {
+            let editor = field.read(cx);
+            (
+                editor.focus_handle(cx).is_focused(window),
+                root.read(cx).focus.is_focused(window),
+                editor.text().to_owned(),
+                editor.collapsed_caret(),
+                root.read(cx).search.as_ref().unwrap().focused,
+            )
+        });
+        assert!(focused, "the search field keeps the focus after Enter");
+        assert!(
+            !root_focused,
+            "the window's own handle does not take the focus"
+        );
+        assert_eq!(kept, text, "the query stays in the field");
+        assert_eq!(
+            caret,
+            Some(text.len()),
+            "the caret is at the end of the query"
+        );
+        assert!(!popout, "the search closes the filters popout");
+    }
+
+    #[gpui::test]
+    fn enter_searches_and_the_field_keeps_the_focus(cx: &mut gpui::TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+
+        type_and_enter(&root, "hello", cx);
+        assert_field_kept(&root, "hello", cx);
+        let first = searched(&mut queue);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(
+            first[0].starts_with(&format!("/guilds/{GUILD}/messages/search?content=hello&")),
+            "{first:?}"
+        );
+
+        // Typing again goes to the field, and Enter sends a second search with the edited query.
+        type_and_enter(&root, " world", cx);
+        assert_field_kept(&root, "hello world", cx);
+        let second = searched(&mut queue);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!(second[0].contains("content=hello%20world&"), "{second:?}");
+
+        // A trailing space stays in the field, so the next word starts after it; the search trims it.
+        type_and_enter(&root, " ", cx);
+        assert_field_kept(&root, "hello world ", cx);
+        let third = searched(&mut queue);
+        assert_eq!(third.len(), 1, "{third:?}");
+        assert!(third[0].contains("content=hello%20world&"), "{third:?}");
+    }
+
+    #[gpui::test]
+    fn escape_clears_the_query_then_leaves_the_field_and_closes_the_results(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, mut queue, cx) = root(cx);
+        type_and_enter(&root, "hello", cx);
+        assert_eq!(searched(&mut queue).len(), 1);
+        let field = field(&root, cx);
+
+        // A typed query: cleared, the popout opens and the field keeps the focus; the results stay.
+        root.update_in(cx, |root, window, cx| root.search_escape(window, cx));
+        let (focused, text) = cx.update(|window, cx| {
+            let editor = field.read(cx);
+            (
+                editor.focus_handle(cx).is_focused(window),
+                editor.text().to_owned(),
+            )
+        });
+        assert!(focused);
+        assert_eq!(text, "");
+        root.read_with(cx, |root, _| {
+            let search = root.search.as_ref().unwrap();
+            assert!(search.focused, "the filters popout opens");
+            assert_eq!(
+                search.shown.as_deref(),
+                Some("hello"),
+                "the results stay open"
+            );
+        });
+
+        // An empty query: the field gives the focus up and the results close.
+        root.update_in(cx, |root, window, cx| root.search_escape(window, cx));
+        cx.run_until_parked();
+        let focused = cx.update(|window, cx| field.read(cx).focus_handle(cx).is_focused(window));
+        assert!(!focused, "the field gives the focus up");
+        root.read_with(cx, |root, _| {
+            let search = root.search.as_ref().unwrap();
+            assert!(!search.focused);
+            assert_eq!(search.shown, None, "the results close");
+        });
+        assert!(searched(&mut queue).is_empty(), "Escape searches nothing");
     }
 }

@@ -921,6 +921,200 @@ pub fn read_first_keyframe(file: &mut (impl Read + Seek)) -> io::Result<Vec<u8>>
     Err(bad("no moov box"))
 }
 
+// ----- the video index: moov only -----
+
+/// Where one video sample lies in the file and when it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexedSample {
+    pub offset: u64,
+    pub size: u32,
+    pub start_ms: u64,
+    pub sync: bool,
+}
+
+/// The video track as `moov` describes it, without reading any sample: enough to seek to a keyframe and read just the
+/// samples a picture needs.
+#[derive(Clone, Debug)]
+pub struct VideoIndex {
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+    /// From the SPS, as [`read_clip`] reports them.
+    pub width: u32,
+    pub height: u32,
+    pub samples: Vec<IndexedSample>,
+    /// The sum of the sample durations, as [`crate::preview::units`] counts it.
+    pub duration_ms: u64,
+}
+
+/// Reads `moov` only and indexes the video track.
+pub fn read_video_index(file: &mut (impl Read + Seek)) -> io::Result<VideoIndex> {
+    let size = file.seek(SeekFrom::End(0))?;
+    let mut at = 0u64;
+    while at < size {
+        file.seek(SeekFrom::Start(at))?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)?;
+        let mut length = u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
+        let kind: [u8; 4] = header[4..8].try_into().unwrap();
+        let mut head = 8u64;
+        if length == 1 {
+            let mut big = [0u8; 8];
+            file.read_exact(&mut big)?;
+            length = u64::from_be_bytes(big);
+            head = 16;
+        } else if length == 0 {
+            length = size - at;
+        }
+        if length < head || at + length > size {
+            return Err(bad("top-level box size out of range"));
+        }
+        if &kind == b"moov" {
+            let mut body = vec![0u8; (length - head) as usize];
+            file.read_exact(&mut body)?;
+            return index_from_moov(&body, size);
+        }
+        at += length;
+    }
+    Err(bad("no moov box"))
+}
+
+fn index_from_moov(body: &[u8], file_size: u64) -> io::Result<VideoIndex> {
+    for (kind, track) in children(body)? {
+        if &kind != b"trak" {
+            continue;
+        }
+        let trak = children(track)?;
+        let mdia = children(find(&trak, b"mdia").ok_or_else(|| bad("no mdia"))?)?;
+        let hdlr = find(&mdia, b"hdlr").ok_or_else(|| bad("no hdlr"))?;
+        if hdlr.get(8..12) != Some(b"vide") {
+            continue;
+        }
+        let minf = children(find(&mdia, b"minf").ok_or_else(|| bad("no minf"))?)?;
+        let stbl = children(find(&minf, b"stbl").ok_or_else(|| bad("no stbl"))?)?;
+        let stsd = find(&stbl, b"stsd").ok_or_else(|| bad("no stsd"))?;
+        let entries = children(stsd.get(8..).ok_or_else(|| bad("short stsd"))?)?;
+        let entry = entries.first().ok_or_else(|| bad("no sample entry"))?.1;
+        let inner = children(entry.get(78..).ok_or_else(|| bad("short avc1"))?)?;
+        let avcc = find(&inner, b"avcC").ok_or_else(|| bad("no avcC"))?;
+        let sps_len = avcc
+            .get(6..8)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+            .ok_or_else(|| bad("short avcC"))?;
+        let sps = avcc
+            .get(8..8 + sps_len)
+            .ok_or_else(|| bad("truncated sps in avcC"))?
+            .to_vec();
+        let pps_len = avcc
+            .get(9 + sps_len..11 + sps_len)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+            .ok_or_else(|| bad("short avcC pps"))?;
+        let pps = avcc
+            .get(11 + sps_len..11 + sps_len + pps_len)
+            .ok_or_else(|| bad("truncated pps in avcC"))?
+            .to_vec();
+        let info = crate::sps::parse(&sps).ok_or_else(|| bad("unreadable SPS"))?;
+        let places = sample_locations(&stbl)?;
+        let deltas = stts_deltas(&stbl, places.len())?;
+        let sync: Option<Vec<u32>> = match find(&stbl, b"stss") {
+            Some(stss) => {
+                let count = be32(stss, 4)? as usize;
+                let mut list: Vec<u32> = (0..count)
+                    .map(|i| be32(stss, 8 + i * 4))
+                    .collect::<io::Result<_>>()?;
+                list.sort_unstable();
+                Some(list)
+            }
+            None => None,
+        };
+        let mut ticks = 0u64;
+        let mut samples = Vec::with_capacity(places.len());
+        for (index, ((offset, size), delta)) in places.into_iter().zip(deltas).enumerate() {
+            if offset
+                .checked_add(u64::from(size))
+                .is_none_or(|end| end > file_size)
+            {
+                return Err(bad("sample offset out of range"));
+            }
+            samples.push(IndexedSample {
+                offset,
+                size,
+                start_ms: ticks * 1000 / u64::from(VIDEO_TIMESCALE),
+                sync: sync
+                    .as_ref()
+                    .is_none_or(|list| list.binary_search(&(index as u32 + 1)).is_ok()),
+            });
+            ticks += u64::from(delta);
+        }
+        return Ok(VideoIndex {
+            sps,
+            pps,
+            width: info.width,
+            height: info.height,
+            samples,
+            duration_ms: ticks * 1000 / u64::from(VIDEO_TIMESCALE),
+        });
+    }
+    Err(bad("no video track"))
+}
+
+impl VideoIndex {
+    /// The index of the last sample starting at or before `at_ms` (`crate::preview::unit_at`).
+    pub fn sample_at(&self, at_ms: u64) -> usize {
+        self.samples
+            .partition_point(|sample| sample.start_ms <= at_ms)
+            .saturating_sub(1)
+    }
+
+    /// The keyframe a picture at `at_ms` decodes from: the last one starting at or before it, else the first one
+    /// (`crate::preview::keyframe_for`).
+    pub fn keyframe_for(&self, at_ms: u64) -> usize {
+        let end = self
+            .samples
+            .partition_point(|sample| sample.start_ms <= at_ms);
+        self.samples[..end]
+            .iter()
+            .rposition(|sample| sample.sync)
+            .or_else(|| self.samples.iter().position(|sample| sample.sync))
+            .unwrap_or(0)
+    }
+
+    /// The keyframe whose start is closest to `at_ms`; the earlier one on a tie.
+    pub fn nearest_keyframe(&self, at_ms: u64) -> usize {
+        let before = self.keyframe_for(at_ms);
+        let after = self.samples[before + 1..]
+            .iter()
+            .position(|sample| sample.sync)
+            .map(|offset| before + 1 + offset);
+        match after {
+            Some(after)
+                if self.samples[after].start_ms.abs_diff(at_ms)
+                    < self.samples[before].start_ms.abs_diff(at_ms) =>
+            {
+                after
+            }
+            _ => before,
+        }
+    }
+
+    /// Reads sample `index` as an Annex B access unit, the keyframes with SPS and PPS in front, exactly as
+    /// [`crate::preview::units`] builds it.
+    pub fn read_unit(&self, file: &mut (impl Read + Seek), index: usize) -> io::Result<Vec<u8>> {
+        let sample = self
+            .samples
+            .get(index)
+            .ok_or_else(|| bad("sample out of range"))?;
+        file.seek(SeekFrom::Start(sample.offset))?;
+        let mut data = vec![0u8; sample.size as usize];
+        file.read_exact(&mut data)?;
+        Ok(crate::preview::annex_b(
+            &self.sps,
+            &self.pps,
+            sample.sync,
+            &data,
+        ))
+    }
+}
+
 // ----- reading a clip back whole -----
 
 /// A clip file read back: its video and audio as the writer takes them, and its metadata document. What the editor
@@ -947,129 +1141,230 @@ fn stts_deltas(stbl: &[([u8; 4], &[u8])], samples: usize) -> io::Result<Vec<u32>
     Ok(out)
 }
 
-fn read_samples(file: &mut (impl Read + Seek), places: &[(u64, u32)]) -> io::Result<Vec<Vec<u8>>> {
-    let mut out = Vec::with_capacity(places.len());
-    for (offset, length) in places {
-        file.seek(SeekFrom::Start(*offset))?;
-        let mut sample = vec![0u8; *length as usize];
+/// Reads samples at `(offset, length)` using sequential reads whenever possible so a buffered reader
+/// does not discard its buffer on every sample.
+fn read_samples_sorted(
+    file: &mut (impl Read + Seek),
+    track_places: &[Vec<(u64, u32)>],
+) -> io::Result<Vec<Vec<Vec<u8>>>> {
+    let mut out: Vec<Vec<Vec<u8>>> = track_places
+        .iter()
+        .map(|places| vec![Vec::new(); places.len()])
+        .collect();
+    let total: usize = track_places.iter().map(Vec::len).sum();
+    let mut order: Vec<(u64, u32, usize, usize)> = Vec::with_capacity(total);
+    for (track_idx, places) in track_places.iter().enumerate() {
+        for (sample_idx, &(offset, length)) in places.iter().enumerate() {
+            order.push((offset, length, track_idx, sample_idx));
+        }
+    }
+    order.sort_unstable_by_key(|&(offset, _, _, _)| offset);
+
+    let mut pos: Option<u64> = None;
+    let mut skip_buf = [0u8; 4096];
+    for (offset, length, track_idx, sample_idx) in order {
+        match pos {
+            Some(cur) if cur == offset => {}
+            Some(cur) if offset > cur && offset - cur <= 8192 => {
+                let mut rem = (offset - cur) as usize;
+                while rem > 0 {
+                    let take = rem.min(skip_buf.len());
+                    file.read_exact(&mut skip_buf[..take])?;
+                    rem -= take;
+                }
+            }
+            _ => {
+                file.seek(SeekFrom::Start(offset))?;
+            }
+        }
+        let mut sample = vec![0u8; length as usize];
         file.read_exact(&mut sample)?;
-        out.push(sample);
+        pos = Some(offset + u64::from(length));
+        out[track_idx][sample_idx] = sample;
     }
     Ok(out)
 }
 
-/// Reads a whole clip file (the video track, every audio track and the metadata document).
+/// Reads a whole clip file (the video track, every audio track and the metadata document) in a single
+/// top-level scan plus one linear pass over `mdat`.
 pub fn read_clip(file: &mut (impl Read + Seek)) -> io::Result<ClipFile> {
-    let info = read_info(file)?;
     let size = file.seek(SeekFrom::End(0))?;
     let mut at = 0u64;
-    let mut video = None;
-    let mut audio = Vec::new();
+    let mut moov_body: Option<Vec<u8>> = None;
+    let mut metadata: Option<Vec<u8>> = None;
     while at < size {
         file.seek(SeekFrom::Start(at))?;
         let mut header = [0u8; 8];
         file.read_exact(&mut header)?;
-        let length = u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
-        if length < 8 || at + length > size {
+        let mut length = u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
+        let kind: [u8; 4] = header[4..8].try_into().unwrap();
+        let mut head = 8u64;
+        if length == 1 {
+            let mut big = [0u8; 8];
+            file.read_exact(&mut big)?;
+            length = u64::from_be_bytes(big);
+            head = 16;
+        } else if length == 0 {
+            length = size - at;
+        }
+        if length < head || at + length > size {
             return Err(bad("top-level box size out of range"));
         }
-        if &header[4..8] != b"moov" {
-            at += length;
+        let body_len = (length - head) as usize;
+        match &kind {
+            b"moov" => {
+                let mut body = vec![0u8; body_len];
+                file.read_exact(&mut body)?;
+                moov_body = Some(body);
+            }
+            b"uuid" if body_len >= 16 => {
+                let mut user = [0u8; 16];
+                file.read_exact(&mut user)?;
+                if is_metadata_uuid(&user) {
+                    let mut payload = vec![0u8; body_len - 16];
+                    file.read_exact(&mut payload)?;
+                    metadata = Some(payload);
+                }
+            }
+            _ => {}
+        }
+        at += length;
+    }
+    let body = moov_body.ok_or_else(|| bad("no moov box"))?;
+
+    struct PendingVideo {
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+        info: crate::sps::SpsInfo,
+        deltas: Vec<u32>,
+        sync: Option<Vec<u32>>,
+        track_idx: usize,
+    }
+    struct PendingAudio {
+        name: String,
+        channels: u8,
+        pre_skip: u16,
+        track_idx: usize,
+    }
+
+    let mut pending_video: Option<PendingVideo> = None;
+    let mut pending_audio: Vec<PendingAudio> = Vec::new();
+    let mut track_places: Vec<Vec<(u64, u32)>> = Vec::new();
+
+    for (kind, track) in children(&body)? {
+        if &kind != b"trak" {
             continue;
         }
-        let mut body = vec![0u8; (length - 8) as usize];
-        file.read_exact(&mut body)?;
-        for (kind, track) in children(&body)? {
-            if &kind != b"trak" {
-                continue;
+        let trak = children(track)?;
+        let mdia = children(find(&trak, b"mdia").ok_or_else(|| bad("no mdia"))?)?;
+        let hdlr = find(&mdia, b"hdlr").ok_or_else(|| bad("no hdlr"))?;
+        let handler = hdlr.get(8..12).ok_or_else(|| bad("short hdlr"))?;
+        let name = String::from_utf8_lossy(
+            hdlr.get(24..)
+                .unwrap_or(&[])
+                .split(|b| *b == 0)
+                .next()
+                .unwrap_or(&[]),
+        )
+        .into_owned();
+        let minf = children(find(&mdia, b"minf").ok_or_else(|| bad("no minf"))?)?;
+        let stbl = children(find(&minf, b"stbl").ok_or_else(|| bad("no stbl"))?)?;
+        let stsd = find(&stbl, b"stsd").ok_or_else(|| bad("no stsd"))?;
+        let entries = children(stsd.get(8..).ok_or_else(|| bad("short stsd"))?)?;
+        let (entry_type, entry) = *entries.first().ok_or_else(|| bad("no sample entry"))?;
+        let places = sample_locations(&stbl)?;
+        match handler {
+            b"vide" => {
+                let inner = children(entry.get(78..).ok_or_else(|| bad("short avc1"))?)?;
+                let avcc = find(&inner, b"avcC").ok_or_else(|| bad("no avcC"))?;
+                let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+                let sps = avcc[8..8 + sps_len].to_vec();
+                let pps_len =
+                    u16::from_be_bytes([avcc[9 + sps_len], avcc[10 + sps_len]]) as usize;
+                let pps = avcc[11 + sps_len..11 + sps_len + pps_len].to_vec();
+                let deltas = stts_deltas(&stbl, places.len())?;
+                let sync: Option<Vec<u32>> = match find(&stbl, b"stss") {
+                    Some(stss) => {
+                        let count = be32(stss, 4)? as usize;
+                        let mut list: Vec<u32> = (0..count)
+                            .map(|i| be32(stss, 8 + i * 4))
+                            .collect::<io::Result<_>>()?;
+                        list.sort_unstable();
+                        Some(list)
+                    }
+                    None => None,
+                };
+                let sps_info = crate::sps::parse(&sps).ok_or_else(|| bad("unreadable SPS"))?;
+                let track_idx = track_places.len();
+                track_places.push(places);
+                pending_video = Some(PendingVideo {
+                    sps,
+                    pps,
+                    info: sps_info,
+                    deltas,
+                    sync,
+                    track_idx,
+                });
             }
-            let trak = children(track)?;
-            let mdia = children(find(&trak, b"mdia").ok_or_else(|| bad("no mdia"))?)?;
-            let hdlr = find(&mdia, b"hdlr").ok_or_else(|| bad("no hdlr"))?;
-            let handler = hdlr.get(8..12).ok_or_else(|| bad("short hdlr"))?;
-            let name = String::from_utf8_lossy(
-                hdlr.get(24..)
-                    .unwrap_or(&[])
-                    .split(|b| *b == 0)
-                    .next()
-                    .unwrap_or(&[]),
-            )
-            .into_owned();
-            let minf = children(find(&mdia, b"minf").ok_or_else(|| bad("no minf"))?)?;
-            let stbl = children(find(&minf, b"stbl").ok_or_else(|| bad("no stbl"))?)?;
-            let stsd = find(&stbl, b"stsd").ok_or_else(|| bad("no stsd"))?;
-            let entries = children(stsd.get(8..).ok_or_else(|| bad("short stsd"))?)?;
-            let entry_pair = *entries.first().ok_or_else(|| bad("no sample entry"))?;
-            let (entry_type, entry) = entry_pair;
-            let places = sample_locations(&stbl)?;
-            match handler {
-                b"vide" => {
-                    let inner = children(entry.get(78..).ok_or_else(|| bad("short avc1"))?)?;
-                    let avcc = find(&inner, b"avcC").ok_or_else(|| bad("no avcC"))?;
-                    let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
-                    let sps = avcc[8..8 + sps_len].to_vec();
-                    let pps_len =
-                        u16::from_be_bytes([avcc[9 + sps_len], avcc[10 + sps_len]]) as usize;
-                    let pps = avcc[11 + sps_len..11 + sps_len + pps_len].to_vec();
-                    let deltas = stts_deltas(&stbl, places.len())?;
-                    let sync: Option<Vec<u32>> = match find(&stbl, b"stss") {
-                        Some(stss) => {
-                            let count = be32(stss, 4)? as usize;
-                            Some(
-                                (0..count)
-                                    .map(|i| be32(stss, 8 + i * 4))
-                                    .collect::<io::Result<_>>()?,
-                            )
-                        }
-                        None => None,
-                    };
-                    let data = read_samples(file, &places)?;
-                    let samples = data
-                        .into_iter()
-                        .zip(deltas)
-                        .enumerate()
-                        .map(|(index, (data, duration))| VideoSample {
-                            data,
-                            duration,
-                            sync: sync
-                                .as_ref()
-                                .is_none_or(|list| list.contains(&(index as u32 + 1))),
-                        })
-                        .collect();
-                    let sps_info = crate::sps::parse(&sps).ok_or_else(|| bad("unreadable SPS"))?;
-                    video = Some(VideoInput {
-                        sps,
-                        pps,
-                        info: sps_info,
-                        samples,
-                    });
-                }
-                b"soun" if &entry_type == b"Opus" => {
-                    let channels = entry
-                        .get(16..18)
-                        .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                        .ok_or_else(|| bad("short audio entry"))?
-                        as u8;
-                    let inner = children(entry.get(28..).unwrap_or(&[]))?;
-                    let pre_skip = find(&inner, b"dOps")
-                        .and_then(|dops| dops.get(2..4))
-                        .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
-                    audio.push(AudioInput {
-                        name,
-                        channels,
-                        pre_skip,
-                        packets: read_samples(file, &places)?,
-                    });
-                }
-                _ => {}
+            b"soun" if &entry_type == b"Opus" => {
+                let channels = entry
+                    .get(16..18)
+                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                    .ok_or_else(|| bad("short audio entry"))?
+                    as u8;
+                let inner = children(entry.get(28..).unwrap_or(&[]))?;
+                let pre_skip = find(&inner, b"dOps")
+                    .and_then(|dops| dops.get(2..4))
+                    .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+                let track_idx = track_places.len();
+                track_places.push(places);
+                pending_audio.push(PendingAudio {
+                    name,
+                    channels,
+                    pre_skip,
+                    track_idx,
+                });
             }
+            _ => {}
         }
-        break;
     }
+
+    let pending_video = pending_video.ok_or_else(|| bad("no video track"))?;
+    let mut track_data = read_samples_sorted(file, &track_places)?;
+
+    let video_samples = std::mem::take(&mut track_data[pending_video.track_idx])
+        .into_iter()
+        .zip(pending_video.deltas)
+        .enumerate()
+        .map(|(index, (data, duration))| VideoSample {
+            data,
+            duration,
+            sync: pending_video
+                .sync
+                .as_ref()
+                .is_none_or(|list| list.binary_search(&(index as u32 + 1)).is_ok()),
+        })
+        .collect();
+    let video = VideoInput {
+        sps: pending_video.sps,
+        pps: pending_video.pps,
+        info: pending_video.info,
+        samples: video_samples,
+    };
+    let audio = pending_audio
+        .into_iter()
+        .map(|a| AudioInput {
+            name: a.name,
+            channels: a.channels,
+            pre_skip: a.pre_skip,
+            packets: std::mem::take(&mut track_data[a.track_idx]),
+        })
+        .collect();
+
     Ok(ClipFile {
-        video: video.ok_or_else(|| bad("no video track"))?,
+        video,
         audio,
-        metadata: info.metadata,
+        metadata,
     })
 }
 
@@ -1146,9 +1441,9 @@ impl ClipFile {
     }
 
     /// Drops the audio tracks whose names are not in `keep` (the editor's audio switches).
-    pub fn keep_audio(&mut self, keep: &[&str]) {
+    pub fn keep_audio<S: AsRef<str>>(&mut self, keep: &[S]) {
         self.audio
-            .retain(|track| keep.contains(&track.name.as_str()));
+            .retain(|track| keep.iter().any(|name| name.as_ref() == track.name));
     }
 
     /// Decodes matching audio tracks (`None` means all tracks) and mixes them down to mono 48 kHz PCM.
@@ -1400,6 +1695,75 @@ mod tests {
         let all_units = read_video_units(&mut Cursor::new(&raw)).unwrap();
         let first_kf = read_first_keyframe(&mut Cursor::new(&raw)).unwrap();
         assert_eq!(first_kf, all_units[1]);
+    }
+
+    #[test]
+    fn the_video_index_reads_moov_alone_and_matches_the_whole_read() {
+        let mut generator = dc_media::synthetic::Generator::new(128, 96, 30, 500_000).unwrap();
+        let mut sps = Vec::new();
+        let mut pps = Vec::new();
+        let mut samples = Vec::new();
+        for index in 0..20 {
+            let frame = generator.next(index % 6 == 0).unwrap().expect("frame");
+            if index == 0 {
+                sps = dc_media::h264::nals(&frame.data)
+                    .find(|n| n[0] & 31 == 7)
+                    .expect("sps")
+                    .to_vec();
+                pps = dc_media::h264::nals(&frame.data)
+                    .find(|n| n[0] & 31 == 8)
+                    .expect("pps")
+                    .to_vec();
+            }
+            samples.push(VideoSample {
+                data: to_length_prefixed(&frame.data),
+                // Uneven durations, as a variable frame rate capture writes them.
+                duration: 3_000 + (index as u32 % 3) * 750,
+                sync: frame.keyframe,
+            });
+        }
+        let info = crate::sps::parse(&sps).unwrap();
+        let video = VideoInput {
+            sps,
+            pps,
+            info,
+            samples,
+        };
+        let mut raw = Vec::new();
+        write(&mut raw, &video, &[], b"{}").unwrap();
+
+        let index = read_video_index(&mut Cursor::new(&raw)).unwrap();
+        let clip = read_clip(&mut Cursor::new(&raw)).unwrap();
+        let (units, duration_ms) = crate::preview::units(&clip);
+        assert_eq!(index.duration_ms, duration_ms);
+        assert_eq!(
+            (index.width, index.height),
+            (clip.video.info.width, clip.video.info.height)
+        );
+        assert_eq!(index.samples.len(), units.len());
+        let mut file = Cursor::new(&raw);
+        for (at, unit) in units.iter().enumerate() {
+            assert_eq!(index.samples[at].start_ms, unit.start_ms);
+            assert_eq!(index.samples[at].sync, unit.sync);
+            assert_eq!(index.read_unit(&mut file, at).unwrap(), unit.data);
+        }
+        for ms in (0..duration_ms + 200).step_by(17) {
+            assert_eq!(index.sample_at(ms), crate::preview::unit_at(&units, ms));
+            assert_eq!(
+                index.keyframe_for(ms),
+                crate::preview::keyframe_for(&units, ms)
+            );
+            let nearest = index.nearest_keyframe(ms);
+            assert!(units[nearest].sync);
+            let best = units
+                .iter()
+                .filter(|unit| unit.sync)
+                .map(|unit| unit.start_ms.abs_diff(ms))
+                .min()
+                .unwrap();
+            assert_eq!(units[nearest].start_ms.abs_diff(ms), best);
+        }
+        assert!(index.read_unit(&mut file, units.len()).is_err());
     }
 
     #[test]

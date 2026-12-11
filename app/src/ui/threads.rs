@@ -10,7 +10,7 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::motion::Posed as _;
-use dc_state::{Id, Thread};
+use dc_state::{Guild, Id, Thread};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
     deferred, div, img, prelude::*, px,
@@ -126,6 +126,22 @@ pub(super) fn short_ago(milliseconds: i64) -> String {
     }
 }
 
+/// Which threads a channel row lists: `o || d || (!category.isCollapsed && !isMuted) ? relevant : unread` (module
+/// 791513 `eA.computeState`), where `selected` is the channel, its call or one of its threads being open; a pinned
+/// channel always lists the relevant ones (`ef.computeState`).
+pub(super) fn sidebar_thread_source(
+    pinned: bool,
+    selected: bool,
+    category_collapsed: bool,
+    muted: bool,
+) -> dc_state::thread_list::Source {
+    if pinned || selected || (!category_collapsed && !muted) {
+        dc_state::thread_list::Source::Relevant
+    } else {
+        dc_state::thread_list::Source::Unread
+    }
+}
+
 impl Root {
     /// `Update::Fetched`: the `members` of a message search (`SEARCH_MESSAGES_SUCCESS`, the body itself) and of a
     /// forum's thread search (`LOAD_ARCHIVED_THREADS_SUCCESS` / `LOAD_THREADS_SUCCESS`, in the report's `body`) are
@@ -170,7 +186,14 @@ impl Root {
         let Some(guild) = self.current_guild() else {
             return Vec::new();
         };
+        self.sidebar_threads_in(guild, parent)
+    }
+
+    /// [`Self::sidebar_threads`] for a channel of `guild`. A pinned channel lists every relevant thread, muted or not,
+    /// whatever its category (`ef.computeState` of module 791513).
+    pub(super) fn sidebar_threads_in(&self, guild: &Guild, parent: Id) -> Vec<Thread> {
         let now = chrono::Utc::now();
+        let pinned = self.sidebar_pinned(guild.id, parent);
         let open = self.channel.and_then(|channel| {
             guild
                 .threads
@@ -196,20 +219,19 @@ impl Root {
             .as_ref()
             .is_some_and(|call| call.channel == parent);
         let parent_selected = self.channel == Some(parent) || voice_here;
-        // `o || d || (!category.isCollapsed && !isMuted) ? relevant : unread` (module 791513 `eA.computeState`).
-        let source = if parent_selected || open.is_some() || (!category_collapsed && !parent_muted)
-        {
-            dc_state::thread_list::Source::Relevant
-        } else {
-            dc_state::thread_list::Source::Unread
-        };
+        let source = sidebar_thread_source(
+            pinned,
+            parent_selected || open.is_some(),
+            category_collapsed,
+            parent_muted,
+        );
         let ids = dc_state::thread_list::sidebar_threads(&dc_state::thread_list::Query {
             threads: &guild.threads,
             parent,
             source,
             selected_thread: open,
             parent_selected,
-            hide_muted: self.hide_muted(guild.id),
+            hide_muted: !pinned && self.hide_muted(guild.id),
             standing: |thread: &Thread| dc_state::thread_list::Standing {
                 has_unread: self.stores.is_unread(thread.id),
                 mentions: self.stores.read_states.mentions(thread.id),
@@ -404,10 +426,12 @@ impl Root {
             .collect()
     }
 
-    /// `container_reDhww`: a joined, active thread under its channel: the 10x19 spine 24px in, the link 36px in, the row the sidebar's full 294px.
+    /// `container_reDhww`: a joined, active thread under its channel: the 10x19 spine 24px in, the link 36px in,
+    /// right edge aligned with sibling channel rows (`sidebar_row_width() + 8.0`, 294px at default 303px sidebar).
     pub(super) fn thread_rows(&self, parent: Id, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let threads = self.sidebar_threads(parent);
         let count = threads.len();
+        let row_width = self.sidebar_row_width() + 8.;
         let now = chrono::Utc::now();
         let parent_nsfw = self
             .current_guild()
@@ -437,7 +461,7 @@ impl Root {
                         }),
                     )
                     .relative()
-                    .w(px(294.))
+                    .w(px(row_width))
                     .h(px(34.))
                     .when(unread && !selected, |this| {
                         this.child(
@@ -497,7 +521,13 @@ impl Root {
                                 } else {
                                     color("--channels-default")
                                 })
-                                .child(div().flex_1().truncate().child(thread.name.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .child(thread.name.clone()),
+                                )
                                 .children(self.channel_badges_for_thread(&thread, parent_nsfw, cx))
                                 .children(
                                     super::unread_badges::animated_number(

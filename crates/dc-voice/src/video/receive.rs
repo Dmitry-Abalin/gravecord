@@ -8,10 +8,11 @@ use super::{
     RemoteFrame, VideoHub, VideoSource, depacketize::Assembler, playout::Playout, reorder::Window,
 };
 use crate::{
-    rtp::{self, H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE, Rtp},
+    rtp::{self, Rtp},
+    signal::{CodecTable, VideoCodec},
     transport_cc::TransportFeedback,
 };
-use dc_media::decode::{DecodeError, Decoder};
+use dc_media::decode::{DecodeError, LiveDecoder};
 use std::{
     collections::HashMap,
     sync::{
@@ -60,6 +61,7 @@ const DECRYPT_HOLD_STALE: Duration = Duration::from_secs(5);
 pub(crate) struct Received {
     pub user: u64,
     pub ssrc: u32,
+    pub codec: VideoCodec,
     pub timestamp: u32,
     pub data: Vec<u8>,
 }
@@ -68,6 +70,8 @@ struct Source {
     ssrc: u32,
     rtx: u32,
     user: u64,
+    codec: Option<VideoCodec>,
+    payload_type: u8,
     assembler: Assembler,
     window: Window,
     /// The decoder or the depacketizer lost the reference chain; only a keyframe restarts the picture.
@@ -100,6 +104,8 @@ impl Source {
             ssrc,
             rtx,
             user,
+            codec: None,
+            payload_type: rtp::H264_PAYLOAD_TYPE,
             assembler: Assembler::default(),
             window: Window::default(),
             // A decoder cannot start from a delta picture.
@@ -175,8 +181,8 @@ impl Source {
         {
             self.last_resync = Some(now);
             self.resyncs += 1;
-            self.window = Window::default();
-            self.assembler = Assembler::default();
+            self.window.restart();
+            self.assembler = Assembler::new(self.assembler.codec());
             // Ask again at once rather than at the next interval.
             self.last_pli = None;
             tracing::warn!(
@@ -192,13 +198,25 @@ impl Source {
 
 /// What the receiving side did so far, summed over its video sources, for the tally line of the log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ReceiveTally {
+pub struct ReceiveTally {
     pub video_bytes: u64,
     pub nacks: u64,
     pub plis: u64,
     /// Holes filled by a retransmission, and holes given up on.
     pub repaired: u64,
     pub expired: u64,
+    /// Retransmissions (RFC 4588) bound to a source, retransmissions on an SSRC no source announced as its RTX
+    /// SSRC, retransmissions of a packet the window no longer waits for (already there, given up on, older than
+    /// the window, or of the codec the source switched away from), and video packets dropped for a payload type
+    /// outside the codec table.
+    pub rtx_received: u64,
+    pub rtx_unknown_ssrc: u64,
+    pub rtx_outside_window: u64,
+    pub unknown_payload_type: u64,
+    /// Retransmissions of a hole the window had already given up on (counted in `rtx_outside_window` too), and
+    /// original video packets on an SSRC no source announced.
+    pub rtx_late: u64,
+    pub video_unknown_ssrc: u64,
     pub window_resets: u64,
     /// Transport-wide feedback messages built, and packets reported again after a message called them missing.
     pub feedback_reports: u64,
@@ -231,6 +249,20 @@ impl ReceiveTally {
             plis: self.plis.saturating_sub(earlier.plis),
             repaired: self.repaired.saturating_sub(earlier.repaired),
             expired: self.expired.saturating_sub(earlier.expired),
+            rtx_received: self.rtx_received.saturating_sub(earlier.rtx_received),
+            rtx_unknown_ssrc: self
+                .rtx_unknown_ssrc
+                .saturating_sub(earlier.rtx_unknown_ssrc),
+            rtx_outside_window: self
+                .rtx_outside_window
+                .saturating_sub(earlier.rtx_outside_window),
+            unknown_payload_type: self
+                .unknown_payload_type
+                .saturating_sub(earlier.unknown_payload_type),
+            rtx_late: self.rtx_late.saturating_sub(earlier.rtx_late),
+            video_unknown_ssrc: self
+                .video_unknown_ssrc
+                .saturating_sub(earlier.video_unknown_ssrc),
             window_resets: self.window_resets.saturating_sub(earlier.window_resets),
             feedback_reports: self
                 .feedback_reports
@@ -261,17 +293,37 @@ impl ReceiveTally {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct InboundVideoSourceSnapshot {
     pub user: u64,
     pub ssrc: u32,
     pub rtx_ssrc: u32,
+    pub codec: VideoCodec,
+    pub payload_type: u8,
     pub packets_received: u64,
     pub packets_lost: u64,
     pub bytes_received: u64,
     pub jitter_ms: f32,
     pub nacks: u64,
     pub plis: u64,
+}
+
+impl Default for InboundVideoSourceSnapshot {
+    fn default() -> Self {
+        Self {
+            user: 0,
+            ssrc: 0,
+            rtx_ssrc: 0,
+            codec: VideoCodec::H264,
+            payload_type: rtp::H264_PAYLOAD_TYPE,
+            packets_received: 0,
+            packets_lost: 0,
+            bytes_received: 0,
+            jitter_ms: 0.0,
+            nacks: 0,
+            plis: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -434,8 +486,8 @@ impl Stats {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Receivers {
+    codecs: CodecTable,
     sources: Vec<Source>,
     audio: Vec<(u32, Stats)>,
     next_report: Option<Instant>,
@@ -447,12 +499,36 @@ pub(crate) struct Receivers {
     paused: bool,
     /// Last observed DAVE `(epochs, protocol)` so epoch transitions release held keyframe requests once.
     dave_key_state: Option<(u16, u16)>,
+    /// The last SSRC a retransmission came on that no source announced, so each new one is logged once.
+    unknown_rtx_ssrc: u32,
     /// Transport-wide feedback as it was before the back window (`TransportFeedback::drop_late`).
     #[cfg(test)]
     pub drop_late_feedback: bool,
 }
 
+impl Default for Receivers {
+    fn default() -> Self {
+        Self::with_codecs(CodecTable::h264_only(true))
+    }
+}
+
 impl Receivers {
+    pub fn with_codecs(codecs: CodecTable) -> Self {
+        Self {
+            codecs,
+            sources: Vec::new(),
+            audio: Vec::new(),
+            next_report: None,
+            transport: None,
+            receiver_reports: 0,
+            handed: ReceiveTally::default(),
+            paused: false,
+            dave_key_state: None,
+            unknown_rtx_ssrc: 0,
+            #[cfg(test)]
+            drop_late_feedback: false,
+        }
+    }
     /// Binds a user's video and RTX SSRC (op 12). A user has one source; a new announcement replaces the old one.
     pub fn announce(&mut self, user: u64, ssrc: u32, rtx: u32) -> Result<(), &'static str> {
         if ssrc == 0 || rtx == 0 || ssrc == rtx {
@@ -477,42 +553,114 @@ impl Receivers {
         Ok(())
     }
 
+    /// The video and RTX SSRC bound to `user`, with the codec and media payload type its packets last came with.
+    pub fn source_of(&self, user: u64) -> Option<(u32, u32, Option<VideoCodec>, u8)> {
+        self.sources
+            .iter()
+            .find(|s| s.user == user)
+            .map(|s| (s.ssrc, s.rtx, s.codec, s.payload_type))
+    }
+
+    /// A video packet whose payload type is outside the codec table, dropped before it reached a source.
+    pub fn refuse_payload_type(&mut self) {
+        self.handed.unknown_payload_type += 1;
+    }
+
     pub fn remove(&mut self, user: u64) {
         self.sources.retain(|s| s.user != user);
     }
 
-    /// Queues one authenticated RTP packet of payload type 101 or 102. Unknown SSRCs are dropped.
+    /// Queues one authenticated video or video-RTX RTP packet accepted by `self.codecs`. Unknown SSRCs are dropped.
     pub fn push(&mut self, mut rtp: Rtp, now: Instant) {
-        let original = rtp.payload_type == H264_PAYLOAD_TYPE;
-        let (ssrc, sequence) = if rtp.payload_type == H264_RTX_PAYLOAD_TYPE {
-            // RFC 4588: the original sequence number leads the payload.
-            if rtp.payload.len() < 3 {
-                return;
-            }
-            let Some(source) = self.sources.iter().find(|s| s.rtx == rtp.ssrc) else {
+        let (original, codec, media_pt, ssrc, sequence) =
+            if let Some(codec) = self.codecs.lookup_media(rtp.payload_type) {
+                (true, codec, rtp.payload_type, rtp.ssrc, rtp.sequence)
+            } else if let Some(codec) = self.codecs.lookup_rtx(rtp.payload_type) {
+                // RFC 4588: the original sequence number leads the payload.
+                let Some(source) = self.sources.iter().find(|s| s.rtx == rtp.ssrc) else {
+                    self.handed.rtx_unknown_ssrc += 1;
+                    if std::mem::replace(&mut self.unknown_rtx_ssrc, rtp.ssrc) != rtp.ssrc {
+                        let owner = self
+                            .sources
+                            .iter()
+                            .find(|s| s.ssrc == rtp.ssrc.wrapping_sub(1));
+                        tracing::debug!(
+                            ssrc = rtp.ssrc,
+                            payload_type = rtp.payload_type,
+                            video_ssrc_before = owner.map_or(0, |s| s.ssrc),
+                            announced_rtx_ssrc = owner.map_or(0, |s| s.rtx),
+                            "retransmission on an SSRC no source announced"
+                        );
+                    }
+                    return;
+                };
+                if rtp.payload.len() < 3 {
+                    return;
+                }
+                self.handed.rtx_received += 1;
+                let sequence = u16::from_be_bytes([rtp.payload[0], rtp.payload[1]]);
+                rtp.payload.drain(..2);
+                let media_pt = self
+                    .codecs
+                    .entry_for(codec)
+                    .map_or(rtp::H264_PAYLOAD_TYPE, |e| e.payload_type);
+                (false, codec, media_pt, source.ssrc, sequence)
+            } else {
+                self.handed.unknown_payload_type += 1;
                 return;
             };
-            let sequence = u16::from_be_bytes([rtp.payload[0], rtp.payload[1]]);
-            rtp.payload.drain(..2);
-            (source.ssrc, sequence)
-        } else if rtp.payload_type == H264_PAYLOAD_TYPE {
-            (rtp.ssrc, rtp.sequence)
-        } else {
-            return;
-        };
         let Some(source) = self.sources.iter_mut().find(|s| s.ssrc == ssrc) else {
+            if original {
+                self.handed.video_unknown_ssrc += 1;
+            }
             return;
         };
+        if source.codec.is_some_and(|known| known != codec) && source.window.is_behind(sequence) {
+            // A straggler of the codec the sender switched away from (the sequence carries on across a switch):
+            // switching back for it would throw the new codec's window away.
+            source.window.stale_packets += 1;
+            if !original {
+                self.handed.rtx_outside_window += 1;
+            }
+            return;
+        }
+        if source.codec != Some(codec) {
+            let switched = source.codec.is_some();
+            if switched {
+                tracing::info!(
+                    user = source.user,
+                    from = ?source.codec,
+                    to = codec.wire_name(),
+                    payload_type = media_pt,
+                    "inbound video codec switched"
+                );
+            }
+            source.codec = Some(codec);
+            source.payload_type = media_pt;
+            source.assembler = Assembler::new(codec);
+            if switched {
+                source.window = Window::default();
+                source.awaiting = true;
+                source.last_pli = None;
+            }
+        }
         if original {
             source.stats.observe(sequence, rtp.timestamp, now);
         }
         source.bytes_received += rtp.payload.len() as u64;
-        if source
+        let (stale, late) = (source.window.stale_packets, source.window.late_packets);
+        let reset = source
             .window
-            .push(sequence, rtp.timestamp, rtp.marker, &rtp.payload, now)
-        {
+            .push(sequence, rtp.timestamp, rtp.marker, &rtp.payload, now);
+        if !original && source.window.stale_packets > stale {
+            self.handed.rtx_outside_window += 1;
+        }
+        if !original && source.window.late_packets > late {
+            self.handed.rtx_late += 1;
+        }
+        if reset {
             // A bound or sequence restart forced the window to give up on the chain.
-            source.assembler = Assembler::default();
+            source.assembler = Assembler::new(codec);
             if !std::mem::replace(&mut source.awaiting, true) {
                 source.last_pli = None;
             }
@@ -538,6 +686,7 @@ impl Receivers {
                     out.push(Received {
                         user: source.user,
                         ssrc: source.ssrc,
+                        codec: source.codec.unwrap_or(VideoCodec::H264),
                         timestamp: packet.timestamp,
                         data,
                     });
@@ -768,6 +917,12 @@ impl Receivers {
             decoder_lost: self.handed.decoder_lost,
             dave_unknown: self.handed.dave_unknown,
             decoder_restarts: self.handed.decoder_restarts,
+            rtx_received: self.handed.rtx_received,
+            rtx_unknown_ssrc: self.handed.rtx_unknown_ssrc,
+            rtx_outside_window: self.handed.rtx_outside_window,
+            unknown_payload_type: self.handed.unknown_payload_type,
+            video_unknown_ssrc: self.handed.video_unknown_ssrc,
+            rtx_late: self.handed.rtx_late,
             ..ReceiveTally::default()
         };
         if let Some(transport) = &self.transport {
@@ -804,6 +959,8 @@ impl Receivers {
                 user: s.user,
                 ssrc: s.ssrc,
                 rtx_ssrc: s.rtx,
+                codec: s.codec.unwrap_or(VideoCodec::H264),
+                payload_type: s.payload_type,
                 packets_received: u64::from(s.stats.received),
                 packets_lost: s.stats.packets_lost(),
                 bytes_received: s.bytes_received,
@@ -855,13 +1012,17 @@ pub(crate) fn hand_over(
             receivers.hold_keyframe_undecryptable(unit.user, now);
             continue;
         };
-        let keyframe = dc_media::h264::is_keyframe(&plain);
+        let keyframe = match unit.codec {
+            VideoCodec::H264 => dc_media::h264::is_keyframe(&plain),
+            VideoCodec::H265 => dc_media::hevc::is_keyframe(&plain),
+            VideoCodec::Av1 => dc_media::av1_obu::is_keyframe(&plain),
+        };
         if !receivers.accept(unit.user, keyframe) {
             receivers.handed.refused += 1;
             continue;
         }
         offered += 1;
-        if decoders.offer(unit.user, plain, unit.timestamp, now) == Offer::Dropped {
+        if decoders.offer(unit.user, unit.codec, plain, unit.timestamp, now) == Offer::Dropped {
             receivers.handed.decoder_dropped += 1;
             receivers.require_keyframe(unit.user);
         }
@@ -896,6 +1057,7 @@ struct DecoderStats {
 }
 
 struct Slot {
+    codec: VideoCodec,
     /// Access units given to the decoder and pictures it gave back, when the stall check last looked, and since when
     /// units went in with no picture coming out.
     checked: (u64, u64),
@@ -951,12 +1113,16 @@ fn live_hw_decode_enabled() -> bool {
     )
 }
 
-/// One decoder thread per source. A `Decoder` is `!Send`, so each is created on its own thread.
+/// One decoder thread per source. A `LiveDecoder` is `!Send`, so each is created on its own thread.
 pub(crate) struct Decoders {
     hub: VideoHub,
     kind: fn(u64) -> VideoSource,
     slots: HashMap<u64, Slot>,
-    failed: HashMap<u64, Instant>,
+    /// When a user's decoder last failed, and for which codec: a sender that switches codec after the failure (as
+    /// it does once the failed codec leaves Op 14) gets a decoder for the new codec at once.
+    failed: HashMap<u64, (VideoCodec, Instant)>,
+    /// Non-H.264 codecs whose live decoder could not start; drained by the connection to update Op 14.
+    unsupported: Vec<VideoCodec>,
 }
 
 impl Decoders {
@@ -966,30 +1132,49 @@ impl Decoders {
             kind,
             slots: HashMap::new(),
             failed: HashMap::new(),
+            unsupported: Vec::new(),
         }
+    }
+
+    /// Codecs whose decoder failed to open since the last call (excluding H.264, which has a software fallback).
+    pub fn take_unsupported(&mut self) -> Vec<VideoCodec> {
+        std::mem::take(&mut self.unsupported)
     }
 
     /// Queues an access unit with RTP `timestamp`, complete at `now`, for its source's decoder, which shows the
     /// picture at its playout time (`playout.rs`).
-    pub fn offer(&mut self, user: u64, data: Vec<u8>, timestamp: u32, now: Instant) -> Offer {
+    pub fn offer(
+        &mut self,
+        user: u64,
+        codec: VideoCodec,
+        data: Vec<u8>,
+        timestamp: u32,
+        now: Instant,
+    ) -> Offer {
         if !self.hub.has_sink() {
             return Offer::Dropped;
         }
+        if self.slots.get(&user).is_some_and(|slot| slot.codec != codec) {
+            self.slots.remove(&user);
+            self.failed.remove(&user);
+        }
         if !self.slots.contains_key(&user) {
             if self.slots.len() >= MAX_DECODERS
-                || self
-                    .failed
-                    .get(&user)
-                    .is_some_and(|at| now.saturating_duration_since(*at) < DECODER_RETRY)
+                || self.failed.get(&user).is_some_and(|(failed, at)| {
+                    *failed == codec && now.saturating_duration_since(*at) < DECODER_RETRY
+                })
             {
                 return Offer::Dropped;
             }
-            match self.spawn(user) {
+            match self.spawn(user, codec) {
                 Some(slot) => {
                     self.slots.insert(user, slot);
                 }
                 None => {
-                    self.failed.insert(user, now);
+                    self.failed.insert(user, (codec, now));
+                    if codec != VideoCodec::H264 && !self.unsupported.contains(&codec) {
+                        self.unsupported.push(codec);
+                    }
                     return Offer::Dropped;
                 }
             }
@@ -1004,7 +1189,7 @@ impl Decoders {
             Err(mpsc::TrySendError::Full(_)) => Offer::Dropped,
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.slots.remove(&user);
-                self.failed.insert(user, now);
+                self.failed.insert(user, (codec, now));
                 Offer::Dropped
             }
         }
@@ -1071,7 +1256,7 @@ impl Decoders {
         })
     }
 
-    fn spawn(&self, user: u64) -> Option<Slot> {
+    fn spawn(&self, user: u64, codec: VideoCodec) -> Option<Slot> {
         let (send, receive) = mpsc::sync_channel::<Job>(DECODER_QUEUE);
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
@@ -1087,10 +1272,11 @@ impl Decoders {
                 let waiter = dc_media::throttle::Waiter::new();
                 let use_live_gpu = live_hw_decode_enabled();
                 let adapter_luid = hub.gpu_adapter_luid();
+                let media_codec = codec.to_media();
                 let opened = if use_live_gpu {
-                    Decoder::new_live_gpu(adapter_luid)
+                    LiveDecoder::new_live_gpu(media_codec, adapter_luid)
                 } else {
-                    Decoder::new()
+                    LiveDecoder::new(media_codec)
                 };
                 let mut decoder = match opened {
                     Ok(decoder) => {
@@ -1098,18 +1284,23 @@ impl Decoders {
                             .backend
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) =
-                            Some(format!("{:?}", decoder.backend()));
+                            Some(decoder.backend_name().to_owned());
                         let _ = started_send.send(true);
                         decoder
                     }
                     Err(error) => {
-                        tracing::debug!("video decoder unavailable: {error}");
+                        tracing::debug!(
+                            codec = codec.wire_name(),
+                            "video decoder unavailable: {error}"
+                        );
                         let _ = started_send.send(false);
                         return;
                     }
                 };
+                let mut last_backend_name = decoder.backend_name();
                 tracing::debug!(
-                    backend = ?decoder.backend(),
+                    codec = codec.wire_name(),
+                    backend = last_backend_name,
                     d3d11 = decoder.uses_d3d11(),
                     adapter_luid = ?adapter_luid,
                     "video decoder started"
@@ -1118,7 +1309,7 @@ impl Decoders {
                 // waitable timer so waits don't round up to Windows' 15.6 ms system clock tick.
                 let mut held: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
                 let mut cost = Duration::from_millis(5);
-                // The colour the latest SPS of the stream declared.
+                // The colour the latest sequence/SPS header of the stream declared.
                 let mut colour = dc_media::Colour::default();
                 let mut eviction_pli_sent = false;
                 loop {
@@ -1148,11 +1339,34 @@ impl Decoders {
                         continue;
                     };
                     let decoding = std::time::Instant::now();
-                    if let Some(sps) = dc_media::h264::nals(&job.data)
-                        .find(|nal| nal[0] & 31 == dc_media::h264::NAL_SPS)
-                    {
-                        colour = dc_media::Colour::from_signal(dc_media::h264::video_signal(sps));
+                    match codec {
+                        VideoCodec::H264 => {
+                            if let Some(sps) = dc_media::h264::nals(&job.data)
+                                .find(|nal| nal[0] & 31 == dc_media::h264::NAL_SPS)
+                            {
+                                colour =
+                                    dc_media::Colour::from_signal(dc_media::h264::video_signal(sps));
+                            }
+                        }
+                        VideoCodec::H265 => {
+                            if let Some(sps) = dc_media::h264::nals(&job.data)
+                                .find(|nal| dc_media::hevc::nal_type(nal) == Some(dc_media::hevc::NAL_SPS))
+                            {
+                                colour =
+                                    dc_media::Colour::from_signal(dc_media::hevc::video_signal(sps));
+                            }
+                        }
+                        VideoCodec::Av1 => {
+                            if let Some(signal) = dc_media::av1_obu::video_signal(&job.data) {
+                                colour = dc_media::Colour::from_signal(Some(signal));
+                            }
+                        }
                     }
+                    let is_key = match codec {
+                        VideoCodec::H264 => dc_media::h264::is_keyframe(&job.data),
+                        VideoCodec::H265 => dc_media::hevc::is_keyframe(&job.data),
+                        VideoCodec::Av1 => dc_media::av1_obu::is_keyframe(&job.data),
+                    };
                     match decoder.decode(&job.data) {
                         Ok(Some(picture)) => {
                             decoder_stats.width.store(picture.width, Ordering::Relaxed);
@@ -1160,7 +1374,7 @@ impl Decoders {
                                 .height
                                 .store(picture.height, Ordering::Relaxed);
                             decoder_stats.frames_decoded.fetch_add(1, Ordering::Relaxed);
-                            if super::h264_has_idr(&job.data) {
+                            if is_key {
                                 decoder_stats
                                     .keyframes_decoded
                                     .fetch_add(1, Ordering::Relaxed);
@@ -1178,6 +1392,14 @@ impl Decoders {
                             flag.store(true, Ordering::Release);
                         }
                         Err(DecodeError::Invalid) => {}
+                    }
+                    let current_backend = decoder.backend_name();
+                    if current_backend != last_backend_name {
+                        last_backend_name = current_backend;
+                        *decoder_stats
+                            .backend
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(current_backend.to_owned());
                     }
                     cost = (cost * 7 + decoding.elapsed()) / 8;
                     if decoder.needs_keyframe() {
@@ -1199,6 +1421,7 @@ impl Decoders {
             .ok()
             .filter(|ok| *ok)?;
         Some(Slot {
+            codec,
             checked: (0, 0),
             starved_since: None,
             send,
@@ -1592,6 +1815,94 @@ mod tests {
     }
 
     #[test]
+    fn retransmissions_follow_an_rtx_ssrc_an_announcement_moves_and_the_tally_counts_the_rest() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut receivers = Receivers::default();
+        receivers.announce(5, 100, 101).unwrap();
+        receivers.push(rtp(101, 100, 1, false, &[0x7c, 0x85, 1]), at(0));
+        receivers.push(rtp(101, 100, 3, true, &[0x7c, 0x45, 3]), at(0));
+        assert!(
+            !receivers.feedback(7, at(20)).is_empty(),
+            "the hole is asked for"
+        );
+        // A later op 12 names another RTX SSRC for the same video SSRC.
+        receivers.announce(5, 100, 105).unwrap();
+        assert_eq!(
+            receivers.source_of(5).map(|(v, r, ..)| (v, r)),
+            Some((100, 105))
+        );
+        receivers.push(rtp(102, 101, 1, false, &[0, 2, 0x7c, 0x05, 2]), at(40));
+        assert_eq!(
+            receivers.tally().rtx_unknown_ssrc,
+            1,
+            "the old RTX SSRC is no longer bound"
+        );
+        receivers.push(rtp(102, 105, 1, false, &[0, 2, 0x7c, 0x05, 2]), at(50));
+        receivers.push(rtp(102, 105, 2, false, &[0, 2, 0x7c, 0x05, 2]), at(60));
+        // A payload type the gate refused, one that reached the receiver without a table entry, and media on an SSRC
+        // no op 12 named.
+        receivers.refuse_payload_type();
+        receivers.push(rtp(96, 100, 4, true, &[0x41, 1]), at(60));
+        receivers.push(rtp(101, 300, 1, true, &[0x41, 1]), at(60));
+        let tally = receivers.tally();
+        assert_eq!(
+            (
+                tally.repaired,
+                tally.rtx_received,
+                tally.rtx_outside_window,
+                tally.unknown_payload_type,
+                tally.video_unknown_ssrc,
+                tally.rtx_late
+            ),
+            (1, 2, 1, 2, 1, 0),
+            "the repair on the new RTX SSRC fills the hole; its duplicate is outside the window"
+        );
+        let mut out = Vec::new();
+        receivers.drain(at(60), &mut out);
+        assert_eq!(out.len(), 1, "the repaired picture is whole");
+        // Packet 4 never comes: the window gives up on it, and its retransmission then arrives late.
+        receivers.push(rtp(101, 100, 5, true, &[0x41, 5]), at(100));
+        receivers.drain(at(700), &mut out);
+        receivers.push(rtp(102, 105, 3, false, &[0, 4, 0x41, 4]), at(710));
+        let tally = receivers.tally();
+        assert_eq!(
+            (tally.rtx_received, tally.rtx_outside_window, tally.rtx_late),
+            (3, 2, 1),
+            "a retransmission of a hole given up on is late"
+        );
+    }
+
+    #[test]
+    fn a_failed_codec_does_not_hold_back_the_decoder_for_the_codec_the_sender_switches_to() {
+        use dc_media::synthetic::Generator;
+        let hub = VideoHub::new();
+        hub.set_sink(Some(Arc::new(|_| {})));
+        let mut decoders = Decoders::new(hub, VideoSource::Stream);
+        let now = Instant::now();
+        // The H.265 decoder could not open; the sender then switches to H.264 within a few hundred milliseconds.
+        decoders.failed.insert(1, (VideoCodec::H265, now));
+        let mut generator = Generator::new(160, 120, 15, 300_000).unwrap();
+        let frame = generator.next(false).unwrap().unwrap();
+        assert_eq!(
+            decoders.offer(1, VideoCodec::H265, frame.data.clone(), 0, now),
+            Offer::Dropped,
+            "the failed codec waits out its retry"
+        );
+        assert_eq!(
+            decoders.offer(
+                1,
+                VideoCodec::H264,
+                frame.data,
+                0,
+                now + Duration::from_millis(150)
+            ),
+            Offer::Queued,
+            "the new codec starts at once"
+        );
+    }
+
+    #[test]
     fn decoders_drop_without_a_sink_and_decode_with_one() {
         use dc_media::synthetic::Generator;
         let hub = VideoHub::new();
@@ -1600,7 +1911,7 @@ mod tests {
         let frame = generator.next(false).unwrap().unwrap();
         let now = Instant::now();
         assert_eq!(
-            decoders.offer(1, frame.data.clone(), 0, now),
+            decoders.offer(1, VideoCodec::H264, frame.data.clone(), 0, now),
             Offer::Dropped
         );
 
@@ -1608,7 +1919,10 @@ mod tests {
         hub.set_sink(Some(Arc::new(move |f| {
             let _ = send.send(f);
         })));
-        assert_eq!(decoders.offer(1, frame.data, 0, now), Offer::Queued);
+        assert_eq!(
+            decoders.offer(1, VideoCodec::H264, frame.data, 0, now),
+            Offer::Queued
+        );
         let decoded = receive.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!((decoded.user, decoded.source), (1, VideoSource::Camera));
         assert_eq!((decoded.picture.width, decoded.picture.height), (160, 120));
@@ -1617,7 +1931,10 @@ mod tests {
         let mut fresh = Decoders::new(hub, |_| VideoSource::Camera);
         let delta = generator.next(false).unwrap().unwrap();
         assert!(!delta.keyframe);
-        assert_eq!(fresh.offer(2, delta.data, 0, now), Offer::Queued);
+        assert_eq!(
+            fresh.offer(2, VideoCodec::H264, delta.data, 0, now),
+            Offer::Queued
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             if fresh.take_lost() == [2] {
@@ -1805,5 +2122,104 @@ mod tests {
         assert_eq!(hub.gpu_adapter_luid(), Some(0x0000_0001_0000_F123));
         hub.set_gpu_adapter_luid(None);
         assert_eq!(hub.gpu_adapter_luid(), None);
+    }
+
+    #[test]
+    fn receivers_dispatch_dynamic_codecs_and_switch_mid_stream() {
+        let caps = dc_media::VideoCapabilities {
+            av1: dc_media::CodecSupport {
+                encode: true,
+                decode: true,
+            },
+            hevc: dc_media::CodecSupport {
+                encode: true,
+                decode: true,
+            },
+            h264: dc_media::CodecSupport {
+                encode: true,
+                decode: true,
+            },
+        };
+        let table = CodecTable::build(caps, crate::signal::DisabledCodecs::default(), true);
+        let av1 = table.entry_for(VideoCodec::Av1).unwrap();
+        let h265 = table.entry_for(VideoCodec::H265).unwrap();
+        let h264 = table.entry_for(VideoCodec::H264).unwrap();
+        assert_eq!(
+            (av1.payload_type, h265.payload_type, h264.payload_type),
+            (101, 103, 105)
+        );
+
+        let now = Instant::now();
+        let mut receivers = Receivers::with_codecs(table);
+        receivers.announce(5, 100, 101).unwrap();
+        let mut out = Vec::new();
+
+        // Start on H.265 (single IDR_W_RADL NAL type 19 -> header bytes [0x26, 0x01]).
+        let mut pkt = rtp(h265.payload_type, 100, 1, true, &[0x26, 0x01, 0xaa, 0xbb]);
+        pkt.timestamp = 3000;
+        receivers.push(pkt, now);
+        receivers.drain(now, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].codec, VideoCodec::H265);
+        assert_eq!(out[0].data, [0, 0, 0, 1, 0x26, 0x01, 0xaa, 0xbb]);
+        assert!(receivers.accept(5, true));
+        assert_eq!(receivers.video_sources_snapshot()[0].codec, VideoCodec::H265);
+        assert_eq!(
+            receivers.video_sources_snapshot()[0].payload_type,
+            h265.payload_type
+        );
+
+        // Mid-stream switch to AV1 (PT 101): aggregation header W=1 (0x10) + Sequence Header OBU (0x08, 0x11, 0x22).
+        out.clear();
+        let mut av1_pkt = rtp(av1.payload_type, 100, 2, true, &[0x18, 0x08, 0x11, 0x22]);
+        av1_pkt.timestamp = 6000;
+        receivers.push(av1_pkt, now + Duration::from_millis(33));
+        receivers.drain(now + Duration::from_millis(33), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].codec, VideoCodec::Av1);
+        // Switching codecs resets awaiting to true so deltas wait for a keyframe.
+        assert!(!receivers.accept(5, false));
+        assert!(receivers.accept(5, true));
+        assert_eq!(receivers.video_sources_snapshot()[0].codec, VideoCodec::Av1);
+        assert_eq!(
+            receivers.video_sources_snapshot()[0].payload_type,
+            av1.payload_type
+        );
+
+        // Mid-stream switch to H.264 (PT 105).
+        out.clear();
+        let mut h264_pkt = rtp(h264.payload_type, 100, 3, true, &[0x65, 0x01]);
+        h264_pkt.timestamp = 9000;
+        receivers.push(h264_pkt, now + Duration::from_millis(66));
+        receivers.drain(now + Duration::from_millis(66), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].codec, VideoCodec::H264);
+        assert_eq!(out[0].data, [0, 0, 0, 1, 0x65, 0x01]);
+        assert!(receivers.accept(5, true));
+
+        // Stragglers of the codec the sender left, an original and a retransmission, do not switch it back.
+        receivers.push(
+            rtp(av1.payload_type, 100, 2, true, &[0x18, 0x08, 0x11, 0x22]),
+            now + Duration::from_millis(70),
+        );
+        receivers.push(
+            rtp(
+                av1.rtx_payload_type,
+                101,
+                1,
+                true,
+                &[0, 2, 0x18, 0x08, 0x11, 0x22],
+            ),
+            now + Duration::from_millis(71),
+        );
+        assert_eq!(
+            receivers.video_sources_snapshot()[0].codec,
+            VideoCodec::H264
+        );
+        assert!(
+            receivers.accept(5, false),
+            "the H.264 chain goes on without waiting for another keyframe"
+        );
+        assert_eq!(receivers.tally().rtx_outside_window, 1);
     }
 }

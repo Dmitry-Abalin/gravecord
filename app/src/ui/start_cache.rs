@@ -1030,6 +1030,7 @@ pub(crate) fn forget() {
     if let Some(dir) = file(START_PICTURES_DIR) {
         let _ = std::fs::remove_dir_all(dir);
     }
+    super::page_shelf::forget();
 }
 
 /// A member list to keep: its server, its `GUILD_MEMBER_LIST_UPDATE` and its rows' avatars (key and URL).
@@ -1076,7 +1077,7 @@ impl Root {
         self.hydrated_from_cache = true;
         self.reset_theme_sync();
         let opening = std::time::Instant::now();
-        self.after_ready();
+        self.after_ready(cx);
         crate::start_trace::took("dur_cache_after_ready", opening);
         if self.guild.is_none() {
             self.request_group_images();
@@ -1469,7 +1470,7 @@ impl Root {
                         "user": {"id": user.id.to_string()},
                         "status": status,
                         "activities": presence.map(|presence| presence.activities.clone()).unwrap_or_default(),
-                        "client_status": presence.map_or(Value::Null, |presence| presence.clients.clone()),
+                        "client_status": presence.map_or(Value::Null, |presence| presence.clients.to_value()),
                     });
                     items.push(json!({ "member": member }));
                     pictures.push(self.guild_avatar_source(user));

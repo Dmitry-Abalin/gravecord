@@ -357,7 +357,7 @@ impl Root {
                     .font_weight(FontWeight(500.))
                     .text_color(color("--control-secondary-text-default"))
                     .on_click(
-                        cx.listener(move |this, _, _, cx| this.set_relationship(user, None, cx)),
+                        cx.listener(move |this, _, _, cx| this.set_relationship(user, false, cx)),
                     )
                     .child("Unblock"),
             )

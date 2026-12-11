@@ -386,7 +386,7 @@ impl Root {
             route: format!("/channels/{channel}/invites"),
             body: Some(json!({
                 "validate": null,
-                "max_age": 2_592_000,
+                "max_age": 604_800,
                 "max_uses": 0,
                 "target_type": null,
                 "temporary": false,

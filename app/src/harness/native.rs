@@ -359,6 +359,80 @@ pub(super) async fn move_pointer(
         .await
 }
 
+/// Posts `WM_MOUSEMOVE` to the window once a millisecond for `ms` milliseconds, from `point` down `dy` logical pixels
+/// and back a device pixel at a time, as a high-rate mouse moving along a column does.
+#[cfg(windows)]
+pub(super) async fn flood_pointer(
+    window: AnyWindowHandle,
+    point: Point<Pixels>,
+    dy: u32,
+    ms: u64,
+    cx: &mut AsyncApp,
+) -> String {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEMOVE},
+    };
+    let target = cx.update(|cx| {
+        window
+            .update(cx, |_, window, _| {
+                let RawWindowHandle::Win32(handle) =
+                    HasWindowHandle::window_handle(window).ok()?.as_raw()
+                else {
+                    return None;
+                };
+                let scale = window.scale_factor();
+                Some((
+                    handle.hwnd.get() as usize,
+                    (f32::from(point.x) * scale).round() as i32,
+                    (f32::from(point.y) * scale).round() as i32,
+                    ((dy as f32 * scale).round() as i32).max(1),
+                ))
+            })
+            .ok()
+            .flatten()
+    });
+    let Some((handle, x, y, span)) = target else {
+        return "window unavailable".into();
+    };
+    if packed_point(x, y + span).is_none() {
+        return "coordinates unavailable".into();
+    }
+    let posted = cx
+        .background_executor()
+        .spawn(async move {
+            let hwnd = HWND(handle as *mut _);
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            let mut posted = 0u64;
+            while std::time::Instant::now() < end {
+                let step = (posted % (2 * span as u64)) as i32;
+                let offset = if step < span { step } else { 2 * span - step };
+                let lparam = packed_point(x, y + offset).unwrap_or_default();
+                if unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), LPARAM(lparam)) }
+                    .is_ok()
+                {
+                    posted += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            posted
+        })
+        .await;
+    format!("posted={posted}")
+}
+
+#[cfg(not(windows))]
+pub(super) async fn flood_pointer(
+    _: AnyWindowHandle,
+    _: Point<Pixels>,
+    _: u32,
+    _: u64,
+    _: &mut AsyncApp,
+) -> String {
+    "Win32 input is unavailable".into()
+}
+
 /// Sends `WM_MOUSELEAVE` to the window, as Windows does when the tracked pointer leaves its client area.
 #[cfg(windows)]
 pub(super) async fn leave(window: AnyWindowHandle, cx: &mut AsyncApp) -> String {

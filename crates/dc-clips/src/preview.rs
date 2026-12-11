@@ -18,31 +18,37 @@ pub fn units(file: &ClipFile) -> (Vec<Unit>, u64) {
     let mut out = Vec::with_capacity(file.video.samples.len());
     let mut ticks = 0u64;
     for sample in &file.video.samples {
-        let mut data = Vec::with_capacity(sample.data.len() + 64);
-        if sample.sync {
-            for nal in [&file.video.sps, &file.video.pps] {
-                data.extend_from_slice(&[0, 0, 0, 1]);
-                data.extend_from_slice(nal);
-            }
-        }
-        let mut rest = sample.data.as_slice();
-        while rest.len() >= 4 {
-            let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-            let Some(nal) = rest.get(4..4 + length) else {
-                break;
-            };
-            data.extend_from_slice(&[0, 0, 0, 1]);
-            data.extend_from_slice(nal);
-            rest = &rest[4 + length..];
-        }
         out.push(Unit {
-            data,
+            data: annex_b(&file.video.sps, &file.video.pps, sample.sync, &sample.data),
             start_ms: ticks * 1000 / u64::from(VIDEO_TIMESCALE),
             sync: sample.sync,
         });
         ticks += u64::from(sample.duration);
     }
     (out, ticks * 1000 / u64::from(VIDEO_TIMESCALE))
+}
+
+/// One sample's length-prefixed NAL units as an Annex B access unit, a keyframe with the SPS and PPS in front. A NAL
+/// unit running past the sample's end ends it.
+pub fn annex_b(sps: &[u8], pps: &[u8], sync: bool, sample: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(sample.len() + 64);
+    if sync {
+        for nal in [sps, pps] {
+            data.extend_from_slice(&[0, 0, 0, 1]);
+            data.extend_from_slice(nal);
+        }
+    }
+    let mut rest = sample;
+    while rest.len() >= 4 {
+        let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        let Some(nal) = rest.get(4..4 + length) else {
+            break;
+        };
+        data.extend_from_slice(&[0, 0, 0, 1]);
+        data.extend_from_slice(nal);
+        rest = &rest[4 + length..];
+    }
+    data
 }
 
 /// The index of the keyframe a picture at `at_ms` is decoded from: the last one starting at or before it.

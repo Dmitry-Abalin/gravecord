@@ -82,6 +82,9 @@ flate2 = "1"
 # MoreCommands' /transform normal forms (already in the lock through other crates).
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"
+# Line-break opportunities and grapheme clusters for composer rows that mix fonts (`editor_rich.rs`); the same
+# segmenter gpui wraps text with, already in the lock through it.
+icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
 wuff = "0.2"
 zstd.workspace = true
 

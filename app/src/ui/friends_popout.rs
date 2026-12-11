@@ -373,14 +373,9 @@ impl Root {
                                             .child(icon("friend_accept", 16., "--text-strong"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                let _ = this.requests.send(Request::Rest {
-                                                    key: Some(format!("friend-accept:{uid}")),
-                                                    method: reqwest::Method::PUT,
-                                                    route: format!(
-                                                        "/users/@me/relationships/{uid}"
-                                                    ),
-                                                    body: Some(serde_json::json!({})),
-                                                });
+                                                // `ACCEPT_FRIEND_REQUEST` of module 824042: `addRelationship`.
+                                                this.put_relationship(uid, super::relationship_write::location::FRIENDS_POPOUT);
+                                                cx.notify();
                                             })),
                                     )
                                     .child(

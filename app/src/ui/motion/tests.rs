@@ -857,6 +857,45 @@ fn an_animation_in_a_region_marks_only_that_region_active() {
     leave_view();
 }
 
+/// The popped-out call window draws less often than the main one. An open menu there (Pop Out's More menu) read its
+/// entrance between main-window draws; counted against those, it looked unmounted and faded in again: it blinked.
+/// Read under the window's own view, it stays at rest however many main draws pass.
+#[test]
+fn a_menu_in_another_window_keeps_its_entrance_across_main_window_draws() {
+    let (main, popout) = (gpui::EntityId::from(7), gpui::EntityId::from(8));
+    let menu = key(&("popout", "voice-more-menu"));
+    let entrance = || enter(menu, Drive::Css(css(80., Ease::EaseOut).delay(10.)));
+    reset_for_tests();
+    freeze(Some(0.));
+    begin_frame(false);
+    begin_view(main);
+    // The popped-out window opens the menu, then draws it again once it has settled.
+    begin_view(popout);
+    assert_eq!(entrance(), 0.);
+    leave_view();
+    freeze(Some(200.));
+    begin_frame(false);
+    begin_view(main);
+    begin_view(popout);
+    assert_eq!(entrance(), 1.);
+    leave_view();
+    // The main window draws three times (a message comes in) before the popped-out one draws again.
+    for at in [210., 220., 230.] {
+        freeze(Some(at));
+        begin_frame(false);
+        begin_view(main);
+        leave_view();
+    }
+    begin_view(popout);
+    assert_eq!(entrance(), 1.);
+    leave_view();
+    // Without a view of its own, the same read counts against the main window's draws and starts over.
+    freeze(Some(240.));
+    begin_frame(false);
+    begin_frame(false);
+    assert!(entrance() < 1.);
+}
+
 #[test]
 fn the_gap_floor_follows_the_view_being_built() {
     let (a, b) = (gpui::EntityId::from(3), gpui::EntityId::from(4));

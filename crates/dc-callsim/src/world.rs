@@ -319,6 +319,39 @@ impl Sim {
         self.inner.stream_move(owner)
     }
 
+    /// The viewers of `owner`'s stream become `viewers` by dispatch alone: `STREAM_UPDATE` with those `viewer_ids`
+    /// reaches our client, and nobody connects to the stream.
+    pub fn stream_viewers(&self, owner: u64, viewers: Vec<u64>) -> String {
+        let found = {
+            let mut world = self.inner.lock();
+            world
+                .streams
+                .iter_mut()
+                .find(|(_, stream)| stream.owner == owner)
+                .map(|(key, stream)| {
+                    stream.viewers = viewers.clone();
+                    (*key, stream.paused)
+                })
+        };
+        match found {
+            Some((key, paused)) => {
+                let count = viewers.len();
+                self.inner.stream_update(key, viewers, paused);
+                format!("STREAM_UPDATE with {count} viewer(s)")
+            }
+            None => "no such stream".to_owned(),
+        }
+    }
+
+    /// The stream server moves the retransmissions of `name`'s Go Live video to a new SSRC and tells the viewers
+    /// with an op 12 (`VoiceServer::move_rtx`).
+    pub fn stream_move_rtx(&self, name: &str) -> String {
+        match self.inner.stream_server.move_rtx(name) {
+            Some(ssrc) => format!("{name}'s retransmissions moved to {ssrc}"),
+            None => format!("{name} sends no stream video"),
+        }
+    }
+
     /// The stream server drops our connections to its streams with `code`, and nothing is dispatched: a transient
     /// loss the client has to recover from by itself.
     pub fn stream_drop(&self, code: u16) -> String {

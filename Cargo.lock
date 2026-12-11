@@ -3947,6 +3947,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "iana-time-zone",
+ "icu_segmenter",
  "image",
  "ksni",
  "log",

@@ -66,6 +66,17 @@ fn synthetic_spec(text: &str) -> Option<(u32, u32, u32, u64)> {
     .then_some((width, height, fps, seconds))
 }
 
+/// Whether the capture build was told to leave a new picture's frame to the view's notify and to trim under a shown
+/// picture, as before each picture woke its window (`GRAVECORD_PERF_LEGACY=stream-wake`).
+fn stream_wake_legacy() -> bool {
+    #[cfg(feature = "capture")]
+    {
+        crate::perf::legacy("stream-wake")
+    }
+    #[cfg(not(feature = "capture"))]
+    false
+}
+
 /// A source's latest picture: its sequence number, the picture and the colour its stream declares.
 type Latest = (u64, Arc<dc_media::Picture>, dc_media::Colour);
 
@@ -93,6 +104,10 @@ impl Frames {
             return;
         }
         let seq = self.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(feature = "capture")]
+        if matches!(frame.source, VideoSource::Stream(_)) {
+            super::stream_probe::stored(seq);
+        }
         {
             let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
             let entry = arrived
@@ -929,6 +944,36 @@ impl Root {
         .detach();
     }
 
+    /// Whether a call or stream picture is on screen: one was presented or drawn within the last [`NV12_FRESH`].
+    /// Pictures presented in place do not count as window draws, so the idle trim would otherwise take such a window
+    /// for a quiet one.
+    pub(super) fn video_showing(&self, now: std::time::Instant) -> bool {
+        !stream_wake_legacy()
+            && self.call.is_some()
+            && (self
+                .video
+                .nv12_drawn
+                .borrow()
+                .values()
+                .any(|at| now.saturating_duration_since(*at) < NV12_FRESH)
+                || self.video.shown.borrow().any_fresh(now))
+    }
+
+    /// A new picture needs a frame of the window that shows it. Notifying the view dirties the window, but a window
+    /// already marked dirty is not woken again; a next-frame callback always wakes the window's frame source, so every
+    /// picture gets its own frame whether or not anything else (pointer, motion, another view) asks for one.
+    fn video_wake_frame(&self, cx: &mut Context<Self>) {
+        if stream_wake_legacy() {
+            return;
+        }
+        let popout = self.vv.popout.map(gpui::AnyWindowHandle::from);
+        for handle in [self.video.main_window, popout].into_iter().flatten() {
+            let _ = gpui::AppContext::update_window(cx, handle, |_, window, _| {
+                window.on_next_frame(|_, _| {});
+            });
+        }
+    }
+
     /// Whether the picture of a source can still be on a tile: a camera is on in the call's voice states (ours by
     /// `Event::VideoState`), a stream is one we send or watch.
     pub(super) fn video_source_live(&self, key: &Key) -> bool {
@@ -1110,7 +1155,16 @@ impl Root {
                     generation: seq,
                     width: picture.width,
                     height: picture.height,
-                    source: nv12_source(picture),
+                    source: {
+                        let source = nv12_source(picture);
+                        #[cfg(feature = "capture")]
+                        let source = if matches!(key.1, VideoSource::Stream(_)) {
+                            super::stream_probe::wrap(source, seq)
+                        } else {
+                            source
+                        };
+                        source
+                    },
                     colour: gpui::Nv12Colour {
                         bt709: colour.bt709,
                         full_range: colour.full_range,
@@ -1122,12 +1176,24 @@ impl Root {
                 // the main window never starves it.
                 let presented = held.is_some()
                     && target_window.is_some_and(|handle| {
-                        gpui::AppContext::update_window(cx, handle, |_, window, _| {
-                            window.present_nv12(frame.clone())
-                        })
-                        .unwrap_or(false)
+                        #[cfg(windows)]
+                        {
+                            gpui::AppContext::update_window(cx, handle, |_, window, _| {
+                                window.present_nv12(frame.clone())
+                            })
+                            .unwrap_or(false)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = (handle, &frame);
+                            false
+                        }
                     });
                 if presented {
+                    #[cfg(feature = "capture")]
+                    if matches!(key.1, VideoSource::Stream(_)) {
+                        super::stream_probe::taken();
+                    }
                     self.video.nv12_drawn.borrow_mut().insert(key, now);
                     self.video.nv12.insert(key, (seq, frame));
                     self.video.nv12_tally[0] += 1;
@@ -1156,6 +1222,10 @@ impl Root {
                     }
                     continue;
                 }
+                #[cfg(feature = "capture")]
+                if matches!(key.1, VideoSource::Stream(_)) {
+                    super::stream_probe::taken();
+                }
                 self.video.nv12.insert(key, (seq, frame));
                 self.video.nv12_tally[1] += 1;
                 self.video.health.borrow_mut().converted(key, true, now);
@@ -1174,11 +1244,14 @@ impl Root {
         }
         if root_changed {
             cx.notify();
-        } else if popout_changed
-            && let Some(popout) = self.vv.popout
-            && popout.update(cx, |_, _, cx| cx.notify()).is_err()
-        {
-            cx.notify();
+            self.video_wake_frame(cx);
+        } else if popout_changed {
+            if let Some(popout) = self.vv.popout
+                && popout.update(cx, |_, _, cx| cx.notify()).is_err()
+            {
+                cx.notify();
+            }
+            self.video_wake_frame(cx);
         }
         // A source converted on the CPU that waits because no view drew it lately asks for a redraw now and then, as
         // an NV12 one does: a view that still shows it draws it and asks for its latest picture (`video_shown`).
@@ -1197,6 +1270,7 @@ impl Root {
         }
         if probe {
             cx.notify();
+            self.video_wake_frame(cx);
         }
         self.video.held = holding;
         // Gate outgoing screen-share GPU->CPU NV12 preview readbacks when own preview isn't visibly drawn.
@@ -1315,6 +1389,10 @@ impl Root {
                         None
                     };
                     let had_image = image.is_some();
+                    #[cfg(feature = "capture")]
+                    if had_image && matches!(key.1, VideoSource::Stream(_)) {
+                        super::stream_probe::taken();
+                    }
                     if accepted {
                         root.video.health.borrow_mut().converted(
                             key,
@@ -1344,6 +1422,7 @@ impl Root {
                     root.video_convert(cx);
                     if had_image {
                         cx.notify();
+                        root.video_wake_frame(cx);
                     }
                 });
             })
@@ -1376,6 +1455,12 @@ impl Root {
         };
         let now = std::time::Instant::now();
         self.video.health.borrow_mut().drawn(key, now);
+        #[cfg(feature = "capture")]
+        if matches!(key.1, VideoSource::Stream(_))
+            && let Some(seq) = self.video.images.shown_seq(&key)
+        {
+            super::stream_probe::drawn(seq);
+        }
         let mut sizes = self.video.shown.borrow_mut();
         let was_drawn = sizes.fresh(&key, now);
         sizes.note(key, shown, now);
@@ -1568,14 +1653,19 @@ impl Root {
         gpui::canvas(
             |_, _, _| {},
             move |bounds, (), window, _| {
-                let fitted = gpui::ObjectFit::Contain.get_bounds(
-                    bounds,
-                    gpui::size(
-                        gpui::DevicePixels(frame.width as i32),
-                        gpui::DevicePixels(frame.height as i32),
-                    ),
-                );
-                window.paint_nv12_rounded(fitted, corner_radius, frame);
+                #[cfg(windows)]
+                {
+                    let fitted = gpui::ObjectFit::Contain.get_bounds(
+                        bounds,
+                        gpui::size(
+                            gpui::DevicePixels(frame.width as i32),
+                            gpui::DevicePixels(frame.height as i32),
+                        ),
+                    );
+                    window.paint_nv12_rounded(fitted, corner_radius, frame);
+                }
+                #[cfg(not(windows))]
+                let _ = (bounds, corner_radius, frame, window);
             },
         )
     }

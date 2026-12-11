@@ -381,7 +381,8 @@ impl Root {
         cx.notify();
     }
 
-    /// Home: the direct message last open, else the friends page (`getHomeLink`).
+    /// Home by `mod+1` and the previous-server toggle: the direct message last open, else Friends
+    /// (`SelectedChannelStore.getChannelId(ME)` through modules 345942 and 879982).
     fn go_home(&mut self, cx: &mut Context<Self>) {
         let dm = self.channel_history.iter().copied().find(|channel| {
             self.stores
@@ -415,7 +416,8 @@ impl Root {
             here,
             delta,
         ) {
-            ServerTarget::Home => self.go_home(cx),
+            // Module 194482: stepping past the server list's end opens `AppViewStore.getHomeLink()`.
+            ServerTarget::Home => self.open_last_home(cx),
             ServerTarget::Favorites => self.open_favorites(cx),
             ServerTarget::Guild(guild) => self.go_guild(guild, cx),
         }
@@ -455,8 +457,9 @@ impl Root {
         }
     }
 
-    /// The text channels the sidebar shows, in its order: collapsed categories hide theirs unless the channel is open,
-    /// has a mention or holds the call (`forEachShownChannel` with `withCurrentVoiceChannel`, module 310953).
+    /// The text channels the sidebar shows, in its order: collapsed categories keep only their open, mentioned,
+    /// unread or thread-listing channels and the call (`forEachShownChannel` with `withCurrentVoiceChannel`, module
+    /// 310953).
     fn navigable_channels(&self, guild: Id) -> Vec<Id> {
         let Some(known) = self.stores.guild(guild) else {
             return Vec::new();
@@ -471,18 +474,12 @@ impl Root {
             .filter(|row| self.followed_sidebar_row(known, row))
             .filter(|row| {
                 !self.hide_muted(guild)
+                    || self.sidebar_pinned(guild, row.id)
                     || self.sidebar_channel_attention(known, row)
                     || !self.stores.guild_settings.channel_muted(guild, row.id, now)
+                    || !self.sidebar_threads_in(known, row.id).is_empty()
             })
-            .filter(|row| {
-                let collapsed = row.parent_id.is_some_and(|category| {
-                    self.stores
-                        .guild_settings
-                        .channel(guild, category)
-                        .collapsed
-                });
-                !collapsed || self.sidebar_channel_attention(known, row)
-            })
+            .filter(|row| !self.sidebar_collapse_hides(known, row))
             .filter(|row| {
                 row.kind == ChannelKind::Text
                     || row.is_forum()
@@ -837,7 +834,8 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.composer_reachable() {
+        // Module 989161 `nf`: the shortcuts open nothing while the text area is disabled.
+        if !self.composer_reachable() || self.composer_disabled() {
             return;
         }
         let Some(bounds) = self.tip_anchors.borrow().get("composer-box").copied() else {

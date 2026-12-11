@@ -424,6 +424,10 @@ pub const IGNORE_SPEEDBUMP_DISABLED: ProtoPref = pref(
 /// `debug.rtc_panel_show_voice_states` (field 9, then 1, a `BoolValue`): Show Voice Users of the voice panel's
 /// channel menu (`vL` of module 253932).
 pub const RTC_PANEL_SHOW_VOICE_STATES: ProtoPref = pref("rtc_panel_show_voice_states", &[9, 1], 1);
+/// `inbox.current_tab` (field 2, then 1, the `InboxTab` enum: UNSPECIFIED 0, MENTIONS 1, UNREADS 2, TODOS 3, FOR_YOU 4,
+/// GAME_INVITES 5, BOOKMARKS 6, SCHEDULED 7, REMINDERS 8): the Inbox popout's last tab
+/// (`settings.inbox?.currentTab ?? UNREADS`, written by `updateAsync("inbox", ...)` in module 938483).
+pub const INBOX_CURRENT_TAB: ProtoPref = pref("inbox_current_tab", &[2], 1);
 pub const THEME: ProtoPref = pref("appearance_theme", &[13], 1);
 /// `appearance.client_theme_settings.background_gradient_preset_id`: the Nitro colour theme (see `PROTO_PREFS`).
 pub const CLIENT_THEME_PRESET: ProtoPref = pref("appearance_client_theme_preset", &[13, 3, 2], 1);
@@ -2848,5 +2852,34 @@ mod focus_mode_tests {
         assert_eq!(varint_in(&updated3, &[5, 10], 1), Some(1));
         assert_eq!(varint_in(&updated3, &[5, 5], 1), Some(1));
         assert_eq!(varint_in(&updated3, &[7, 2], 1), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod inbox_tab_tests {
+    use super::*;
+
+    #[test]
+    fn the_inbox_tab_reads_and_writes_inbox_current_tab_keeping_viewed_tutorial() {
+        // The fixture account's READY starts with `versions` (1) and `inbox { current_tab: MENTIONS }` (2).
+        let ready = "CgIYVBICCAE=";
+        assert_eq!(pref_value(ready, &INBOX_CURRENT_TAB), Some(1));
+        // No `inbox` message: the account never chose a tab.
+        assert_eq!(pref_value("CgIYVA==", &INBOX_CURRENT_TAB), None);
+
+        // inbox { viewed_tutorial: true }, then BOOKMARKS chosen.
+        let mut inbox = Vec::new();
+        push_varint(&mut inbox, 2 << 3 | WIRE_VARINT);
+        push_varint(&mut inbox, 1);
+        let mut current = Vec::new();
+        push_bytes_field(&mut current, 2, &inbox);
+        let (patch, updated) = set_pref(&current, &INBOX_CURRENT_TAB, 6);
+        assert_eq!(varint_in(&updated, &[2], 1), Some(6));
+        assert_eq!(varint_in(&updated, &[2], 2), Some(1));
+        // The patch is the whole `inbox` message, so the server keeps `viewed_tutorial`.
+        assert_eq!(varint_at(&patch, &[2], 1), Some(6));
+        assert_eq!(varint_at(&patch, &[2], 2), Some(1));
+        let patch = STANDARD.decode(patch).unwrap();
+        assert!(fields(&patch).all(|(number, _)| number == 2));
     }
 }

@@ -1,7 +1,9 @@
 //! Playback and stills of one clip file for the editor, off the interface thread.
 //!
-//! One thread reads the file, keeps its video as access units and answers commands: show the picture at a time, play
-//! from a time to a time at the clip's own pace, and cut the timeline's thumbnails. Pictures are decoded through the
+//! One thread reads the file's index (`moov`) first, shows the picture at the playhead from the few samples it needs,
+//! then reads the whole file, keeps its video as access units and answers commands: show the picture at a time, play
+//! from a time to a time at the clip's own pace, and cut strip cells again at their exact time. The strip itself is
+//! cut from the index by its own thread (`strip.rs`) as soon as the index is read. Pictures are decoded through the
 //! VOD H.264 decoder (`Decoder::new_vod()`, D3D11VA hardware with automatic CPU fallback and reorder depth `0` for
 //! monotonic I/P clip tracks) and scaled to the size they are drawn at before leaving the thread. The interface polls
 //! [`Shared`] while it plays; nothing here waits for it.
@@ -9,6 +11,7 @@
 //! The official editor plays the file through a `<video>` element and cuts the strip with a worker that seeks it
 //! (module 923904); here the decoder seeks by keyframe and feeds forward, and a seek inside the group of pictures it
 //! is already in continues from where it stands instead of starting over.
+use super::strip;
 use dc_clips::mp4;
 use dc_clips::preview::{self, Unit};
 use dc_media::Picture;
@@ -48,9 +51,19 @@ pub(in crate::ui) struct Frame {
 /// One cell of the timeline's strip.
 pub(in crate::ui) struct Thumb {
     pub slot: usize,
+    /// The strip request it answers: cells of an older layout are not shown.
+    pub request: u64,
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+}
+
+/// What the file's index says, known before any sample is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct Probe {
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// What the file turned out to hold, known once it is read.
@@ -59,10 +72,8 @@ pub(in crate::ui) struct Loaded {
     pub duration_ms: u64,
     pub width: u32,
     pub height: u32,
-    /// The audio track names (`application`, `voice`) with their packet counts.
+    /// The audio track names (`application`, `voice`, `{userId}:voice`) with their packet counts.
     pub tracks: Vec<(String, u32)>,
-    /// Decoded mono 48 kHz samples per track name, in track order.
-    pub audio_tracks: Vec<(String, Vec<f32>)>,
 }
 
 pub(super) enum Command {
@@ -83,17 +94,30 @@ pub(super) enum Command {
         width: u32,
         height: u32,
     },
-    /// The strip: one thumbnail per time, `height` device pixels tall.
+    /// The strip: one thumbnail per time, `height` device pixels tall, the cells near `focus_ms` (the playhead)
+    /// first. Handed to the strip thread, not the player's.
     Thumbs {
         times: Vec<u64>,
         height: u32,
+        focus_ms: u64,
+        request: u64,
+    },
+    /// Cells to cut again at their exact time, `(slot, ms)`: the strip thread's keyframes lie too far from them.
+    Refine {
+        slots: Vec<(usize, u64)>,
+        height: u32,
+        request: u64,
     },
     Quit,
 }
 
 #[derive(Default)]
 pub(in crate::ui) struct Shared {
+    /// Set as soon as the index is read, long before `loaded`.
+    pub probe: OnceLock<Probe>,
     pub loaded: OnceLock<Loaded>,
+    /// Decoded mono 48 kHz samples per track name, populated asynchronously off the video-open path.
+    pub audio_tracks: OnceLock<Vec<(String, Vec<f32>)>>,
     pub failed: Mutex<Option<String>>,
     pub frame: Mutex<Option<Frame>>,
     pub thumbs: Mutex<Vec<Thumb>>,
@@ -107,44 +131,71 @@ pub(in crate::ui) struct Shared {
 pub(in crate::ui) struct Player {
     pub shared: Arc<Shared>,
     commands: Sender<Command>,
+    strip: Option<Sender<strip::Message>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Player {
-    /// Starts reading `path`. Nothing is drawn until [`Shared::loaded`] is set.
-    pub(super) fn open(path: &Path, size: (u32, u32)) -> Self {
+    /// Starts reading `path` and optionally decodes `initial_seek_ms` right away (with serial `1`)
+    /// before waiting for UI commands, so the first video frame appears immediately on open.
+    pub(super) fn open_at(path: &Path, size: (u32, u32), initial_seek_ms: Option<u64>) -> Self {
         let (commands, receiver) = mpsc::channel();
         let shared = Arc::new(Shared::default());
+        let strip = strip::spawn(path.to_path_buf(), shared.clone(), commands.clone());
         let thread = {
             let shared = shared.clone();
             let path = path.to_path_buf();
+            let strip = strip.clone();
             std::thread::Builder::new()
                 .name("clip-player".into())
-                .spawn(move || run(&path, &receiver, &shared, size))
+                .spawn(move || run(&path, &receiver, &shared, size, initial_seek_ms, strip))
                 .ok()
         };
         Self {
             shared,
             commands,
+            strip,
             thread,
         }
     }
 
     pub(super) fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        match command {
+            Command::Thumbs {
+                times,
+                height,
+                focus_ms,
+                request,
+            } => {
+                if let Some(strip) = &self.strip {
+                    let _ = strip.send(strip::Message::Request(strip::Request {
+                        id: request,
+                        times,
+                        height,
+                        focus_ms,
+                    }));
+                }
+            }
+            command => {
+                let _ = self.commands.send(command);
+            }
+        }
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
+        if let Some(strip) = &self.strip {
+            let _ = strip.send(strip::Message::Quit);
+        }
         let _ = self.commands.send(Command::Quit);
         // The thread ends on its own; a clip still being read finishes first, so nothing waits for it here.
         drop(self.thread.take());
     }
 }
 
-/// Reads the file into units and decoded mono audio tracks.
-fn load(path: &Path) -> Result<Loaded, String> {
+/// Reads the file into video units and raw encoded audio tracks (Opus decoding happens asynchronously).
+fn load(path: &Path) -> Result<(Loaded, Vec<mp4::AudioInput>), String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
     let clip = mp4::read_clip(&mut reader).map_err(|error| error.to_string())?;
@@ -152,7 +203,7 @@ fn load(path: &Path) -> Result<Loaded, String> {
     if units.is_empty() {
         return Err("the clip has no video".to_owned());
     }
-    Ok(Loaded {
+    let loaded = Loaded {
         duration_ms,
         width: clip.video.info.width,
         height: clip.video.info.height,
@@ -161,22 +212,9 @@ fn load(path: &Path) -> Result<Loaded, String> {
             .iter()
             .map(|track| (track.name.clone(), track.packets.len() as u32))
             .collect(),
-        audio_tracks: clip
-            .audio
-            .iter()
-            .map(|track| {
-                (
-                    track.name.clone(),
-                    dc_clips::audio::decode_track_mono(
-                        track.channels,
-                        track.pre_skip,
-                        &track.packets,
-                    ),
-                )
-            })
-            .collect(),
         units: Arc::new(units),
-    })
+    };
+    Ok((loaded, clip.audio))
 }
 
 #[inline]
@@ -193,7 +231,7 @@ fn pts_to_ms(pts: i64) -> u64 {
 
 /// A VOD decoder fed unit by unit: it remembers the last unit it was given so a seek forward inside the same group of
 /// pictures continues instead of decoding from the keyframe again.
-struct Feeder {
+pub(super) struct Feeder {
     decoder: Decoder,
     fed: Option<usize>,
     /// True after any unit is fed or drained since init/flush so the next GOP seek calls `flush_vod()`.
@@ -201,7 +239,7 @@ struct Feeder {
 }
 
 impl Feeder {
-    fn new() -> Option<Self> {
+    pub(super) fn new() -> Option<Self> {
         let mut decoder = Decoder::new_vod().ok()?;
         decoder.set_vod_reorder(0);
         Some(Self {
@@ -279,7 +317,7 @@ impl Feeder {
 
     /// The picture of unit `index`, feeding from the keyframe (or continuing forward in the same GOP).
     /// Drains buffered VOD pictures when the transform has not yet emitted `index`'s timestamp.
-    fn picture_at(&mut self, units: &[Unit], index: usize) -> Option<Picture> {
+    pub(super) fn picture_at(&mut self, units: &[Unit], index: usize) -> Option<Picture> {
         if units.is_empty() || index >= units.len() {
             return None;
         }
@@ -308,6 +346,11 @@ impl Feeder {
             }
         }
         best.map(|(_, picture)| picture)
+    }
+
+    /// Forgets where the decoder stands, for units fed from another list than the one it continues in.
+    fn forget(&mut self) {
+        self.fed = None;
     }
 
     /// Primes the decoder through `first` for continuous playback without ending the stream via `finish_vod()`, so
@@ -364,7 +407,7 @@ fn to_frame_play(picture: &Picture, size: (u32, u32), ms: u64, serial: u64) -> O
     })
 }
 
-fn make_thumb(picture: &Picture, slot: usize, height: u32) -> Option<Thumb> {
+pub(super) fn make_thumb(picture: &Picture, slot: usize, height: u32) -> Option<Thumb> {
     let aspect = f64::from(picture.width) / f64::from(picture.height.max(1));
     let width = (f64::from(height) * aspect).ceil().max(1.0) as u32;
     let (out_width, out_height, bgra) = if height <= FAST_THUMB_MAX_HEIGHT {
@@ -374,6 +417,7 @@ fn make_thumb(picture: &Picture, slot: usize, height: u32) -> Option<Thumb> {
     };
     Some(Thumb {
         slot,
+        request: 0,
         width: out_width,
         height: out_height,
         bgra,
@@ -394,6 +438,7 @@ struct StripState {
     pending: VecDeque<StripJob>,
     in_flight: VecDeque<StripJob>,
     height: u32,
+    request: u64,
     active_gop: Option<usize>,
     last_emitted: Option<(i64, Picture)>,
 }
@@ -405,6 +450,7 @@ impl Default for StripState {
             pending: VecDeque::new(),
             in_flight: VecDeque::new(),
             height: 56,
+            request: 0,
             active_gop: None,
             last_emitted: None,
         }
@@ -424,19 +470,19 @@ impl StripState {
         }
     }
 
-    fn schedule(&mut self, units: &[Unit], times: Vec<u64>, height: u32) {
+    fn schedule(&mut self, units: &[Unit], slots: Vec<(usize, u64)>, height: u32, request: u64) {
         self.height = height.max(1);
+        self.request = request;
         self.in_flight.clear();
         self.active_gop = None;
         self.last_emitted = None;
-        if units.is_empty() || times.is_empty() {
+        if units.is_empty() || slots.is_empty() {
             self.pending.clear();
             self.feeder = None;
             return;
         }
-        let mut jobs: Vec<StripJob> = times
+        let mut jobs: Vec<StripJob> = slots
             .into_iter()
-            .enumerate()
             .map(|(slot, ms)| {
                 let unit_index = preview::unit_at(units, ms);
                 let key_index = preview::keyframe_for(units, units[unit_index].start_ms);
@@ -460,11 +506,15 @@ impl StripState {
         {
             let job = self.in_flight.pop_front().unwrap();
             if let Some(thumb) = make_thumb(picture, job.slot, self.height) {
-                ready.push(thumb);
+                ready.push(Thumb {
+                    request: self.request,
+                    ..thumb
+                });
             }
         }
         if !ready.is_empty() {
             shared.thumbs.lock().unwrap().extend(ready);
+            crate::latency::clip_player(crate::latency::ClipStage::FirstThumb);
         }
     }
 
@@ -473,11 +523,15 @@ impl StripState {
             let mut ready = Vec::new();
             while let Some(job) = self.in_flight.pop_front() {
                 if let Some(thumb) = make_thumb(picture, job.slot, self.height) {
-                    ready.push(thumb);
+                    ready.push(Thumb {
+                        request: self.request,
+                        ..thumb
+                    });
                 }
             }
             if !ready.is_empty() {
                 shared.thumbs.lock().unwrap().extend(ready);
+                crate::latency::clip_player(crate::latency::ClipStage::FirstThumb);
             }
         } else {
             self.in_flight.clear();
@@ -543,7 +597,11 @@ impl StripState {
                     && pts >= target_pts
                 {
                     if let Some(thumb) = make_thumb(picture, job.slot, self.height) {
-                        shared.thumbs.lock().unwrap().push(thumb);
+                        shared.thumbs.lock().unwrap().push(Thumb {
+                            request: self.request,
+                            ..thumb
+                        });
+                        crate::latency::clip_player(crate::latency::ClipStage::FirstThumb);
                     }
                 } else {
                     self.in_flight.push_back(job);
@@ -697,25 +755,134 @@ fn wait_until_due(
     }
 }
 
+/// Reads the index, shows the picture at `seek_ms` from the samples of its group of pictures alone and hands the
+/// index to the strip thread. `None` when the file has no readable index.
+fn probe(
+    path: &Path,
+    shared: &Shared,
+    main: Option<&mut Feeder>,
+    size: (u32, u32),
+    seek_ms: Option<u64>,
+    strip: Option<&Sender<strip::Message>>,
+) -> Option<()> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let index = mp4::read_video_index(&mut file).ok()?;
+    if index.samples.is_empty() {
+        return None;
+    }
+    let probed = Probe {
+        duration_ms: index.duration_ms,
+        width: index.width,
+        height: index.height,
+    };
+    let index = Arc::new(index);
+    // The strip thread has the index before the editor, which asks for the strip once it sees the probe.
+    if let Some(strip) = strip {
+        let _ = strip.send(strip::Message::Index(index.clone()));
+    }
+    let _ = shared.probe.set(probed);
+    crate::latency::clip_player(crate::latency::ClipStage::Probed);
+    let (Some(main), Some(seek_ms)) = (main, seek_ms) else {
+        return Some(());
+    };
+    let target = index.sample_at(seek_ms);
+    let key = index
+        .keyframe_for(index.samples[target].start_ms)
+        .min(target);
+    let units: Vec<Unit> = (key..=target)
+        .map(|at| {
+            Some(Unit {
+                data: index.read_unit(&mut file, at).ok()?,
+                start_ms: index.samples[at].start_ms,
+                sync: index.samples[at].sync,
+            })
+        })
+        .collect::<Option<_>>()?;
+    let picture = main.picture_at(&units, units.len() - 1);
+    // The units fed were a slice of their own; the full list's indices start over.
+    main.forget();
+    let picture = picture?;
+    shared.decoded.fetch_add(1, Ordering::Relaxed);
+    let frame = to_frame_crisp(&picture, size, index.samples[target].start_ms, 1)?;
+    *shared.frame.lock().unwrap() = Some(frame);
+    crate::latency::clip_player(crate::latency::ClipStage::FirstFrame);
+    Some(())
+}
+
 fn run(
     path: &std::path::Path,
     receiver: &Receiver<Command>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     mut size: (u32, u32),
+    initial_seek_ms: Option<u64>,
+    strip: Option<Sender<strip::Message>>,
 ) {
-    let loaded = match load(path) {
-        Ok(loaded) => loaded,
+    let mut main = Feeder::new();
+    let shown = probe(
+        path,
+        shared,
+        main.as_mut(),
+        size,
+        initial_seek_ms,
+        strip.as_ref(),
+    )
+    .is_some()
+        && shared.frame.lock().unwrap().is_some();
+    drop(strip);
+    let (loaded, raw_audio) = match load(path) {
+        Ok(res) => res,
         Err(error) => {
             *shared.failed.lock().unwrap() = Some(error);
             return;
         }
     };
     let units = loaded.units.clone();
+    let _ = shared.probe.set(Probe {
+        duration_ms: loaded.duration_ms,
+        width: loaded.width,
+        height: loaded.height,
+    });
     let _ = shared.loaded.set(loaded);
-    let Some(mut main) = Feeder::new() else {
+    crate::latency::clip_player(crate::latency::ClipStage::Probed);
+
+    // Decode Opus audio tracks asynchronously off the critical path so video frame 0 appears immediately.
+    if raw_audio.is_empty() {
+        let _ = shared.audio_tracks.set(Vec::new());
+    } else {
+        let audio_shared = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("clip-audio-decode".into())
+            .spawn(move || {
+                let decoded: Vec<(String, Vec<f32>)> = raw_audio
+                    .into_iter()
+                    .map(|track| {
+                        let pcm = dc_clips::audio::decode_track_mono(
+                            track.channels,
+                            track.pre_skip,
+                            &track.packets,
+                        );
+                        (track.name, pcm)
+                    })
+                    .collect();
+                let _ = audio_shared.audio_tracks.set(decoded);
+            });
+    }
+
+    let Some(mut main) = main.or_else(Feeder::new) else {
         *shared.failed.lock().unwrap() = Some("no H.264 decoder".to_owned());
         return;
     };
+
+    if let Some(seek_ms) = initial_seek_ms.filter(|_| !shown) {
+        let index = preview::unit_at(&units, seek_ms);
+        if let Some(picture) = main.picture_at(&units, index) {
+            shared.decoded.fetch_add(1, Ordering::Relaxed);
+            if let Some(frame) = to_frame_crisp(&picture, size, units[index].start_ms, 1) {
+                *shared.frame.lock().unwrap() = Some(frame);
+                crate::latency::clip_player(crate::latency::ClipStage::FirstFrame);
+            }
+        }
+    }
     let mut strip = StripState::default();
     let mut queued: Option<Command> = None;
     loop {
@@ -742,10 +909,13 @@ fn run(
             Command::Quit => return,
             Command::Size { width, height } => size = (width.max(1), height.max(1)),
             Command::Pause => shared.playing.store(false, Ordering::Relaxed),
-            Command::Thumbs { times, height } => {
-                shared.thumbs.lock().unwrap().clear();
-                strip.schedule(&units, times, height);
-            }
+            // The strip thread takes strip requests (`Player::send`).
+            Command::Thumbs { .. } => {}
+            Command::Refine {
+                slots,
+                height,
+                request,
+            } => strip.schedule(&units, slots, height, request),
             Command::Seek { ms, serial } => {
                 // Only the newest seek of a burst is shown.
                 let mut ms = ms;
@@ -1046,8 +1216,8 @@ mod tests {
         let (_tx, rx) = mpsc::channel();
         let shared = Shared::default();
         let mut strip = StripState::default();
-        let times = vec![0, 132, 264, 396, 528, 693];
-        strip.schedule(&units, times.clone(), 56);
+        let times = [0, 132, 264, 396, 528, 693];
+        strip.schedule(&units, times.iter().copied().enumerate().collect(), 56, 2);
         assert!(strip.feeder.is_none(), "decoder opens lazily");
 
         let mut total_fed = 0usize;
@@ -1067,6 +1237,7 @@ mod tests {
         let slots: Vec<usize> = thumbs.iter().map(|thumb| thumb.slot).collect();
         assert_eq!(slots, vec![0, 1, 2, 3, 4, 5]);
         for thumb in thumbs {
+            assert_eq!(thumb.request, 2);
             assert!(thumb.width > 0 && thumb.height > 0);
             assert_eq!(thumb.bgra.len(), (thumb.width * thumb.height * 4) as usize);
         }
@@ -1078,7 +1249,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let shared = Shared::default();
         let mut strip = StripState::default();
-        strip.schedule(&units, vec![19 * 33], 56);
+        strip.schedule(&units, vec![(0, 19 * 33)], 56, 1);
         tx.send(Command::Seek { ms: 0, serial: 9 }).unwrap();
 
         let (fed, cmd) = strip.step(&units, &rx, &shared);

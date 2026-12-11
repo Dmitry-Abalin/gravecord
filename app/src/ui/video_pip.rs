@@ -12,7 +12,8 @@
 //!   clear from 30% to 60%, black): the back arrow and the channel's name (Open in Theater: back to the call's
 //!   channel; so does a double click), the switcher between watched streams (module 6155: "Switch to {username}'s
 //!   Stream" for every other stream, when there are two or more), and at the bottom the person's name (`body-md`)
-//!   with, on the right 16px apart, the stream's settings (our own stream), Pop Out, Stop Streaming or Stop Watching
+//!   with, on the right 16px apart, a stream's viewers (the eye and their count, `stream_viewers.rs`), the stream's
+//!   settings (our own stream), Pop Out, Stop Streaming or Stop Watching
 //!   (a stream), or Disconnect (a camera). The controls fade out 1.8 seconds after the pointer stopped over the
 //!   window (`idle_qOjco6`).
 //! - Moved and resized as module 457864 does it: a press anywhere starts a drag once the pointer has gone over 3 px
@@ -783,8 +784,9 @@ impl Root {
         };
         let mut right: Vec<AnyElement> = Vec::new();
         if let OnScreen::Stream(owner) = on_screen {
-            // GAP: the viewers count of a stream (module 525788 compact) and our own stream's settings popout (module
-            // 352018) are not drawn here.
+            // `canSeeViewers`: who watches comes first (module 525788 compact). GAP: our own stream's settings popout
+            // (module 352018) is not drawn here.
+            right.extend(self.stream_viewers_compact(owner, channel, cx));
             if !own_stream {
                 right.push(self.video_pip_button(
                     "video-pip-popout",

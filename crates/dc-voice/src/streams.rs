@@ -694,6 +694,85 @@ mod tests {
         assert!(!shown.contains("discord.media") && !shown.contains("session"));
     }
 
+    /// Module 616356 `STREAM_UPDATE` (as `STREAM_CREATE`): `rtcStreams[key].viewerIds = viewer_ids`, which
+    /// `getViewerIds` hands the viewer pile and the picture-in-picture of the stream we send.
+    #[test]
+    fn our_stream_takes_its_viewers_from_stream_update() {
+        let now = Instant::now();
+        let key = StreamKey::parse("guild:1:2:3").unwrap();
+        let mut tracker = Tracker::new(key, Role::Send, 3, "s".into(), now);
+        let gateway = |name: &str, data: Value| parse_dispatch(name, &data).unwrap();
+        tracker.dispatch(
+            &gateway(
+                "STREAM_CREATE",
+                json!({"stream_key": "guild:1:2:3", "rtc_server_id": "900", "viewer_ids": [], "paused": false}),
+            ),
+            now,
+        );
+        tracker.dispatch(
+            &gateway(
+                "STREAM_SERVER_UPDATE",
+                json!({"stream_key": "guild:1:2:3", "endpoint": "x.discord.media", "token": "t"}),
+            ),
+            now,
+        );
+        tracker.connection(&crate::StreamEvent::Live { privacy_code: None });
+        let one = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7"], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .expect("a viewer came: the app hears of it");
+        assert_eq!((one.role, one.status), (Role::Send, StreamStatus::Live));
+        assert_eq!((one.viewers, one.viewer_ids), (1, vec![7]));
+        let three = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7", "8", "9"], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .unwrap();
+        assert_eq!((three.viewers, three.viewer_ids), (3, vec![7, 8, 9]));
+        let same = tracker.dispatch(
+            &gateway(
+                "STREAM_UPDATE",
+                json!({"stream_key": "guild:1:2:3", "viewer_ids": ["7", "8", "9"], "paused": false}),
+            ),
+            now,
+        );
+        assert!(same.update.is_none(), "the same viewers change nothing");
+        let other = tracker.dispatch(
+            &gateway(
+                "STREAM_UPDATE",
+                json!({"stream_key": "guild:1:2:4", "viewer_ids": [], "paused": false}),
+            ),
+            now,
+        );
+        assert!(
+            other.update.is_none(),
+            "another stream's viewers are not ours"
+        );
+        assert_eq!(tracker.current().viewer_ids, vec![7, 8, 9]);
+        let gone = tracker
+            .dispatch(
+                &gateway(
+                    "STREAM_UPDATE",
+                    json!({"stream_key": "guild:1:2:3", "viewer_ids": [], "paused": false}),
+                ),
+                now,
+            )
+            .update
+            .unwrap();
+        assert!(gone.viewer_ids.is_empty());
+    }
+
     #[test]
     fn the_tracker_follows_a_stream_from_request_to_end() {
         let now = Instant::now();

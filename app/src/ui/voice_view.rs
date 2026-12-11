@@ -5,7 +5,7 @@
 
 use super::lottie_icon::{self, Anim};
 use super::motion::{PopKind, PopSide, Popout as _};
-use super::tooltip::{Side, Tip};
+use super::tooltip::{Body, Side, Tip};
 use super::video_tiles::{self, Candidate, TileKind};
 use super::{Root, color, icon};
 use crate::parity::Parity;
@@ -611,6 +611,8 @@ struct FocusCrumb {
     quality: Option<String>,
     /// The viewers of a focused stream, for the pile of the header (`546871`): their avatars, in order.
     viewers: Vec<Option<std::sync::Arc<gpui::Image>>>,
+    /// Who those viewers are, for the pile's popout.
+    viewer_ids: Vec<Id>,
 }
 
 /// The quality half of a stream's live pill (module 872363, CSS 102137): the Nitro wheel (`premiumStreamIcon`, 14px,
@@ -715,7 +717,6 @@ fn viewer_pile(viewers: &[Option<std::sync::Arc<gpui::Image>>]) -> AnyElement {
     let shown = viewers.len().min(PILE_MAX);
     let overflow = viewers.len() > PILE_MAX;
     div()
-        .mr(px(16.))
         .flex()
         .items_center()
         .children(
@@ -1697,6 +1698,11 @@ impl Root {
     fn focus_crumb(&self, person: &Participant) -> FocusCrumb {
         let name = person.tile.name.clone();
         let stream = person.tile.kind == TileKind::Stream;
+        let viewers = if stream {
+            self.stream_viewer_users(person.user.id)
+        } else {
+            Vec::new()
+        };
         FocusCrumb {
             title: if stream {
                 dc_intl::format("+h0Z59", &[("username", name.into())])
@@ -1712,21 +1718,18 @@ impl Root {
                 .then(|| self.video_stream_of(person.user.id))
                 .flatten()
                 .and_then(|info| info.label),
-            viewers: stream
-                .then(|| self.video_stream_of(person.user.id))
-                .flatten()
-                .map(|info| {
-                    let guild = self.voice_tile_guild();
-                    info.viewer_ids
-                        .into_iter()
-                        .map(|id| {
-                            self.images
-                                .get(&self.guild_avatar_source_in(&self.user_of(id), guild).0)
-                                .cloned()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            viewers: {
+                let guild = self.voice_tile_guild();
+                viewers
+                    .iter()
+                    .map(|user| {
+                        self.images
+                            .get(&self.guild_avatar_source_in(user, guild).0)
+                            .cloned()
+                    })
+                    .collect()
+            },
+            viewer_ids: viewers.iter().map(|user| user.id).collect(),
         }
     }
 
@@ -3938,7 +3941,23 @@ impl Root {
                 focus
                     .as_ref()
                     .filter(|crumb| !crumb.viewers.is_empty())
-                    .map(|crumb| viewer_pile(&crumb.viewers)),
+                    .map(|crumb| {
+                        // Module 546871: `disableInteraction` in the popped-out window and in full screen.
+                        let interactive = !self.vv.popout_render && !self.vv.fullscreen;
+                        let tip = Tip::body(
+                            Body::StreamViewers {
+                                channel,
+                                viewers: crumb.viewer_ids.clone(),
+                                interactive,
+                            },
+                            Side::Top,
+                        )
+                        .held(super::stream_viewers::POPOUT_TIMING)
+                        .spaced(super::stream_viewers::POPOUT_SPACING);
+                        // The popout is placed by the pile's own box; the toolbar's 16px after it is outside.
+                        self.with_tip("stream-viewers-pile", tip, viewer_pile(&crumb.viewers), cx)
+                            .mr(px(16.))
+                    }),
             )
             // Module 416528: the clips indicator, then the focused stream's quality and LIVE.
             .children(self.clips_enabled_badge(cx))

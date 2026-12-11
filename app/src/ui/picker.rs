@@ -102,7 +102,7 @@ impl Item {
             }
         }
     }
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         match self {
             Item::Unicode(index) => EMOJIS[usize::from(*index)].names[0],
             Item::Custom { name, .. } => name,
@@ -2944,7 +2944,10 @@ impl Root {
                                             ),
                                     ),
                             )
-                    })),
+                    }))
+                    // The activity popout's picker is one of its portals: the pointer over it stays on the card. Last,
+                    // so no part of the picker hides it from the pointer.
+                    .when(inventory_reply, |d| d.child(self.inventory_child_probe(cx))),
             )
             // Over Forum Tag Editor (6), "Set your status" (5), and Shop gift checkout / Create Poll modals (3).
             .with_priority(if matches!(picker.target, Target::ForumTagEmoji) {

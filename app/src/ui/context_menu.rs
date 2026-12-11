@@ -223,6 +223,8 @@ pub(super) enum Target {
     /// Overflow menu for docked Voice, Stage, and `GUILD_APP` side chat panels (`app-channel-chat-panel-overflow`,
     /// module 108926).
     ChannelChatPanelOverflow(Id),
+    /// More under the version line of the User Settings sidebar (`settings-footer-more-menu`, module 276530).
+    SettingsFooterMore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +255,8 @@ pub(super) enum Act {
     MoveTo,
     CopyLink,
     CopyId,
+    /// The activity popout's "..." menu: Copy Application ID (`FfCL+6`, module 315246).
+    CopyApplicationId,
     /// Module 165747 / 292024 (`arFPfJ` "View Server As Role"): impersonates a role from command permissions.
     ViewAsRole,
     EditChannel,
@@ -636,14 +640,19 @@ pub(super) enum Act {
     RemoveFromGroup,
     /// Group DM user menu (`GroupDMUserContextMenu`, module 183245 `make-dm-owner`): "Make Group Owner" (`6t3CyN`).
     MakeGroupOwner,
+    /// `settings-footer-more-menu` (module 276530): `changelog` "What's New", `acknowledgements`, `support`.
+    FooterChangelog,
+    FooterAcknowledgements,
+    FooterSupport,
 }
 
 impl Act {
     /// Every row kind once (`Correction` with its first index). `ordinal` is an exhaustive match, so adding a variant
     /// without listing it here fails the build or the `act_list_is_complete` test.
     #[cfg(test)]
-    pub(super) const ALL: [Act; 262] = [
+    pub(super) const ALL: [Act; 266] = [
         Act::InventoryAbout,
+        Act::CopyApplicationId,
         Act::InventoryHide,
         Act::ReportApp,
         Act::MarkRead,
@@ -905,6 +914,9 @@ impl Act {
         Act::OpenChannelFullView,
         Act::RemoveFromGroup,
         Act::MakeGroupOwner,
+        Act::FooterChangelog,
+        Act::FooterAcknowledgements,
+        Act::FooterSupport,
     ];
 
     #[cfg(test)]
@@ -1172,6 +1184,10 @@ impl Act {
             Act::OpenChannelFullView => 259,
             Act::RemoveFromGroup => 260,
             Act::MakeGroupOwner => 261,
+            Act::CopyApplicationId => 262,
+            Act::FooterChangelog => 263,
+            Act::FooterAcknowledgements => 264,
+            Act::FooterSupport => 265,
         }
     }
 }
@@ -1205,6 +1221,7 @@ pub(super) fn status(act: Act) -> Status {
         | Act::ShowAllChannels => Wired,
         Act::EditMainProfile | Act::EditGuildProfile => Wired,
         Act::CleanUpGdms | Act::GdmSortNewest | Act::GdmSortOldest => Wired,
+        Act::FooterChangelog | Act::FooterAcknowledgements | Act::FooterSupport => Wired,
         Act::EditTags | Act::CopyGifLink => Wired,
         Act::MarkAlertCompleted
         | Act::TransferOwnership
@@ -1321,6 +1338,7 @@ pub(super) fn status(act: Act) -> Status {
         | Act::PluginFileUpload => Wired,
         Act::InventoryAbout
         | Act::InventoryHide
+        | Act::CopyApplicationId
         | Act::ViewAllActivity
         | Act::ManageSpotifyPrivacy
         | Act::ReportGameIssue
@@ -1466,6 +1484,8 @@ pub(super) struct SubRow {
     pub caret: bool,
     /// A check box row (`MenuCheckboxItem`) without a role dot: a forum tag of Edit Tags.
     pub checkbox: bool,
+    /// Render a horizontal separator immediately below this row in the submenu.
+    pub divider_after: bool,
     /// Leading emoji on a forum tag row (`leftIcon`, module 565846).
     pub emoji_id: Option<Id>,
     pub emoji_name: Option<String>,
@@ -1911,6 +1931,30 @@ pub(super) fn profile_widget_items() -> Vec<Entry> {
             .icon("menu_flag")
             .danger(),
     )]
+}
+
+/// The activity popout's "..." menu (`content-inventory-context`, module 315246): Profile and, for a game with a
+/// profile, Game Profile; then in developer mode Copy User ID and, for an entry of an application, Copy Application ID.
+pub(super) fn inventory_author_items(
+    developer: bool,
+    game_profile: bool,
+    application: bool,
+) -> Vec<Entry> {
+    let mut out = vec![Entry::Row(Row::new(Act::Profile, dc_intl::t("LYju5J")))];
+    if game_profile {
+        out.push(Entry::Row(Row::new(
+            Act::ViewGameProfile,
+            dc_intl::t("f7aVGn"),
+        )));
+    }
+    if developer {
+        let mut copies = vec![Row::new(Act::CopyId, dc_intl::t("/AXYnE")).icon("menu_id")];
+        if application {
+            copies.push(Row::new(Act::CopyApplicationId, dc_intl::t("FfCL+6")).icon("menu_id"));
+        }
+        group(&mut out, copies);
+    }
+    out
 }
 
 pub(super) fn app_directory_items(developer: bool) -> Vec<Entry> {
@@ -2593,6 +2637,7 @@ pub(super) fn menu_aria_label(target: Target) -> Option<&'static str> {
         Target::EditProfileMenu(_) => Some(dc_intl::t("AXIHpV")),
         Target::DmListMore => Some(dc_intl::t("/QQnjy")),
         Target::GdmCleanupSort => Some(dc_intl::t("yySzqH")),
+        Target::SettingsFooterMore => Some(dc_intl::t("6Ic4Ev")),
         Target::OverlayModReportChannel(_) | Target::ModReportChannel(_) => {
             Some(dc_intl::t("zp+z/E"))
         }
@@ -5454,16 +5499,11 @@ impl Root {
                     .is_some_and(|app| self.game_profile_available(app)),
             ),
             Target::RecentActivity { user } => self.recent_activity_menu_items(user),
-            Target::InventoryAuthor { .. } => {
-                let mut items = vec![Entry::Row(Row::new(Act::Profile, dc_intl::tr("Profile")))];
-                if developer {
-                    items.push(Entry::Separator);
-                    items.push(Entry::Row(
-                        Row::new(Act::CopyId, dc_intl::tr("Copy User ID")).icon("menu_id"),
-                    ));
-                }
-                items
-            }
+            Target::InventoryAuthor { .. } => inventory_author_items(
+                developer,
+                self.inventory_menu_game_profile().is_some(),
+                self.inventory_menu_application().is_some(),
+            ),
             Target::InventoryFeed | Target::InventoryFeedAtPointer => vec![
                 Entry::Row(
                     Row::new(Act::InventoryAbout, dc_intl::tr("About Recent Activity"))
@@ -5590,6 +5630,7 @@ impl Root {
             Target::DmListMore => {
                 vec![Entry::Row(Row::new(Act::CleanUpGdms, dc_intl::t("RQbtb8")))]
             }
+            Target::SettingsFooterMore => super::settings::footer::more_menu_items(),
             Target::GdmCleanupSort => {
                 let newest = self
                     .gdm_cleanup
@@ -5985,7 +6026,7 @@ impl Root {
                     in_split: if parent.as_ref().is_some_and(Channel::is_forum) {
                         self.channel == Some(id) && self.forum_post_in_split_viewport()
                     } else {
-                        self.thread_side.as_ref().is_some_and(|s| s.thread == id)
+                        self.thread_side.as_ref().is_some_and(|s| s.channel == id)
                     },
                     in_full: self.channel == Some(id)
                         && (!parent.as_ref().is_some_and(Channel::is_forum)
@@ -6693,7 +6734,12 @@ impl Root {
             let _ = self.hover_popout.set_pinned(owner, true);
         }
         self.menu_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        let at = flip_above(at, menu_height(&items), self.viewport.1);
+        // The settings footer's More menu is anchored by its bottom already (`position: "top"`).
+        let at = if target == Target::SettingsFooterMore {
+            at
+        } else {
+            flip_above(at, menu_height(&items), self.viewport.1)
+        };
         self.context.open = Some(Open {
             target,
             at,
@@ -8192,6 +8238,7 @@ impl Root {
                     | Target::PickerSound
                     | Target::DmListMore
                     | Target::GdmCleanupSort
+                    | Target::SettingsFooterMore
                     | Target::BadgeCustomization { .. }
                     | Target::GameShopSku
                     | Target::Image
@@ -8376,7 +8423,7 @@ impl Root {
                 self.open_channel_full_view(channel, cx);
             }
             (Act::ThreadJumpToTop, Target::Thread(thread)) => {
-                if let Some(side) = self.thread_side.as_ref().filter(|s| s.thread == thread)
+                if let Some(side) = self.thread_side.as_ref().filter(|s| s.channel == thread)
                     && !self.stores.window(thread).has_more_before
                 {
                     side.list.scroll_to(gpui::ListOffset {
@@ -8492,6 +8539,10 @@ impl Root {
                 }
             }
             (Act::CleanUpGdms, Target::DmListMore) => self.open_gdm_cleanup(cx),
+            (
+                Act::FooterChangelog | Act::FooterAcknowledgements | Act::FooterSupport,
+                Target::SettingsFooterMore,
+            ) => self.run_footer_more(act, cx),
             (Act::GdmSortNewest | Act::GdmSortOldest, Target::GdmCleanupSort) => {
                 if let Some(open) = self.gdm_cleanup.as_mut() {
                     open.newest_first = act == Act::GdmSortNewest;
@@ -8530,8 +8581,26 @@ impl Root {
                 | Target::OverlayUser { user, .. }
                 | Target::InventoryAuthor { user },
             ) => {
-                self.close_inventory_popout();
+                // 243949: the activity popout's Profile row lets the card go (`onAction`, 315246 `k = O`), then
+                // `POPOUT_CLOSE` reaches the popout as its close request.
+                if matches!(target, Target::InventoryAuthor { .. }) {
+                    self.release_inventory_popout(cx);
+                    self.request_close_inventory_popout(cx);
+                } else {
+                    self.close_inventory_popout();
+                }
                 self.open_full_profile(user, window, cx)
+            }
+            (Act::ViewGameProfile, Target::InventoryAuthor { .. }) => {
+                // `J(t), k?.()`: the game profile opens and the activity popout lets go.
+                if let Some(app) = self.inventory_menu_game_profile() {
+                    self.open_inventory_game_profile(app, cx);
+                }
+            }
+            (Act::CopyApplicationId, Target::InventoryAuthor { .. }) => {
+                if let Some(app) = self.inventory_menu_application() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(app));
+                }
             }
             (Act::Profile | Act::Message, Target::Dm(channel)) => {
                 let user = self
@@ -8804,12 +8873,15 @@ impl Root {
                 }
             }
             (Act::Message, Target::User { user, .. }) => self.open_dm_with(user, cx),
+            // Module 803664: `addRelationship` with the menu's location, an accept included (no stranger check).
             (Act::AddFriend, Target::User { user, .. } | Target::OverlayUser { user, .. }) => {
-                self.set_relationship(user, Some(4), cx)
+                self.put_relationship(user, super::relationship_write::location::CONTEXT_MENU);
+                cx.notify();
             }
             (Act::AddFriend, Target::Dm(channel) | Target::OverlayDm(channel)) => {
                 if let Some(user) = self.dm_user(channel) {
-                    self.set_relationship(user, Some(4), cx);
+                    self.put_relationship(user, super::relationship_write::location::CONTEXT_MENU);
+                    cx.notify();
                 }
             }
             (Act::RemoveFriend, Target::User { user, .. } | Target::OverlayUser { user, .. }) => {
@@ -9507,6 +9579,25 @@ impl Root {
                     _ => INHERIT,
                 };
                 let mut rows = Vec::new();
+                if let Target::Channel(id)
+                | Target::ModReportChannel(id)
+                | Target::OverlayModReportChannel(id)
+                | Target::OverlayVoiceChannel(id)
+                | Target::OverlayChannel(id) = target
+                    && let Some((guild, parent)) = self.forum_like_channel_info(id)
+                {
+                    let enabled = self
+                        .stores
+                        .new_forum_threads_created(guild, id, parent);
+                    rows.push(SubRow {
+                        label: dc_intl::t("Rkgjph").to_owned(),
+                        on: enabled,
+                        checkbox: true,
+                        divider_after: true,
+                        ..SubRow::default()
+                    });
+                }
+                let radio_start = rows.len();
                 if channel {
                     // What "Use Category Default" would give: the category's level, else the server's.
                     let inherited = match target {
@@ -9528,7 +9619,7 @@ impl Root {
                         .iter()
                         .map(|(value, label)| plain(dc_intl::tr(label), current == *value)),
                 );
-                for row in &mut rows {
+                for row in &mut rows[radio_start..] {
                     row.radio = true;
                 }
                 rows
@@ -9586,6 +9677,18 @@ impl Root {
             },
             _ => Vec::new(),
         }
+    }
+
+    /// `(guild_id, parent_id)` when `channel` is a forum or media channel (`isForumLikeChannel`, module 288104).
+    fn forum_like_channel_info(&self, channel: Id) -> Option<(Id, Option<Id>)> {
+        let guild = self.guild_of_channel(channel)?;
+        let found = self
+            .stores
+            .guild(guild)?
+            .channels
+            .iter()
+            .find(|known| known.id == channel)?;
+        found.kind.is_forum_like().then_some((guild, found.parent_id))
     }
 
     /// The level a channel gets from "Use Category Default": its category's own, else the server's.
@@ -10024,10 +10127,27 @@ impl Root {
                             | Target::OverlayVoiceChannel(_)
                             | Target::OverlayChannel(_)
                     );
-                    let value = if channel && index == 0 {
+                    let forum_info = channel
+                        .then(|| self.forum_like_channel_info(id))
+                        .flatten();
+                    if let Some((guild, parent)) = forum_info
+                        && index == 0
+                    {
+                        let enabled = self
+                            .stores
+                            .new_forum_threads_created(guild, id, parent);
+                        let flags = dc_state::guild_settings::GuildSettingsStore::set_new_forum_threads_flags(
+                            self.stores.guild_settings.channel(guild, id).flags,
+                            !enabled,
+                        );
+                        self.patch_channel_override(guild, id, json!({"flags": flags}));
+                        return;
+                    }
+                    let level_index = index - usize::from(forum_info.is_some());
+                    let value = if channel && level_index == 0 {
                         INHERIT
                     } else {
-                        LEVELS[index - usize::from(channel)].0
+                        LEVELS[level_index - usize::from(channel)].0
                     };
                     if let Some(guild) = self.guild_of_channel(id) {
                         self.patch_channel_override(
@@ -10134,7 +10254,12 @@ impl Root {
                     .flex_col()
                     .children(rows.into_iter().map(|row| div().flex_none().child(row))),
             )
-            .child(super::menu::menu_scrollbar(self.menu_scroll.clone()));
+            .child(super::menu::menu_scrollbar(self.menu_scroll.clone()))
+            // The activity popout's "..." menu is a portal of the popout: the pointer over it stays on the card. Last,
+            // so no part of the menu hides it from the pointer.
+            .when(matches!(target, Target::InventoryAuthor { .. }), |d| {
+                d.child(self.inventory_child_probe(cx))
+            });
         let menu_body = if let Some(owner) = open.hover_owner.clone() {
             self.hover_popout_region(owner, super::hover_popout::Region::Submenu, menu_card, cx)
                 .into_any_element()
@@ -10143,13 +10268,12 @@ impl Root {
         };
         let menu = deferred(
             anchored()
-                .anchor(
-                    if matches!(target, Target::InventoryFeed | Target::AppDirectory(_)) {
-                        gpui::Anchor::TopRight
-                    } else {
-                        gpui::Anchor::TopLeft
-                    },
-                )
+                .anchor(match target {
+                    Target::InventoryFeed | Target::AppDirectory(_) => gpui::Anchor::TopRight,
+                    // `position: "top", align: "center"`: the menu's bottom centre sits on the point.
+                    Target::SettingsFooterMore => gpui::Anchor::BottomCenter,
+                    _ => gpui::Anchor::TopLeft,
+                })
                 .position(open.at)
                 // member-menu/user-guild, self-guild: a menu that would pass the right edge opens to the left of the
                 // pointer (right edge at the pointer); vertically it keeps 8px from the window.
@@ -10179,7 +10303,7 @@ impl Root {
             let rows: Vec<(AnyElement, f32)> = labels
                 .into_iter()
                 .enumerate()
-                .map(|(index, sub)| {
+                .flat_map(|(index, sub)| {
                     let SubRow {
                         label,
                         on,
@@ -10190,10 +10314,22 @@ impl Root {
                         radio,
                         caret,
                         checkbox,
+                        divider_after,
                         emoji_id,
                         emoji_name,
                         ..
                     } = sub;
+                    let separator = || {
+                        (
+                            div()
+                                .my(px(8.))
+                                .h(px(1.))
+                                .flex_none()
+                                .bg(color("--border-subtle"))
+                                .into_any_element(),
+                            17.,
+                        )
+                    };
                     // A role's row, or a forum tag's (Edit Tags): the check box at the end.
                     let role = dot.is_some() || checkbox;
                     if radio || caret {
@@ -10294,7 +10430,11 @@ impl Root {
                                 this.close_context_menu(cx);
                             }));
                         }
-                        return (item.into_any_element(), height);
+                        let mut out = vec![(item.into_any_element(), height)];
+                        if divider_after {
+                            out.push(separator());
+                        }
+                        return out;
                     }
                     let height = if role { 36. } else { 34. };
                     let leading = match dot {
@@ -10413,7 +10553,11 @@ impl Root {
                             this.close_context_menu(cx);
                         }));
                     }
-                    (item.into_any_element(), height)
+                    let mut out = vec![(item.into_any_element(), height)];
+                    if divider_after {
+                        out.push(separator());
+                    }
+                    out
                 })
                 .collect();
             // 14px medium labels with 16px of padding either side and the 1px border (invite-sub: 212 for 179 of text).

@@ -45,16 +45,23 @@ impl Render for Popout {
         let area = window.viewport_size();
         let (width, height) = (f32::from(area.width), f32::from(area.height));
         let id = window.window_handle().window_id();
+        // The reads of this window's animations belong to its own view: an entrance (a menu's fade) counts as shown
+        // when this window drew it last time, however often the main window was drawn in between. Counted against
+        // the main window's draws instead, an open menu here was taken for a new one and faded in again (it blinked).
+        let view = cx.entity_id();
         let (body, modal, tips) = self
             .root
             .upgrade()
             .map(|root| {
                 super::image_cache::start(cx);
                 root.update(cx, |root, cx| {
+                    super::motion::begin_view(view);
                     let body = root.call_popout_body(width, height, cx);
                     let modal = root.popout_voice_alert_modal(cx);
                     root.flush_image_demands(cx);
-                    (body, modal, root.tip_layer_in(Some(id)))
+                    let tips = root.tip_layer_in(Some(id));
+                    super::motion::leave_view();
+                    (body, modal, tips)
                 })
             })
             .unwrap_or_default();
@@ -103,6 +110,9 @@ impl Render for Popout {
             .children(body)
             .children(modal)
             .children(tips)
+            // Its own driver, as every view that reads its animations under `begin_view`: one moving here (a menu
+            // fading in) asks for this window's next frame, which the main window's draws no longer bring.
+            .child(super::motion::region_driver())
     }
 }
 
