@@ -3129,36 +3129,68 @@ impl Root {
                 ) {
                     return full;
                 }
-                // Module 83982 asks for the avatar in the call's server (`guildId: channel.guild_id`), still or moving.
-                let (key, url) = self.guild_avatar_source_in(&person.user, guild);
-                let picture = self.images.get(&key).cloned();
-                if picture.is_none() {
-                    self.images.want(key, url);
-                }
+                // Module 83982: the avatar (in the call's server, `guildId: channel.guild_id`) and its decoration,
+                // SIZE_40 in a tile narrower than 124px; both play while the person speaks
+                // (`avatar_play::user_tile_plays`, `user_tile_decoration_on_hover`). The popped-out window's focus does
+                // not change either result.
+                let focused = super::motion::window_active();
+                let size = super::avatar_play::user_tile_avatar_size(layout.tile_width);
                 let plays = super::avatar_play::user_tile_plays(
                     person.speaking,
-                    super::motion::window_active(),
-                    // The popped-out window's focus does not change the result (`user_tile_plays`).
+                    focused,
                     false,
                     super::motion::reduced(),
                     self.pref_on("animate_gifs", true),
                 );
-                let live = self.speaking_avatar(&person.user, guild, 80., plays, cx);
-                let inner = match (live, picture) {
-                    (Some(live), _) => live,
-                    (None, Some(picture)) => {
-                        img(picture).size(px(80.)).rounded_full().into_any_element()
-                    }
-                    (None, None) => div()
-                        .size(px(80.))
-                        .rounded_full()
-                        .bg(color("--background-mod-strong"))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon("sb_discord", 40., "--text-muted"))
-                        .into_any_element(),
-                };
+                let side = super::cdn::side_for(size, self.ui_scale.get());
+                let (still_key, _) = self.guild_avatar_source_at(&person.user, guild, side);
+                let (row_key, _) = self.guild_avatar_source_in(&person.user, guild);
+                let loading =
+                    self.images.get(&still_key).is_none() && self.images.get(&row_key).is_none();
+                let avatar = self.call_tile_avatar(
+                    &person.user,
+                    super::member_avatars::AvatarOptions {
+                        guild,
+                        status: super::member_avatars::HIDDEN_STATUS,
+                        size: if size < 80. {
+                            super::member_avatars::Size::Chat
+                        } else {
+                            super::member_avatars::Size::Profile
+                        },
+                        probe: false,
+                        hovered: false,
+                        only_animate_decoration_on_hover:
+                            super::avatar_play::user_tile_decoration_on_hover(
+                                person.speaking,
+                                focused,
+                                false,
+                            ),
+                        typing: false,
+                        avatar_override: None,
+                        decoration_override: None,
+                        speaking_ring: None,
+                        tile_scope: "call-tile",
+                    },
+                    plays,
+                    cx,
+                );
+                let inner = div()
+                    .relative()
+                    .size(px(size))
+                    .when(loading, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_full()
+                                .bg(color("--background-mod-strong"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("sb_discord", size / 2., "--text-muted")),
+                        )
+                    })
+                    .child(avatar);
                 div()
                     .absolute()
                     .inset_0()

@@ -1361,11 +1361,37 @@ impl Root {
         hover_group: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        self.decorated_avatar_gated(user, opts, hover_group, None, cx)
+    }
+
+    /// The avatar and decoration of a call tile (module 83982): the moving avatar plays while `plays` holds
+    /// (`avatar_play::user_tile_plays`) instead of under the pointer; the decoration follows `opts` as everywhere.
+    pub(super) fn call_tile_avatar(
+        &self,
+        user: &User,
+        opts: AvatarOptions<'_>,
+        plays: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        self.decorated_avatar_gated(user, opts, None, Some(plays), cx)
+    }
+
+    /// `plays`: `None` plays the moving avatar under the pointer (`opts.hovered`), `Some` while it holds.
+    fn decorated_avatar_gated(
+        &self,
+        user: &User,
+        opts: AvatarOptions<'_>,
+        hover_group: Option<&'static str>,
+        plays: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let geometry = opts.size.geometry();
         let guild = opts.guild;
         let hovered = opts.hovered;
         let live = if opts.avatar_override.is_some() {
             None
+        } else if let Some(plays) = plays {
+            self.speaking_live_image(user, guild, geometry.base, plays, cx)
         } else if guild == self.guild {
             self.live_image(user, geometry.base, hovered, cx)
         } else {

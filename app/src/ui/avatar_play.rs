@@ -41,6 +41,22 @@ pub(super) fn user_tile_plays(
     )
 }
 
+/// Module 83982, the `onlyAnimateOnHoverOrFocus` it gives its decoration (module 215689): the same `!et` as the avatar
+/// (`user_tile_plays`). With the hover handlers unused, module 338932 then plays the decoration while the person
+/// speaks, the main window has focus and reduced motion is off; the GIF setting does not enter.
+pub(super) fn user_tile_decoration_on_hover(
+    speaking: bool,
+    focused: bool,
+    popout_focused: bool,
+) -> bool {
+    !(speaking && (popout_focused || focused))
+}
+
+/// Module 83982: `en = width < 124 ? SIZE_40 : SIZE_80`, the avatar of a tile `width` points wide.
+pub(super) fn user_tile_avatar_size(width: f32) -> f32 {
+    if width < 124. { 40. } else { 80. }
+}
+
 /// Module 493387 (`VoiceCallParticipants`, the avatars of a DM call): `getAvatarURL(guildId, size, speaking &&
 /// isFocused())`. Neither reduced motion nor the GIF setting enters, and `CallAvatar` (module 85448) draws the file as
 /// given.
@@ -195,8 +211,7 @@ impl super::Root {
     }
 
     /// The playing avatar of someone in a call, drawn `size` points wide in `guild`'s look (their server avatar
-    /// first), while `plays` holds (`user_tile_plays`, `call_participant_plays`); `None` while it is still. With the gate
-    /// shut nothing is asked for or decoded.
+    /// first), while `plays` holds (`call_participant_plays`); `None` while it is still.
     pub(super) fn speaking_avatar(
         &self,
         user: &User,
@@ -205,6 +220,21 @@ impl super::Root {
         plays: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let (key, image) = self.speaking_live_image(user, guild, size, plays, cx)?;
+        self.live_avatar_drawn(&key, image, size, cx)
+    }
+
+    /// The animated file of `user`'s avatar drawn `size` points wide in `guild`, once it has arrived, while `plays`
+    /// holds. With the gate shut nothing is asked for or decoded; while it is open and the file is missing, it is
+    /// asked for on the next frame.
+    pub(super) fn speaking_live_image(
+        &self,
+        user: &User,
+        guild: Option<dc_state::Id>,
+        size: f32,
+        plays: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, std::sync::Arc<gpui::Image>)> {
         // Not in the pinned client: AlwaysAnimate's `icons` (`plugin_hooks/always_animate.rs`).
         let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons)
             && super::motion::effective_focus(
@@ -221,7 +251,7 @@ impl super::Root {
             self.want_image(key, url, cx);
             return None;
         };
-        self.live_avatar_drawn(&key, image, size, cx)
+        Some((key, image))
     }
 
     /// The moving file `key` as a round avatar `size` points wide, once its first frame is decoded.
@@ -503,6 +533,34 @@ mod tests {
                 "{speaking} {focused} {popout} {reduced} {auto}"
             );
         }
+    }
+
+    #[test]
+    fn the_call_tile_decoration_plays_while_speaking_in_focus() {
+        use super::super::member_avatars::should_animate_decoration;
+        // (speaking, focused, reduced) -> plays; the tile is never hovered and AlwaysAnimate is off.
+        let table = [
+            (true, true, false, true),
+            (true, true, true, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, true, true, false),
+        ];
+        for (speaking, focused, reduced, plays) in table {
+            let on_hover = user_tile_decoration_on_hover(speaking, focused, false);
+            assert_eq!(
+                should_animate_decoration(focused, true, false, reduced, on_hover, false),
+                plays,
+                "{speaking} {focused} {reduced}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_call_tiles_draw_the_40px_avatar() {
+        assert_eq!(user_tile_avatar_size(123.9), 40.);
+        assert_eq!(user_tile_avatar_size(124.), 80.);
+        assert_eq!(user_tile_avatar_size(300.), 80.);
     }
 
     #[test]
