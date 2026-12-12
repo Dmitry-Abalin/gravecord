@@ -1,29 +1,63 @@
 //! A stand-in for the gateway's member list replies, for replay tests and the capture harness. It answers op 37
-//! sends of one guild the way the replies come in: per channel, a range that joins the channel's subscription is sent
-//! with SYNC, and a range that leaves it (or the whole channel) is dropped with INVALIDATE on the member list that
-//! channel reads, whatever other channel still reads that list. An unchanged subscription is not answered. The list
-//! is one "online" group of `members` members.
+//! sends of one guild with `GUILD_MEMBER_LIST_UPDATE`s: a range that joins a subscription is sent with SYNC, a range
+//! that leaves it is dropped with INVALIDATE, and an unchanged subscription is not answered. The list is one "online"
+//! group of `members` members.
+//!
+//! How the gateway reads a `channels` map and which ranges it counts as joined or left is not recorded, so the
+//! stand-in answers in each of the plausible ways ([`Channels`], [`Ops`]); a client that keeps every row in view
+//! under all of them does not depend on the answer.
 
 use crate::Id;
 use crate::guild_subscriptions::Range;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// The first user id of the simulated members, far from real snowflakes of the same size.
 const FIRST_USER: u64 = 9_000_000_000;
 
+/// What a sent `channels` map does to the channels subscribed before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channels {
+    /// The map is the whole subscription: a channel left out of it is unsubscribed.
+    Replace,
+    /// The map changes only the channels it names: a channel left out keeps its ranges, and `{}` changes nothing.
+    Merge,
+    /// A map that names a channel is the whole subscription, and `{}` changes nothing.
+    ReplaceUnlessEmpty,
+}
+
+/// Which ranges count as joined or left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ops {
+    /// Each channel on its own: a range a channel drops is invalidated on its list even while another channel that
+    /// reads the same list still has it, and a range a channel adds is sent even when another one has it.
+    PerChannel,
+    /// Each list on its own: a range is sent when the first channel reading the list takes it, and invalidated
+    /// when the last one drops it.
+    PerList,
+}
+
 pub struct MemberListSim {
     guild: Id,
     members: u64,
-    /// Each subscribed channel's ranges, as last sent.
+    channels_model: Channels,
+    ops_model: Ops,
+    /// Each subscribed channel's ranges, as the gateway holds them.
     channels: HashMap<Id, Vec<Range>>,
 }
 
 impl MemberListSim {
+    /// Answers per channel, with each sent map the whole subscription.
     pub fn new(guild: Id, members: u64) -> Self {
+        Self::with_model(guild, members, Channels::Replace, Ops::PerChannel)
+    }
+
+    pub fn with_model(guild: Id, members: u64, channels: Channels, ops: Ops) -> Self {
         Self {
             guild,
             members,
+            channels_model: channels,
+            ops_model: ops,
             channels: HashMap::new(),
         }
     }
@@ -74,41 +108,80 @@ impl MemberListSim {
         else {
             return Vec::new();
         };
-        let next: HashMap<Id, Vec<Range>> = channels
-            .iter()
-            .filter_map(|(channel, ranges)| {
-                Some((
-                    channel.parse().ok()?,
-                    serde_json::from_value(ranges.clone()).ok()?,
-                ))
-            })
-            .collect();
+        let sent = channels.iter().filter_map(|(channel, ranges)| {
+            Some((
+                channel.parse::<Id>().ok()?,
+                serde_json::from_value::<Vec<Range>>(ranges.clone()).ok()?,
+            ))
+        });
+        let next: HashMap<Id, Vec<Range>> = match self.channels_model {
+            Channels::Replace => sent.collect(),
+            Channels::ReplaceUnlessEmpty if channels.is_empty() => self.channels.clone(),
+            Channels::ReplaceUnlessEmpty => sent.collect(),
+            Channels::Merge => {
+                let mut next = self.channels.clone();
+                next.extend(sent);
+                next
+            }
+        };
         let mut lists: Vec<(String, Vec<Value>)> = Vec::new();
         let mut push = |list: String, op: Value| match lists.iter_mut().find(|(id, _)| *id == list)
         {
             Some((_, ops)) => ops.push(op),
             None => lists.push((list, vec![op])),
         };
-        let mut gone: Vec<(&Id, &Vec<Range>)> = self.channels.iter().collect();
-        gone.sort_unstable();
-        for (channel, ranges) in gone {
-            let kept = next.get(channel);
-            for range in ranges {
-                if !kept.is_some_and(|kept| kept.contains(range)) {
-                    push(
-                        list_of(*channel),
-                        json!({"op": "INVALIDATE", "range": range}),
-                    );
+        match self.ops_model {
+            Ops::PerChannel => {
+                let mut gone: Vec<(&Id, &Vec<Range>)> = self.channels.iter().collect();
+                gone.sort_unstable();
+                for (channel, ranges) in gone {
+                    let kept = next.get(channel);
+                    for range in ranges {
+                        if !kept.is_some_and(|kept| kept.contains(range)) {
+                            push(
+                                list_of(*channel),
+                                json!({"op": "INVALIDATE", "range": range}),
+                            );
+                        }
+                    }
+                }
+                let mut joined: Vec<(&Id, &Vec<Range>)> = next.iter().collect();
+                joined.sort_unstable();
+                for (channel, ranges) in joined {
+                    let had = self.channels.get(channel);
+                    for range in ranges {
+                        if !had.is_some_and(|had| had.contains(range)) {
+                            push(list_of(*channel), self.sync(*range));
+                        }
+                    }
                 }
             }
-        }
-        let mut joined: Vec<(&Id, &Vec<Range>)> = next.iter().collect();
-        joined.sort_unstable();
-        for (channel, ranges) in joined {
-            let had = self.channels.get(channel);
-            for range in ranges {
-                if !had.is_some_and(|had| had.contains(range)) {
-                    push(list_of(*channel), self.sync(*range));
+            Ops::PerList => {
+                let union = |channels: &HashMap<Id, Vec<Range>>| {
+                    let mut lists: HashMap<String, BTreeSet<Range>> = HashMap::new();
+                    for (channel, ranges) in channels {
+                        lists
+                            .entry(list_of(*channel))
+                            .or_default()
+                            .extend(ranges.iter().copied());
+                    }
+                    lists
+                };
+                let before = union(&self.channels);
+                let after = union(&next);
+                let mut names: Vec<&String> = before.keys().chain(after.keys()).collect();
+                names.sort_unstable();
+                names.dedup();
+                let none = BTreeSet::new();
+                for list in names {
+                    let had = before.get(list).unwrap_or(&none);
+                    let has = after.get(list).unwrap_or(&none);
+                    for range in had.difference(has) {
+                        push(list.clone(), json!({"op": "INVALIDATE", "range": range}));
+                    }
+                    for range in has.difference(had) {
+                        push(list.clone(), self.sync(*range));
+                    }
                 }
             }
         }

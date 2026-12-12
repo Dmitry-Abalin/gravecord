@@ -506,6 +506,45 @@ impl MemberLists {
         self.lists.values().map(HashMap::len).sum()
     }
 
+    /// The memory trim: drops each list that is not the one `keep` names for its guild and holds no row, and
+    /// forgets which list a guild not in `keep` shows. Returns how many lists were removed.
+    ///
+    /// A list with rows stays: the gateway takes rows back with INVALIDATE when the channels that read the list are
+    /// unsubscribed, and rows dropped here would not come back when one of those channels is subscribed again with
+    /// the ranges the gateway already counts as sent (only the next update's groups would, as headers over blanks).
+    pub fn retain_kept_or_sent(&mut self, keep: &HashMap<Id, String>) -> usize {
+        let mut dropped = 0usize;
+        self.lists.retain(|guild, guild_lists| {
+            let kept = keep.get(guild);
+            let before = guild_lists.len();
+            guild_lists
+                .retain(|list_id, list| kept == Some(list_id) || list.rows.populated_len() > 0);
+            dropped += before - guild_lists.len();
+            if guild_lists.capacity() > guild_lists.len().saturating_mul(4)
+                && guild_lists.capacity() > 16
+            {
+                guild_lists.shrink_to_fit();
+            }
+            !guild_lists.is_empty()
+        });
+        self.shown.retain(|guild, _| keep.contains_key(guild));
+        if self.lists.capacity() > self.lists.len().saturating_mul(4) && self.lists.capacity() > 16
+        {
+            self.lists.shrink_to_fit();
+        }
+        dropped
+    }
+
+    /// The start cache's list of `guild` is replaced by the live one: the cached list `list` goes, the others stay.
+    pub fn remove_list(&mut self, guild: Id, list: &str) {
+        if let Some(guild_lists) = self.lists.get_mut(&guild) {
+            guild_lists.remove(list);
+            if guild_lists.is_empty() {
+                self.lists.remove(&guild);
+            }
+        }
+    }
+
     /// Drops every cached member list except the single active list named in `keep` for each retained guild,
     /// returning how many lists were removed.
     pub fn retain_active(&mut self, keep: &HashMap<Id, String>) -> usize {

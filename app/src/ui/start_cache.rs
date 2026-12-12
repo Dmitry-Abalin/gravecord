@@ -1498,18 +1498,28 @@ impl Root {
         Some((guild, update, pictures))
     }
 
-    /// A live `GUILD_MEMBER_LIST_UPDATE` is about to be applied. The first SYNC of the server whose list came from the
-    /// start cache replaces that list whole (a SYNC only writes its own range, and the cached rows past it would stay).
+    /// A live `GUILD_MEMBER_LIST_UPDATE` is about to be applied. The first SYNC of the list that came from the start
+    /// cache replaces that list whole (a SYNC only writes its own range, and the cached rows past it would stay). The
+    /// server's other lists stay: a SYNC of another list does not send the cached one again.
     pub(super) fn member_list_arriving(&mut self, data: &Value) {
-        let Some((guild, _)) = &self.start_member_list else {
+        let Some((guild, cached)) = &self.start_member_list else {
             return;
         };
-        let same = data["guild_id"].as_str() == Some(guild.to_string().as_str());
+        let cached_list = cached["id"]
+            .as_str()
+            .unwrap_or(dc_state::member_list::EVERYONE);
+        let same = data["guild_id"].as_str() == Some(guild.to_string().as_str())
+            && data["id"]
+                .as_str()
+                .unwrap_or(dc_state::member_list::EVERYONE)
+                == cached_list;
         let syncs = data["ops"]
             .as_array()
             .is_some_and(|ops| ops.iter().any(|op| op["op"] == "SYNC"));
         if same && syncs {
-            self.stores.member_lists.remove(guild);
+            let guild = *guild;
+            let cached_list = cached_list.to_owned();
+            self.stores.member_lists.remove_list(guild, &cached_list);
             self.start_member_list = None;
         }
     }
