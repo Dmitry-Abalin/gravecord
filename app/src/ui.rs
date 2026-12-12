@@ -1803,6 +1803,7 @@ pub struct Root {
     media_width_override: Cell<Option<f32>>,
     /// Non-zero block offset while rendering scoped message surfaces (pinned messages, search results).
     block_offset_override: Cell<u32>,
+    inbox_message_channel: Cell<Option<Id>>,
     /// Active search terms highlighted inside interactive message spans while rendering search results.
     search_highlight_words: RefCell<Vec<String>>,
     /// The open profile popout.
@@ -2551,6 +2552,7 @@ impl Root {
             content_width: 793.,
             media_width_override: Cell::new(None),
             block_offset_override: Cell::new(0),
+            inbox_message_channel: Cell::new(None),
             search_highlight_words: RefCell::new(Vec::new()),
             profile: None,
             call: None,
@@ -4954,6 +4956,9 @@ impl Root {
                     });
                     for message in &list {
                         self.stores.merge_message_users(message);
+                        if let Some(message) = Message::from_value(message) {
+                            self.request_message_images(&message);
+                        }
                     }
                     let authors: Vec<User> = list
                         .iter()
@@ -13237,6 +13242,13 @@ impl Root {
         )
     }
 
+    fn mention_guild(&self) -> Option<&Guild> {
+        match self.inbox_message_channel.get() {
+            Some(channel) => self.stores.guild_of_channel(channel),
+            None => self.current_guild(),
+        }
+    }
+
     /// What a mention or stamp shows, resolved against the stores.
     fn span_label(&self, span: &Span) -> String {
         match &span.kind {
@@ -13265,7 +13277,7 @@ impl Root {
                 label
             }
             Kind::Role(id) => {
-                let role = self.current_guild().and_then(|guild| guild.roles.get(id));
+                let role = self.mention_guild().and_then(|guild| guild.roles.get(id));
                 // `YV4F/n`: a role the client does not know is plain "@unknown-role" (`roleMention.parse` of the rules).
                 format!(
                     "@{}",
@@ -13307,7 +13319,7 @@ impl Root {
         let style = span.style;
         let deleted_role = matches!(
             span.kind,
-            Kind::Role(id) if self.current_guild().is_none_or(|guild| !guild.roles.contains_key(&id))
+            Kind::Role(id) if self.mention_guild().is_none_or(|guild| !guild.roles.contains_key(&id))
         );
         // Module 605275's channel rule: a pill, or plain `#name` text for a category (`isMentionable`).
         let channel_look = match span.kind {
