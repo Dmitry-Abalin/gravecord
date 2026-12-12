@@ -249,7 +249,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Safety Setup"),
+                    .child(dc_intl::tr("Safety Setup")),
             )
             .children(guild_id.and_then(|gid| {
                 self.guild_raid_alert_banner(gid, "safety-setup", cx)

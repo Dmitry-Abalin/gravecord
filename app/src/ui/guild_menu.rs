@@ -436,7 +436,7 @@ impl Root {
                 } else if entry == Entry::SecurityActions {
                     (*name, dc_intl::t("EPlEdu"))
                 } else {
-                    (*name, *label)
+                    (*name, dc_intl::tr(label))
                 };
                 let danger = matches!(
                     entry,

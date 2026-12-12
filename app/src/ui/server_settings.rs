@@ -1231,7 +1231,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("Server Profile"),
+                    .child(dc_intl::tr("Server Profile")),
             )
             .child(
                 div()

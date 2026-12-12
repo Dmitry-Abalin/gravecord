@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
-index 75da2eb..9d5ad66 100644
+index 75da2eb6e5..9d5ad6663a 100644
 --- a/crates/gpui/src/app.rs
 +++ b/crates/gpui/src/app.rs
 @@ -983,6 +983,8 @@ pub struct App {
@@ -312,7 +312,7 @@ index 75da2eb..9d5ad66 100644
 +    true
 +}
 diff --git a/crates/gpui/src/app/context.rs b/crates/gpui/src/app/context.rs
-index aba7361..72b9628 100644
+index aba73617e3..72b9628327 100644
 --- a/crates/gpui/src/app/context.rs
 +++ b/crates/gpui/src/app/context.rs
 @@ -213,6 +213,7 @@ impl<'a, T: 'static> Context<'a, T> {
@@ -332,7 +332,7 @@ index aba7361..72b9628 100644
          &self,
          window: &mut Window,
 diff --git a/crates/gpui/src/arena.rs b/crates/gpui/src/arena.rs
-index ea5968f..a34d5f9 100644
+index ea5968f84e..a34d5f9be2 100644
 --- a/crates/gpui/src/arena.rs
 +++ b/crates/gpui/src/arena.rs
 @@ -28,7 +28,7 @@ struct Chunk {
@@ -595,7 +595,7 @@ index ea5968f..a34d5f9 100644
 +    }
  }
 diff --git a/crates/gpui/src/asset_cache.rs b/crates/gpui/src/asset_cache.rs
-index 4c7bee1..aa3d3ef 100644
+index 4c7bee1207..aa3d3ef34e 100644
 --- a/crates/gpui/src/asset_cache.rs
 +++ b/crates/gpui/src/asset_cache.rs
 @@ -55,6 +55,18 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
@@ -618,7 +618,7 @@ index 4c7bee1..aa3d3ef 100644
          match &mut *self.state.borrow_mut() {
              CachedLoadState::Loading(views) => {
 diff --git a/crates/gpui/src/assets.rs b/crates/gpui/src/assets.rs
-index cb8b47e..004e22f 100644
+index cb8b47ed01..004e22f774 100644
 --- a/crates/gpui/src/assets.rs
 +++ b/crates/gpui/src/assets.rs
 @@ -37,6 +37,8 @@ pub struct ImageId(pub usize);
@@ -817,7 +817,7 @@ index cb8b47e..004e22f 100644
 +    }
  }
 diff --git a/crates/gpui/src/bounds_tree.rs b/crates/gpui/src/bounds_tree.rs
-index e95e324..cf613eb 100644
+index e95e32477b..cf613eb051 100644
 --- a/crates/gpui/src/bounds_tree.rs
 +++ b/crates/gpui/src/bounds_tree.rs
 @@ -113,6 +113,23 @@ where
@@ -883,7 +883,7 @@ index e95e324..cf613eb 100644
 +    }
  }
 diff --git a/crates/gpui/src/element.rs b/crates/gpui/src/element.rs
-index 8f980bd..f6040e9 100644
+index 8f980bd53a..f6040e9f83 100644
 --- a/crates/gpui/src/element.rs
 +++ b/crates/gpui/src/element.rs
 @@ -250,6 +250,11 @@ impl GlobalElementId {
@@ -931,7 +931,7 @@ index 8f980bd..f6040e9 100644
      where
          E: 'static + Element,
 diff --git a/crates/gpui/src/elements/anchored.rs b/crates/gpui/src/elements/anchored.rs
-index 12f3f08..90e35f9 100644
+index 12f3f086c1..90e35f9ab8 100644
 --- a/crates/gpui/src/elements/anchored.rs
 +++ b/crates/gpui/src/elements/anchored.rs
 @@ -96,6 +96,12 @@ impl Anchored {
@@ -986,7 +986,7 @@ index 12f3f08..90e35f9 100644
      SwitchAnchor,
  }
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index 9b34aa2..f7d28a0 100644
+index 9b34aa2346..f7d28a0df4 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
 @@ -89,6 +89,54 @@ impl<T: 'static> DragMoveEvent<T> {
@@ -1272,7 +1272,7 @@ index 9b34aa2..f7d28a0 100644
          }
  
 diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
-index a9878f4..c654e86 100644
+index a9878f4f70..c654e865ae 100644
 --- a/crates/gpui/src/elements/img.rs
 +++ b/crates/gpui/src/elements/img.rs
 @@ -13,6 +13,7 @@ use image::{ImageError, ImageFormat};
@@ -2143,7 +2143,7 @@ index a9878f4..c654e86 100644
 +    }
  }
 diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
-index 4268774..4ebb5ec 100644
+index 4268774881..4ebb5ece22 100644
 --- a/crates/gpui/src/elements/list.rs
 +++ b/crates/gpui/src/elements/list.rs
 @@ -10,8 +10,8 @@
@@ -2475,7 +2475,7 @@ index 4268774..4ebb5ec 100644
 +    }
  }
 diff --git a/crates/gpui/src/elements/svg.rs b/crates/gpui/src/elements/svg.rs
-index 176072f..caf1731 100644
+index 176072f1c8..caf1731f79 100644
 --- a/crates/gpui/src/elements/svg.rs
 +++ b/crates/gpui/src/elements/svg.rs
 @@ -138,6 +138,9 @@ impl Element for Svg {
@@ -2518,7 +2518,7 @@ index 176072f..caf1731 100644
                          .paint_svg(bounds, path.clone(), None, transformation, color, cx)
                          .log_err();
 diff --git a/crates/gpui/src/gpui.rs b/crates/gpui/src/gpui.rs
-index 5b31a35..3526102 100644
+index 5b31a3557f..3526102588 100644
 --- a/crates/gpui/src/gpui.rs
 +++ b/crates/gpui/src/gpui.rs
 @@ -43,6 +43,7 @@ mod inspector;
@@ -2538,7 +2538,7 @@ index 5b31a35..3526102 100644
  pub use element::*;
  pub use elements::*;
 diff --git a/crates/gpui/src/key_dispatch.rs b/crates/gpui/src/key_dispatch.rs
-index e4bce61..9c87d6d 100644
+index e4bce61727..9c87d6d518 100644
 --- a/crates/gpui/src/key_dispatch.rs
 +++ b/crates/gpui/src/key_dispatch.rs
 @@ -159,6 +159,26 @@ impl DispatchTree {
@@ -2602,7 +2602,7 @@ index e4bce61..9c87d6d 100644
  }
 diff --git a/crates/gpui/src/nv12.rs b/crates/gpui/src/nv12.rs
 new file mode 100644
-index 0000000..788c6db
+index 0000000000..788c6db32b
 --- /dev/null
 +++ b/crates/gpui/src/nv12.rs
 @@ -0,0 +1,160 @@
@@ -2767,7 +2767,7 @@ index 0000000..788c6db
 +    }
 +}
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index b84bcc5..6b84530 100644
+index b84bcc5c09..6b84530144 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -1290,6 +1290,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
@@ -3259,7 +3259,7 @@ index b84bcc5..6b84530 100644
  
  #[cfg(test)]
 diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
-index a4116aa..bc4e065 100644
+index a4116aa525..bc4e065c26 100644
 --- a/crates/gpui/src/scene.rs
 +++ b/crates/gpui/src/scene.rs
 @@ -43,6 +43,7 @@ pub struct Scene {
@@ -3736,7 +3736,7 @@ index a4116aa..bc4e065 100644
 +    }
 +}
 diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
-index 323c79e..874abf6 100644
+index 323c79e004..874abf68ff 100644
 --- a/crates/gpui/src/style.rs
 +++ b/crates/gpui/src/style.rs
 @@ -291,6 +291,9 @@ pub struct Style {
@@ -3772,7 +3772,7 @@ index 323c79e..874abf6 100644
              mouse_cursor: None,
              opacity: None,
 diff --git a/crates/gpui/src/styled.rs b/crates/gpui/src/styled.rs
-index aa77a20..e19089e 100644
+index aa77a20a44..e19089e051 100644
 --- a/crates/gpui/src/styled.rs
 +++ b/crates/gpui/src/styled.rs
 @@ -888,6 +888,12 @@ pub trait Styled: Sized {
@@ -3789,7 +3789,7 @@ index aa77a20..e19089e 100644
      #[cfg(debug_assertions)]
      fn debug(mut self) -> Self {
 diff --git a/crates/gpui/src/taffy.rs b/crates/gpui/src/taffy.rs
-index 7c12b5c..52c5152 100644
+index 7c12b5cb8c..52c51528da 100644
 --- a/crates/gpui/src/taffy.rs
 +++ b/crates/gpui/src/taffy.rs
 @@ -30,10 +30,17 @@ struct NodeContext {
@@ -3956,7 +3956,7 @@ index 7c12b5c..52c5152 100644
 +    }
 +}
 diff --git a/crates/gpui/src/text_system.rs b/crates/gpui/src/text_system.rs
-index 1eea420..3e4345c 100644
+index 1eea420b3d..3e4345cddf 100644
 --- a/crates/gpui/src/text_system.rs
 +++ b/crates/gpui/src/text_system.rs
 @@ -300,10 +300,25 @@ impl TextSystem {
@@ -4015,7 +4015,7 @@ index 1eea420..3e4345c 100644
      /// Subsets of the line can be styled independently with the `runs` parameter.
      /// Generally, you should prefer to use [`Self::shape_line`] instead, which
 diff --git a/crates/gpui/src/text_system/line.rs b/crates/gpui/src/text_system/line.rs
-index 5691782..1ba268f 100644
+index 5691782151..1ba268f0a7 100644
 --- a/crates/gpui/src/text_system/line.rs
 +++ b/crates/gpui/src/text_system/line.rs
 @@ -142,6 +142,7 @@ impl ShapedLine {
@@ -4117,7 +4117,7 @@ index 5691782..1ba268f 100644
                  ],
                  len: 10,
 diff --git a/crates/gpui/src/text_system/line_layout.rs b/crates/gpui/src/text_system/line_layout.rs
-index bfccb8b..c448e1d 100644
+index bfccb8b704..c448e1dc64 100644
 --- a/crates/gpui/src/text_system/line_layout.rs
 +++ b/crates/gpui/src/text_system/line_layout.rs
 @@ -39,6 +39,8 @@ pub struct ShapedRun {
@@ -4659,7 +4659,7 @@ index bfccb8b..c448e1d 100644
 +    }
  }
 diff --git a/crates/gpui/src/text_system/line_wrapper.rs b/crates/gpui/src/text_system/line_wrapper.rs
-index fea2c79..8b8f15c 100644
+index fea2c7921c..8b8f15c950 100644
 --- a/crates/gpui/src/text_system/line_wrapper.rs
 +++ b/crates/gpui/src/text_system/line_wrapper.rs
 @@ -165,7 +165,15 @@ impl LineWrapper {
@@ -4720,7 +4720,7 @@ index fea2c79..8b8f15c 100644
      fn test_wrap_line_break_opportunities() {
          let mut wrapper = build_wrapper();
 diff --git a/crates/gpui/src/view.rs b/crates/gpui/src/view.rs
-index 3741851..0f6d669 100644
+index 37418510d9..0f6d6698de 100644
 --- a/crates/gpui/src/view.rs
 +++ b/crates/gpui/src/view.rs
 @@ -334,6 +334,7 @@ struct ViewElementCacheKey {
@@ -4768,7 +4768,7 @@ index 3741851..0f6d669 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 4e2e1a7..b86601f 100644
+index 4e2e1a798c..b86601f07d 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
@@ -7121,7 +7121,7 @@ index 4e2e1a7..b86601f 100644
 +    }
  }
 diff --git a/crates/gpui_apple/src/metal_atlas.rs b/crates/gpui_apple/src/metal_atlas.rs
-index 8bb14d6..5e98288 100644
+index 8bb14d6079..5e98288f09 100644
 --- a/crates/gpui_apple/src/metal_atlas.rs
 +++ b/crates/gpui_apple/src/metal_atlas.rs
 @@ -557,6 +557,7 @@ mod tests {
@@ -7133,7 +7133,7 @@ index 8bb14d6..5e98288 100644
      }
  
 diff --git a/crates/gpui_apple/src/metal_renderer.rs b/crates/gpui_apple/src/metal_renderer.rs
-index 9b98a23..98c1440 100644
+index 9b98a23a41..98c1440ce0 100644
 --- a/crates/gpui_apple/src/metal_renderer.rs
 +++ b/crates/gpui_apple/src/metal_renderer.rs
 @@ -873,6 +873,7 @@ impl MetalRenderer {
@@ -7145,7 +7145,7 @@ index 9b98a23..98c1440 100644
                      self.draw_quads(range, instance_bindings, viewport_size, &command_encoder)
                  }
 diff --git a/crates/gpui_apple/src/text_system.rs b/crates/gpui_apple/src/text_system.rs
-index 74cd7cc..5b8e2a7 100644
+index 74cd7cc7ce..5b8e2a7603 100644
 --- a/crates/gpui_apple/src/text_system.rs
 +++ b/crates/gpui_apple/src/text_system.rs
 @@ -607,6 +607,7 @@ impl AppleTextSystemState {
@@ -7157,7 +7157,7 @@ index 74cd7cc..5b8e2a7 100644
                      &mut runs.last_mut().unwrap().glyphs
                  }
 diff --git a/crates/gpui_linux/src/linux/platform.rs b/crates/gpui_linux/src/linux/platform.rs
-index b24300b..a8ff6de 100644
+index b24300bbc2..a8ff6de4eb 100644
 --- a/crates/gpui_linux/src/linux/platform.rs
 +++ b/crates/gpui_linux/src/linux/platform.rs
 @@ -1386,6 +1386,17 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
@@ -7179,7 +7179,7 @@ index b24300b..a8ff6de 100644
  }
  
 diff --git a/crates/gpui_linux/src/linux/wayland.rs b/crates/gpui_linux/src/linux/wayland.rs
-index cbc962b..ba36bd6 100644
+index cbc962bcff..ba36bd6ff4 100644
 --- a/crates/gpui_linux/src/linux/wayland.rs
 +++ b/crates/gpui_linux/src/linux/wayland.rs
 @@ -38,5 +38,16 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
@@ -7200,7 +7200,7 @@ index cbc962b..ba36bd6 100644
      }
  }
 diff --git a/crates/gpui_linux/src/linux/wayland/window.rs b/crates/gpui_linux/src/linux/wayland/window.rs
-index 6647a8e..8c02d12 100644
+index 6647a8ef7f..8c02d12cda 100644
 --- a/crates/gpui_linux/src/linux/wayland/window.rs
 +++ b/crates/gpui_linux/src/linux/wayland/window.rs
 @@ -1886,6 +1886,16 @@ impl PlatformWindow for WaylandWindow {
@@ -7221,7 +7221,7 @@ index 6647a8e..8c02d12 100644
  
      fn is_active(&self) -> bool {
 diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
-index 32a6a54..b0addd5 100644
+index 32a6a54009..b0addd5c53 100644
 --- a/crates/gpui_macos/src/window.rs
 +++ b/crates/gpui_macos/src/window.rs
 @@ -2609,6 +2609,18 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
@@ -7244,7 +7244,7 @@ index 32a6a54..b0addd5 100644
  
          let bounds: NSRect = msg_send![this, bounds];
 diff --git a/crates/gpui_platform/benches/atlas_upload.rs b/crates/gpui_platform/benches/atlas_upload.rs
-index 8ede1a5..44b256d 100644
+index 8ede1a5bd5..44b256d601 100644
 --- a/crates/gpui_platform/benches/atlas_upload.rs
 +++ b/crates/gpui_platform/benches/atlas_upload.rs
 @@ -189,6 +189,7 @@ fn make_entry(kind: AtlasTextureKind, dimensions: Size<DevicePixels>, index: usi
@@ -7256,7 +7256,7 @@ index 8ede1a5..44b256d 100644
          AtlasTextureKind::Subpixel => unreachable!(),
      };
 diff --git a/crates/gpui_platform/src/gpui_platform.rs b/crates/gpui_platform/src/gpui_platform.rs
-index 0b2dde5..94dbe5e 100644
+index 0b2dde5296..94dbe5edc7 100644
 --- a/crates/gpui_platform/src/gpui_platform.rs
 +++ b/crates/gpui_platform/src/gpui_platform.rs
 @@ -58,6 +58,15 @@ pub fn web_init() {
@@ -7276,7 +7276,7 @@ index 0b2dde5..94dbe5e 100644
  pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
      cfg_select! {
 diff --git a/crates/gpui_web/src/platform.rs b/crates/gpui_web/src/platform.rs
-index b496aa4..30f7757 100644
+index b496aa4f2b..30f7757809 100644
 --- a/crates/gpui_web/src/platform.rs
 +++ b/crates/gpui_web/src/platform.rs
 @@ -590,6 +590,17 @@ impl Platform for WebPlatform {
@@ -7298,7 +7298,7 @@ index b496aa4..30f7757 100644
  
          self.last_cursor_css.set(css_cursor);
 diff --git a/crates/gpui_web/src/run_replacements.rs b/crates/gpui_web/src/run_replacements.rs
-index 2a190a2..0bfbb46 100644
+index 2a190a2489..0bfbb46a2a 100644
 --- a/crates/gpui_web/src/run_replacements.rs
 +++ b/crates/gpui_web/src/run_replacements.rs
 @@ -168,6 +168,7 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
@@ -7334,7 +7334,7 @@ index 2a190a2..0bfbb46 100644
              }
          }
 diff --git a/crates/gpui_wgpu/src/cosmic_text_system.rs b/crates/gpui_wgpu/src/cosmic_text_system.rs
-index 7750675..4937d52 100644
+index 775067518c..4937d52efc 100644
 --- a/crates/gpui_wgpu/src/cosmic_text_system.rs
 +++ b/crates/gpui_wgpu/src/cosmic_text_system.rs
 @@ -830,6 +830,7 @@ impl CosmicTextSystemState {
@@ -7346,7 +7346,7 @@ index 7750675..4937d52 100644
              }
          }
 diff --git a/crates/gpui_wgpu/src/wgpu_atlas.rs b/crates/gpui_wgpu/src/wgpu_atlas.rs
-index b2a7bfe..7c81842 100644
+index b2a7bfeb49..7c8184240a 100644
 --- a/crates/gpui_wgpu/src/wgpu_atlas.rs
 +++ b/crates/gpui_wgpu/src/wgpu_atlas.rs
 @@ -442,6 +442,7 @@ mod tests {
@@ -7374,7 +7374,7 @@ index b2a7bfe..7c81842 100644
          };
          let insert = |key: AtlasKey| {
 diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
-index 46f9ffd..ce3a553 100644
+index 46f9ffdb98..ce3a553c35 100644
 --- a/crates/gpui_wgpu/src/wgpu_renderer.rs
 +++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
 @@ -1559,6 +1559,7 @@ impl WgpuRendererCore {
@@ -7386,7 +7386,7 @@ index 46f9ffd..ce3a553 100644
                          let paths = &scene.paths[range];
                          if paths.is_empty() {
 diff --git a/crates/gpui_windows/Cargo.toml b/crates/gpui_windows/Cargo.toml
-index 37e4a2f..3549115 100644
+index 37e4a2f7f2..3549115e3e 100644
 --- a/crates/gpui_windows/Cargo.toml
 +++ b/crates/gpui_windows/Cargo.toml
 @@ -58,6 +58,7 @@ windows = { workspace = true, features = [
@@ -7398,7 +7398,7 @@ index 37e4a2f..3549115 100644
      "Win32_System_SystemInformation",
      "Win32_System_SystemServices",
 diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
-index a544f6c..6ee7ff6 100644
+index a544f6cf90..6ee7ff69cc 100644
 --- a/crates/gpui_windows/build.rs
 +++ b/crates/gpui_windows/build.rs
 @@ -26,6 +26,12 @@ mod shader_compilation {
@@ -7430,7 +7430,7 @@ index a544f6c..6ee7ff6 100644
  
          let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);
 diff --git a/crates/gpui_windows/src/clipboard.rs b/crates/gpui_windows/src/clipboard.rs
-index 11eb2a8..07bcaf3 100644
+index 11eb2a8129..07bcaf358d 100644
 --- a/crates/gpui_windows/src/clipboard.rs
 +++ b/crates/gpui_windows/src/clipboard.rs
 @@ -4,7 +4,7 @@ use anyhow::Result;
@@ -7549,7 +7549,7 @@ index 11eb2a8..07bcaf3 100644
  }
  
 diff --git a/crates/gpui_windows/src/direct_manipulation.rs b/crates/gpui_windows/src/direct_manipulation.rs
-index 4ad4cc7..1546543 100644
+index 4ad4cc77b3..1546543154 100644
 --- a/crates/gpui_windows/src/direct_manipulation.rs
 +++ b/crates/gpui_windows/src/direct_manipulation.rs
 @@ -26,8 +26,15 @@ pub(crate) struct DirectManipulationHandler {
@@ -7648,7 +7648,7 @@ index 4ad4cc7..1546543 100644
          // A new gesture interrupted inertia, so end the old sequence.
          if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
 diff --git a/crates/gpui_windows/src/direct_write.rs b/crates/gpui_windows/src/direct_write.rs
-index 82ff963..30f76b0 100644
+index 82ff963c1d..30f76b00a4 100644
 --- a/crates/gpui_windows/src/direct_write.rs
 +++ b/crates/gpui_windows/src/direct_write.rs
 @@ -126,6 +126,10 @@ impl PlatformTextSystem for DirectWriteTextSystem {
@@ -8788,7 +8788,7 @@ index 82ff963..30f76b0 100644
 +    }
  }
 diff --git a/crates/gpui_windows/src/directx_atlas.rs b/crates/gpui_windows/src/directx_atlas.rs
-index 622c1cb..5e58981 100644
+index 622c1cb604..5e58981d9f 100644
 --- a/crates/gpui_windows/src/directx_atlas.rs
 +++ b/crates/gpui_windows/src/directx_atlas.rs
 @@ -10,9 +10,65 @@ use windows::Win32::Graphics::{
@@ -9378,7 +9378,7 @@ index 622c1cb..5e58981 100644
 +    }
  }
 diff --git a/crates/gpui_windows/src/directx_devices.rs b/crates/gpui_windows/src/directx_devices.rs
-index 8e65e6e..c087949 100644
+index 8e65e6e626..c0879494d2 100644
 --- a/crates/gpui_windows/src/directx_devices.rs
 +++ b/crates/gpui_windows/src/directx_devices.rs
 @@ -10,6 +10,7 @@ use windows::Win32::{
@@ -9421,7 +9421,7 @@ index 8e65e6e..c087949 100644
          D3D11CreateDevice(
              adapter,
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index 4cce3e0..b8b90cd 100644
+index 4cce3e06cd..b8b90cdbc0 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -1,4 +1,5 @@
@@ -11524,7 +11524,7 @@ index 4cce3e0..b8b90cd 100644
 +    }
 +}
 diff --git a/crates/gpui_windows/src/dispatcher.rs b/crates/gpui_windows/src/dispatcher.rs
-index 55f18b5..9fe3928 100644
+index 55f18b50c0..9fe39287b7 100644
 --- a/crates/gpui_windows/src/dispatcher.rs
 +++ b/crates/gpui_windows/src/dispatcher.rs
 @@ -93,6 +93,7 @@ impl WindowsDispatcher {
@@ -11536,10 +11536,68 @@ index 55f18b5..9fe3928 100644
          gpui::profiler::save_task_timing();
      }
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index 4dd0c38..1da9294 100644
+index 4dd0c38c03..a4fb9fc551 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
-@@ -226,9 +226,12 @@ impl WindowsWindowInner {
+@@ -97,7 +97,7 @@ impl WindowsWindowInner {
+             WM_CREATE => self.handle_create_msg(handle),
+             WM_MOVE => self.handle_move_msg(handle, lparam),
+             WM_SIZE => self.handle_size_msg(wparam, lparam),
+-            WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
++            WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(handle, lparam),
+             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
+             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+             WM_TIMER => self.handle_timer_msg(handle, wparam),
+@@ -203,19 +203,38 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
+-    fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
+-        let min_size = self.state.min_size?;
+-        let scale_factor = self.state.scale_factor.get();
+-        let boarder_offset = &self.state.border_offset;
+-
++    fn handle_get_min_max_info_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
++        let mut handled = false;
+         unsafe {
+             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
+-            minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
+-                + boarder_offset.width_offset.get();
+-            minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
+-                + boarder_offset.height_offset.get();
++            if self.hide_title_bar && !self.state.is_fullscreen() {
++                let monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
++                let mut monitor_info: MONITORINFO = std::mem::zeroed();
++                monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
++                if GetMonitorInfoW(monitor, &mut monitor_info).as_bool() {
++                    let work = monitor_info.rcWork;
++                    let mon = monitor_info.rcMonitor;
++                    let dpi = GetDpiForWindow(handle);
++                    let frame_x = get_frame_thicknessx(dpi);
++                    let frame_y = get_frame_thicknessy(dpi);
++                    minmax_info.ptMaxPosition.x = work.left - mon.left - frame_x;
++                    minmax_info.ptMaxPosition.y = work.top - mon.top - frame_y;
++                    minmax_info.ptMaxSize.x = (work.right - work.left) + frame_x * 2;
++                    minmax_info.ptMaxSize.y = (work.bottom - work.top) + frame_y * 2;
++                    handled = true;
++                }
++            }
++            if let Some(min_size) = self.state.min_size {
++                let scale_factor = self.state.scale_factor.get();
++                let boarder_offset = &self.state.border_offset;
++                minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
++                    + boarder_offset.width_offset.get();
++                minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
++                    + boarder_offset.height_offset.get();
++                handled = true;
++            }
+         }
+-        Some(0)
++        handled.then_some(0)
+     }
+ 
+     fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+@@ -226,9 +245,12 @@ impl WindowsWindowInner {
          // Don't resize the renderer when the window is minimized, but record that it was minimized so
          // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
          if wparam.0 == SIZE_MINIMIZED as usize {
@@ -11555,7 +11613,7 @@ index 4dd0c38..1da9294 100644
              return Some(0);
          }
  
-@@ -237,18 +240,21 @@ impl WindowsWindowInner {
+@@ -237,18 +259,21 @@ impl WindowsWindowInner {
          let new_size = size(DevicePixels(width), DevicePixels(height));
  
          let scale_factor = self.state.scale_factor.get();
@@ -11583,7 +11641,33 @@ index 4dd0c38..1da9294 100644
      }
  
      fn handle_size_change(
-@@ -877,6 +883,7 @@ impl WindowsWindowInner {
+@@ -790,6 +815,25 @@ impl WindowsWindowInner {
+             if self.state.is_maximized() {
+                 let dpi = GetDpiForWindow(handle);
+                 (*params).rgrc[0].top += get_frame_thicknessx(dpi);
++                let monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
++                let mut monitor_info: MONITORINFO = std::mem::zeroed();
++                monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
++                if GetMonitorInfoW(monitor, &mut monitor_info).as_bool() {
++                    let work = monitor_info.rcWork;
++                    let mon = monitor_info.rcMonitor;
++                    if work.bottom < mon.bottom {
++                        (*params).rgrc[0].bottom = (*params).rgrc[0].bottom.min(work.bottom);
++                    }
++                    if work.top > mon.top {
++                        (*params).rgrc[0].top = (*params).rgrc[0].top.max(work.top);
++                    }
++                    if work.left > mon.left {
++                        (*params).rgrc[0].left = (*params).rgrc[0].left.max(work.left);
++                    }
++                    if work.right < mon.right {
++                        (*params).rgrc[0].right = (*params).rgrc[0].right.min(work.right);
++                    }
++                }
+             }
+             Some(result.0 as isize)
+         }
+@@ -877,6 +921,7 @@ impl WindowsWindowInner {
          lparam: LPARAM,
      ) -> Option<isize> {
          let new_dpi = wparam.loword() as f32;
@@ -11591,7 +11675,7 @@ index 4dd0c38..1da9294 100644
  
          let is_maximized = self.state.is_maximized();
          let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
-@@ -956,6 +963,10 @@ impl WindowsWindowInner {
+@@ -956,6 +1001,10 @@ impl WindowsWindowInner {
      }
  
      fn set_display(&self, display: WindowsDisplay) {
@@ -11602,7 +11686,7 @@ index 4dd0c38..1da9294 100644
          self.state.display.set(display);
          if let Some(mut callback) = self.state.callbacks.display_changed.take() {
              callback();
-@@ -1167,7 +1178,7 @@ impl WindowsWindowInner {
+@@ -1167,7 +1216,7 @@ impl WindowsWindowInner {
          None
      }
  
@@ -11611,7 +11695,7 @@ index 4dd0c38..1da9294 100644
          let had_cursor = self.state.current_cursor.get().is_some();
  
          self.state.current_cursor.set(if lparam.0 == 0 {
-@@ -1176,7 +1187,13 @@ impl WindowsWindowInner {
+@@ -1176,7 +1225,13 @@ impl WindowsWindowInner {
              Some(HCURSOR(lparam.0 as _))
          });
  
@@ -11626,7 +11710,7 @@ index 4dd0c38..1da9294 100644
              unsafe { SetCursor(self.state.current_cursor.get()) };
          }
  
-@@ -1315,7 +1332,7 @@ impl WindowsWindowInner {
+@@ -1315,7 +1370,7 @@ impl WindowsWindowInner {
              return None;
          }
          match message {
@@ -11635,7 +11719,7 @@ index 4dd0c38..1da9294 100644
              WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
              WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
              _ => unreachable!(),
-@@ -1328,14 +1345,19 @@ impl WindowsWindowInner {
+@@ -1328,14 +1383,19 @@ impl WindowsWindowInner {
          }
          let devices = lparam.0 as *const DirectXDevices;
          let devices = unsafe { &*devices };
@@ -11662,7 +11746,7 @@ index 4dd0c38..1da9294 100644
          // Make sure the first `draw_window` after recovery (whether it comes
          // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
          // between) is treated as a forced render so it both clears
-@@ -1346,11 +1368,21 @@ impl WindowsWindowInner {
+@@ -1346,11 +1406,21 @@ impl WindowsWindowInner {
  
      fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
          self.state.direct_manipulation.on_pointer_hit_test(wparam);
@@ -11684,7 +11768,7 @@ index 4dd0c38..1da9294 100644
          let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
              log::debug!("deferring re-entrant draw of window {handle:?}");
              if force_render {
-@@ -1358,16 +1390,48 @@ impl WindowsWindowInner {
+@@ -1358,16 +1428,48 @@ impl WindowsWindowInner {
              }
              // Validate the region so a nested message pump doesn't keep
              // re-dispatching WM_PAINT for the still-invalid region in a busy
@@ -11738,7 +11822,7 @@ index 4dd0c38..1da9294 100644
  
          let events = self.state.direct_manipulation.drain_events();
          if !events.is_empty() {
-@@ -1379,7 +1443,19 @@ impl WindowsWindowInner {
+@@ -1379,7 +1481,19 @@ impl WindowsWindowInner {
              }
          }
  
@@ -11759,7 +11843,7 @@ index 4dd0c38..1da9294 100644
          if force_render {
              // Re-enable drawing after a device loss recovery. The forced render
              // will rebuild the scene with fresh atlas textures.
-@@ -1389,14 +1465,17 @@ impl WindowsWindowInner {
+@@ -1389,14 +1503,17 @@ impl WindowsWindowInner {
              (None, FrameRequestSource::NativeCallback),
              |(at, source)| (Some(at), source),
          );
@@ -11780,7 +11864,7 @@ index 4dd0c38..1da9294 100644
  
 diff --git a/crates/gpui_windows/src/frame_demand.rs b/crates/gpui_windows/src/frame_demand.rs
 new file mode 100644
-index 0000000..6ca6249
+index 0000000000..6ca6249c33
 --- /dev/null
 +++ b/crates/gpui_windows/src/frame_demand.rs
 @@ -0,0 +1,470 @@
@@ -12255,7 +12339,7 @@ index 0000000..6ca6249
 +    }
 +}
 diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
-index e7a45a0..0bea8ab 100644
+index e7a45a034d..0bea8ab059 100644
 --- a/crates/gpui_windows/src/gpui_windows.rs
 +++ b/crates/gpui_windows/src/gpui_windows.rs
 @@ -11,6 +11,8 @@ mod directx_renderer;
@@ -12277,7 +12361,7 @@ index e7a45a0..0bea8ab 100644
  pub(crate) use system_notifications::*;
 diff --git a/crates/gpui_windows/src/health.rs b/crates/gpui_windows/src/health.rs
 new file mode 100644
-index 0000000..9f5b447
+index 0000000000..9f5b4472c0
 --- /dev/null
 +++ b/crates/gpui_windows/src/health.rs
 @@ -0,0 +1,267 @@
@@ -12549,7 +12633,7 @@ index 0000000..9f5b447
 +    }
 +}
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 4cf4b6b..f962c64 100644
+index 4cf4b6be35..f962c64d9a 100644
 --- a/crates/gpui_windows/src/platform.rs
 +++ b/crates/gpui_windows/src/platform.rs
 @@ -28,7 +28,9 @@ use windows::{
@@ -13069,7 +13153,7 @@ index 4cf4b6b..f962c64 100644
          CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
          CredWriteW,
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 2f9a00c..d1c0572 100644
+index 2f9a00c418..d1c057279b 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -1255,7 +1255,12 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
@@ -13365,7 +13449,7 @@ index 2f9a00c..d1c0572 100644
 +    return float4(round(saturate(rgb) * 255.0) / 255.0, alpha);
 +}
 diff --git a/crates/gpui_windows/src/util.rs b/crates/gpui_windows/src/util.rs
-index b3badd8..f3f9621 100644
+index b3badd84d1..f3f96214dd 100644
 --- a/crates/gpui_windows/src/util.rs
 +++ b/crates/gpui_windows/src/util.rs
 @@ -90,7 +90,93 @@ pub(crate) fn windows_credentials_target_name(url: &str) -> String {
@@ -13902,7 +13986,7 @@ index b3badd8..f3f9621 100644
 +    ],
 +};
 diff --git a/crates/gpui_windows/src/vsync.rs b/crates/gpui_windows/src/vsync.rs
-index 5121c41..8eb2964 100644
+index 5121c41b61..8eb29641dd 100644
 --- a/crates/gpui_windows/src/vsync.rs
 +++ b/crates/gpui_windows/src/vsync.rs
 @@ -6,10 +6,16 @@ use std::{
@@ -14074,7 +14158,7 @@ index 5121c41..8eb2964 100644
      }
  }
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..43e192f 100644
+index 5d8415af72..43e192fb11 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -55,6 +55,8 @@ pub struct WindowsWindowState {

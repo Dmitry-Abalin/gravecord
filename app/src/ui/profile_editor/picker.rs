@@ -1209,6 +1209,35 @@ impl Root {
                 );
             }
         }
+        if out.is_empty() && kind == Kind::Effect {
+            let fallback_url = self
+                .profile_effects
+                .borrow()
+                .store
+                .get(key)
+                .and_then(|effect| {
+                    [
+                        effect.thumbnail_preview_src.as_str(),
+                        effect.reduced_motion_src.as_str(),
+                        effect.static_frame_src.as_deref().unwrap_or(""),
+                    ]
+                    .into_iter()
+                    .chain(effect.layers.iter().map(|layer| layer.src.as_str()))
+                    .find(|url| !url.is_empty())
+                    .map(str::to_owned)
+                });
+            if let Some(url) = fallback_url
+                && let Some(image) = self.shop_img(&url)
+            {
+                out.push(
+                    img(image)
+                        .w(px(width))
+                        .h(px(height))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                );
+            }
+        }
         out
     }
 

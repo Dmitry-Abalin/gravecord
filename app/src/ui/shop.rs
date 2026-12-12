@@ -1686,6 +1686,7 @@ impl Root {
             .relative()
             .flex_none()
             .w_full()
+            .overflow_x_hidden()
             .h(px(HEADER))
             .pl(px(16.))
             .pr(px(12.))
@@ -2328,20 +2329,44 @@ impl Root {
             .into_any_element()
     }
 
+    fn shop_nav_label_width(window: &Window, label: &str) -> f32 {
+        let mut font = gpui::font(super::SANS);
+        font.features = super::kerning();
+        font.weight = gpui::FontWeight(500.);
+        let run = gpui::TextRun {
+            len: label.len(),
+            font,
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            crate::inline::one_line(label),
+            px(16.),
+            &[run],
+            None,
+        );
+        f32::from(shaped.width).ceil()
+    }
+
     /// The header options in order (`useCollectiblesShopNavigationMenuOptions` of module 685491): Featured, Browse, the
     /// Orbs Shop, the Game Shops menu once a storefront lists itself, and Game Servers.
     fn shop_nav_options(&self, window: &Window) -> Vec<NavOption> {
+        let tab_width = |label: &str, base: f32, extra: f32| {
+            (Self::shop_nav_label_width(window, dc_intl::tr(label)) + extra).max(base)
+        };
         let mut options = vec![
-            NavOption::page("featured", "Featured", Tab::Featured, 62.17),
-            NavOption::menu("browse", "Browse", Menu::Browse, 72.95, Some(Tab::Browse)),
-            NavOption::page("orbs", "Orbs Shop", Tab::Orbs, 71.97),
+            NavOption::page("featured", "Featured", Tab::Featured, tab_width("Featured", 62.17, 0.)),
+            NavOption::menu("browse", "Browse", Menu::Browse, tab_width("Browse", 72.95, 20.), Some(Tab::Browse)),
+            NavOption::page("orbs", "Orbs Shop", Tab::Orbs, tab_width("Orbs Shop", 71.97, 0.)),
         ];
         if !self.shop.game_shops.is_empty() {
             options.push(NavOption::menu(
                 "game-shops",
                 "Game Shops",
                 Menu::GameShops,
-                108.23,
+                tab_width("Game Shops", 108.23, 20.),
                 None,
             ));
         }
@@ -2350,35 +2375,18 @@ impl Root {
             label: "Game Servers",
             tab: Some(Tab::GameServers),
             menu: None,
-            width: 148.70,
+            width: tab_width("Game Servers", 148.70, 48.),
             promotion: None,
         });
         // The promotion's tab: its icon (`size: "sm"`, 18px) 4px from the `body-md/medium` title.
         if let Some(promotion) = deals::nav_tab(&self.shop.promotions) {
             let icon = nav_icon(promotion.icon.as_deref()).map_or(0., |_| 18. + 4.);
-            let mut font = gpui::font(super::SANS);
-            font.features = super::kerning();
-            font.weight = gpui::FontWeight(500.);
-            let run = gpui::TextRun {
-                len: promotion.title.len(),
-                font,
-                color: gpui::black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let title = window.text_system().shape_line(
-                crate::inline::one_line(&promotion.title),
-                px(16.),
-                &[run],
-                None,
-            );
             options.push(NavOption {
                 id: "promotion",
                 label: "",
                 tab: None,
                 menu: None,
-                width: icon + f32::from(title.width),
+                width: icon + Self::shop_nav_label_width(window, &promotion.title),
                 promotion: Some(promotion.clone()),
             });
         }
@@ -2389,15 +2397,23 @@ impl Root {
     /// the sidebars and the toolbar (439.5 at 1280), the gap between options 32.
     fn shop_nav_split(&self, window: &Window) -> (Vec<NavOption>, Vec<NavOption>) {
         let options = self.shop_nav_options(window);
-        // 766.5 is the rest of the 1280 window beside a 182px search bar; the wider bar takes its extra width.
+        // 766.5 is the rest of the 1280 window beside a 182px search bar and a 1-digit balance; wider balances and
+        // the wide search bar take their extra width.
         let search = if self.shop_upgraded_search() {
             search_hint::WIDE
         } else {
             search_hint::DEFAULT
         };
-        let row = f32::from(window.viewport_size().width) - 766.5 - (search - search_hint::DEFAULT);
+        let balance_digits = self.shop.balance.unwrap_or(0).to_string().len();
+        let balance_extra = (balance_digits.saturating_sub(1) as f32) * 10.;
+        let more_width =
+            (Self::shop_nav_label_width(window, dc_intl::tr("More")) + 20.).max(NAV_MORE_WIDTH);
+        let row = f32::from(window.viewport_size().width)
+            - 766.5
+            - (search - search_hint::DEFAULT)
+            - balance_extra;
         let widths: Vec<f32> = options.iter().map(|option| option.width).collect();
-        let last = data::last_visible(&widths, NAV_MORE_WIDTH, 32., row);
+        let last = data::last_visible(&widths, more_width, 32., row);
         if last + 1 >= options.len() {
             return (options, Vec::new());
         }
