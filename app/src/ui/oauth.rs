@@ -3917,4 +3917,29 @@ mod root_tests {
             assert_eq!(flow.view, View::Loading);
         });
     }
+
+    /// An activity asking to authorize with a link flow's nonce is refused: the open link flow stays, and the
+    /// activity never takes its answers.
+    #[gpui::test]
+    fn an_activity_cannot_take_over_a_link_flow_nonce(cx: &mut gpui::TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            assert!(root.open_oauth_link(
+                "https://discord.com/oauth2/authorize?client_id=1&scope=identify",
+                cx
+            ));
+        });
+        let link = nonce(&root, cx);
+        root.update(cx, |root, cx| {
+            root.oauth_begin(
+                link.clone(),
+                &json!({"client_id": "2", "scopes": ["identify"]}),
+                cx,
+            );
+            let flow = root.activities.oauth.as_ref().unwrap();
+            assert_eq!(flow.args.client_id, "1");
+            assert!(flow.standalone);
+        });
+        assert_eq!(nonce(&root, cx), link);
+    }
 }
