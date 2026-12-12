@@ -339,9 +339,11 @@ impl Root {
                 out.push((member.user.clone(), member.nick.clone()));
             }
         } else if let Some(dm) = self.current_dm() {
+            // `queryChannelUsers` in a DM or group DM: each recipient is ranked by the friend nickname given to
+            // them (`RelationshipStore.getNickname`) as well as by their own names.
             for id in &dm.recipients {
                 if let Some(user) = self.stores.users.get(id) {
-                    out.push((user.clone(), None));
+                    out.push((user.clone(), self.nickname_for(*id).map(str::to_owned)));
                 }
             }
         }
@@ -413,9 +415,13 @@ impl Root {
                     super::plugin_hooks::show_me_your_name::Place::SearchAutocomplete,
                 )
                 .unwrap_or_else(|| {
-                    nick.clone()
-                        .or_else(|| user.global_name.clone())
-                        .unwrap_or_else(|| user.username.clone())
+                    // In a server the candidate's name is the server nickname; in a DM it is already the friend
+                    // nickname, and the row looks the friend nickname up for anyone else the list holds.
+                    let (server_nick, friend_nick) = match self.guild {
+                        Some(_) => (nick.as_deref(), None),
+                        None => (None, nick.as_deref().or(self.nickname_for(user.id))),
+                    };
+                    ac::user_row_name(user, server_nick, friend_nick, self.guild.is_some())
                 });
             entries.push(Entry::User {
                 user: user.clone(),
@@ -935,7 +941,7 @@ impl Root {
                         Some(avatar.into_any_element()),
                         name,
                         None,
-                        user.username.clone(),
+                        ac::user_row_tag(user).to_owned(),
                         selected,
                     ),
                 )
