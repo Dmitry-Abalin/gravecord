@@ -1044,8 +1044,7 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHAT_MIN, HANDLE, SideDraft, SideKind, WIDTH, action_channel, dragged_width, floating,
-        reply_line_from, reply_view,
+        SideDraft, SideKind, action_channel, dragged_width, floating, reply_line_from, reply_view,
     };
     use dc_state::Id;
 
@@ -1128,6 +1127,7 @@ mod tests {
         assert!(!floating(905., 480.));
         assert!(floating(565., 480.));
         assert!(floating(905., 600.));
+        use super::{CHAT_MIN, HANDLE, WIDTH};
         let boundary = CHAT_MIN + HANDLE + WIDTH;
         assert!(!floating(boundary, WIDTH));
         assert!(floating(boundary - 1., WIDTH));
