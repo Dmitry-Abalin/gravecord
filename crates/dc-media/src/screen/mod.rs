@@ -13,6 +13,8 @@ pub mod audio;
 #[cfg(target_os = "linux")]
 mod audio_linux;
 mod settings;
+#[cfg(windows)]
+mod soundshare;
 mod sources;
 
 #[cfg(windows)]

@@ -180,42 +180,14 @@ impl Worker {
             }
         }
         if settings.audio {
-            let pid = match settings.source {
-                super::SourceId::Window(handle) => super::enumerate::window_pid(handle),
-                super::SourceId::Display(_) => None,
-            };
-            let own = std::process::id();
-            let target = soundshare_target(pid, own);
-            let started = match target {
-                Some(pid) => AudioCapture::start_process(pid, audio),
-                None if carries_app_audio(
-                    target,
-                    &super::audio::audio_selection(),
-                    &own_binary(),
-                ) =>
-                {
-                    match super::app_audio::merge(audio) {
-                        Ok((pump, loopback)) => {
-                            worker._app_audio = Some(pump);
-                            AudioCapture::start(loopback)
-                        }
-                        Err(_) => Err(Error::unavailable("system audio worker could not start")),
-                    }
-                }
-                None => AudioCapture::start(audio),
-            };
-            match started {
-                Ok(capture) => {
-                    tracing::info!(window_pid = ?pid, target = ?target, "stream audio capture started");
-                    worker._audio = Some(capture);
-                }
-                Err(error) => {
-                    tracing::warn!(window_pid = ?pid, target = ?target, %error, "stream audio capture did not start");
-                    worker
-                        .state
-                        .soundshare_failed
-                        .store(true, Ordering::Release);
-                }
+            let started = start_audio(settings.source, audio);
+            worker._audio = started.capture;
+            worker._app_audio = started.pump;
+            if started.failed {
+                worker
+                    .state
+                    .soundshare_failed
+                    .store(true, Ordering::Release);
             }
         }
         Ok(worker)
@@ -415,6 +387,89 @@ fn join_within(thread: JoinHandle<()>, timeout: Duration) -> bool {
 /// for a display (pid 1 in the official client) everything but this process tree. `None` means the whole machine.
 fn soundshare_target(window_pid: Option<u32>, own: u32) -> Option<u32> {
     window_pid.filter(|&pid| pid > 1 && pid != own)
+}
+
+/// The process a share of `source` hears (`getPidFromDesktopSource`): a window's, through a store app's frame to the
+/// app inside it; `None` for a display.
+fn source_process(source: super::SourceId) -> Option<u32> {
+    match source {
+        #[cfg(windows)]
+        super::SourceId::Window(handle) => super::soundshare::window_process(handle),
+        #[cfg(not(windows))]
+        super::SourceId::Window(handle) => super::enumerate::window_pid(handle),
+        super::SourceId::Display(_) => None,
+    }
+}
+
+/// A share's sound as it started: the capture, the pump mixing gravecord's own media into a whole-machine capture,
+/// and whether a capture was wanted and refused.
+pub(super) struct AudioStart {
+    pub(super) capture: Option<AudioCapture>,
+    pub(super) pump: Option<super::app_audio::Pump>,
+    pub(super) failed: bool,
+}
+
+impl AudioStart {
+    const NONE: Self = Self {
+        capture: None,
+        pump: None,
+        failed: false,
+    };
+}
+
+/// Starts the sound of a share of `source`. A window's process tree that cannot be captured stays unheard (soundshare
+/// failed, `1001`); the share never falls back to the whole machine, which would send every other application.
+pub(super) fn start_audio(
+    source: super::SourceId,
+    audio: impl FnMut(AudioChunk) + Send + 'static,
+) -> AudioStart {
+    let pid = source_process(source);
+    // A window without a process is the native 0: no soundshare id, so no sound at all, and no failure either.
+    if cfg!(windows) && matches!(source, super::SourceId::Window(_)) && pid.is_none() {
+        tracing::info!("stream audio: the shared window has no process to hear");
+        return AudioStart::NONE;
+    }
+    let own = std::process::id();
+    let target = soundshare_target(pid, own);
+    let mut pump = None;
+    let started = match target {
+        Some(pid) => AudioCapture::start_process(pid, audio),
+        None if carries_app_audio(target, &super::audio::audio_selection(), &own_binary()) => {
+            match super::app_audio::merge(audio) {
+                Ok((merging, loopback)) => {
+                    pump = Some(merging);
+                    AudioCapture::start(loopback)
+                }
+                Err(_) => Err(Error::unavailable("system audio worker could not start")),
+            }
+        }
+        None => AudioCapture::start(audio),
+    };
+    // What the target is, for the log either way: a capture that starts can still hear nothing.
+    #[cfg(windows)]
+    let (image, access) = (
+        target.and_then(super::soundshare::image_name),
+        target.map(super::soundshare::access),
+    );
+    #[cfg(not(windows))]
+    let (image, access): (Option<String>, Option<()>) = (None, None);
+    match started {
+        Ok(capture) => {
+            tracing::info!(window_pid = ?pid, target = ?target, ?image, ?access, "stream audio capture started");
+            AudioStart {
+                capture: Some(capture),
+                pump,
+                failed: false,
+            }
+        }
+        Err(error) => {
+            tracing::warn!(window_pid = ?pid, target = ?target, ?image, ?access, %error, "stream audio capture did not start");
+            AudioStart {
+                failed: true,
+                ..AudioStart::NONE
+            }
+        }
+    }
 }
 
 /// Whether a share's sound includes what gravecord plays itself (a video, a voice message, a UI sound; never the call
@@ -1940,6 +1995,24 @@ mod tests {
         assert_eq!(soundshare_target(Some(0), 100), None);
         assert_eq!(soundshare_target(Some(1), 100), None);
         assert_eq!(soundshare_target(Some(100), 100), None);
+    }
+
+    /// The process a share hears: none for a display (the whole machine then), a window's own, and for a window without
+    /// a process no sound at all rather than the whole machine (the native 0 is no soundshare id).
+    #[cfg(windows)]
+    #[test]
+    fn a_window_share_hears_the_window_s_process_or_nothing() {
+        assert_eq!(source_process(super::super::SourceId::Display(0)), None);
+        let window = super::super::soundshare::hidden_window();
+        assert_eq!(
+            source_process(super::super::SourceId::Window(window)),
+            Some(std::process::id())
+        );
+        // A handle no window has.
+        let gone = super::super::SourceId::Window(0);
+        assert_eq!(source_process(gone), None);
+        let started = start_audio(gone, |_| panic!("no sound is captured"));
+        assert!(started.capture.is_none() && started.pump.is_none() && !started.failed);
     }
 
     #[test]
