@@ -31,6 +31,8 @@ pub(super) const GUILD_INSTALL: u64 = 0;
 /// The nonce of a grant the client asks for itself, with a redirect URI, whose answered location goes back to the one
 /// who asked (610056's `callback`) instead of an activity: `caller-<who>`.
 pub(super) const CALLER: &str = "caller-";
+/// The nonce prefix of a flow opened from a clicked link (`next_link_nonce`).
+const LINK: &str = "link-";
 pub(super) const USER_INSTALL: u64 = 1;
 /// `APPLICATIONS_COMMANDS` and `BOT`, the scopes that need a server chosen in a guild install.
 const COMMANDS: &str = "applications.commands";
@@ -354,6 +356,13 @@ pub(super) fn cancel_reply() -> Result<Value, (u32, String)> {
 
 fn cancel_message() -> String {
     "User cancelled authorization".to_owned()
+}
+
+/// Whether an activity's `AUTHORIZE` may use `nonce`: never the prefix of a flow the client opens itself (a link's
+/// `link-`, a caller's `caller-`), so a late POST answer of that flow can never be routed to the activity, nor the
+/// activity's answer to a caller.
+pub(super) fn activity_nonce_allowed(nonce: &str) -> bool {
+    !nonce.starts_with(LINK) && !nonce.starts_with(CALLER)
 }
 
 fn percent_decode(text: &str) -> String {
@@ -1132,7 +1141,7 @@ impl Flow {
 fn next_link_nonce() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     format!(
-        "link-{}",
+        "{LINK}{}",
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
 }
@@ -1168,6 +1177,16 @@ impl Root {
 
     /// The SDK's `AUTHORIZE`: start the flow, or answer it at once when the request is unusable.
     pub(super) fn oauth_begin(&mut self, nonce: String, args: &Value, cx: &mut Context<Self>) {
+        if !activity_nonce_allowed(&nonce) {
+            tracing::info!("activity authorize refused: a nonce of the client's own flows");
+            self.activity_reply(
+                "AUTHORIZE",
+                &nonce,
+                Err((sdk::code::INVALID_PAYLOAD, "Invalid nonce".to_owned())),
+                cx,
+            );
+            return;
+        }
         let args = match parse_args(args) {
             Ok(args) => args,
             Err(error) => {
@@ -3095,6 +3114,17 @@ mod tests {
             VIEW_CHANNEL | SEND_MESSAGES | MANAGE_ROLES | unlisted
         );
         assert_eq!(granted_permissions(asked, 0), asked);
+    }
+
+    #[test]
+    fn an_activity_cannot_take_the_nonce_of_a_link_or_caller_flow() {
+        assert!(activity_nonce_allowed("1234"));
+        assert!(activity_nonce_allowed("discover-add-1"));
+        assert!(!activity_nonce_allowed(&next_link_nonce()));
+        assert!(!activity_nonce_allowed("link-7"));
+        assert!(!activity_nonce_allowed("caller-plugin"));
+        // Only the prefix counts.
+        assert!(activity_nonce_allowed("my-link-7"));
     }
 
     #[test]
