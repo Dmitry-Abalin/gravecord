@@ -2910,7 +2910,7 @@ impl Root {
                 ))
             })
             .when(!person.hidden && !person.ended, |this| {
-                this.child(self.tile_media(media, person, layout))
+                this.child(self.tile_media(media, person, layout, cx))
             })
             .when(person.hidden, |this| {
                 // `selected` is the strip's copy of the focused participant (module 163432); the focused tile
@@ -3106,7 +3106,13 @@ impl Root {
     }
 
     /// The tile's picture.
-    fn tile_media(&self, media: TileMedia, person: &Participant, layout: GridLayout) -> AnyElement {
+    fn tile_media(
+        &self,
+        media: TileMedia,
+        person: &Participant,
+        layout: GridLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match media {
             TileMedia::None => div().into_any_element(),
             TileMedia::Avatar => {
@@ -3123,14 +3129,27 @@ impl Root {
                 ) {
                     return full;
                 }
-                let (key, url) = super::avatar_source(&person.user);
+                // Module 83982 asks for the avatar in the call's server (`guildId: channel.guild_id`), still or moving.
+                let (key, url) = self.guild_avatar_source_in(&person.user, guild);
                 let picture = self.images.get(&key).cloned();
                 if picture.is_none() {
                     self.images.want(key, url);
                 }
-                let inner = match picture {
-                    Some(picture) => img(picture).size(px(80.)).rounded_full().into_any_element(),
-                    None => div()
+                let plays = super::avatar_play::user_tile_plays(
+                    person.speaking,
+                    super::motion::window_active(),
+                    // The popped-out window's focus does not change the result (`user_tile_plays`).
+                    false,
+                    super::motion::reduced(),
+                    self.pref_on("animate_gifs", true),
+                );
+                let live = self.speaking_avatar(&person.user, guild, 80., plays, cx);
+                let inner = match (live, picture) {
+                    (Some(live), _) => live,
+                    (None, Some(picture)) => {
+                        img(picture).size(px(80.)).rounded_full().into_any_element()
+                    }
+                    (None, None) => div()
                         .size(px(80.))
                         .rounded_full()
                         .bg(color("--background-mod-strong"))

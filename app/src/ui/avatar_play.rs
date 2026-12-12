@@ -19,6 +19,35 @@ pub(super) fn should_animate(
     focused && (hovered || (!reduced_motion && !animate_on_hover && auto_play))
 }
 
+/// Module 83982 (the user tile of a call), its avatar: `et = speaking && (popoutFocused || isFocused())` reaches module
+/// 45837 as `animateOnHover: !et`, and the hook's hover handlers are left unused, so the tile is never hovered.
+/// `isFocused()` there and in the hook reads the main window (module 365971 `Xg` is the main document's window id),
+/// so the popped-out window's focus never changes the result: the avatar plays while the person speaks, the main window
+/// has focus, reduced motion is off and GIFs play automatically.
+pub(super) fn user_tile_plays(
+    speaking: bool,
+    focused: bool,
+    popout_focused: bool,
+    reduced_motion: bool,
+    auto_play: bool,
+) -> bool {
+    let speaking_and_seen = speaking && (popout_focused || focused);
+    should_animate(
+        focused,
+        false,
+        reduced_motion,
+        !speaking_and_seen,
+        auto_play,
+    )
+}
+
+/// Module 493387 (`VoiceCallParticipants`, the avatars of a DM call): `getAvatarURL(guildId, size, speaking &&
+/// isFocused())`. Neither reduced motion nor the GIF setting enters, and `CallAvatar` (module 85448) draws the file as
+/// given.
+pub(super) fn call_participant_plays(speaking: bool, focused: bool) -> bool {
+    speaking && focused
+}
+
 /// Server rail icon gate: requires window focus without `AlwaysAnimate::Icons`, or stays live while the window is
 /// visible when `AlwaysAnimate::Icons` is enabled (pausing only when hidden).
 pub(super) fn should_animate_guild_icon(
@@ -162,13 +191,54 @@ impl super::Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (key, image) = self.live_image(user, size, hovered, cx)?;
+        self.live_avatar_drawn(&key, image, size, cx)
+    }
+
+    /// The playing avatar of someone in a call, drawn `size` points wide in `guild`'s look (their server avatar
+    /// first), while `plays` holds (`user_tile_plays`, `call_participant_plays`); `None` while it is still. With the gate
+    /// shut nothing is asked for or decoded.
+    pub(super) fn speaking_avatar(
+        &self,
+        user: &User,
+        guild: Option<dc_state::Id>,
+        size: f32,
+        plays: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        // Not in the pinned client: AlwaysAnimate's `icons` (`plugin_hooks/always_animate.rs`).
+        let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons)
+            && super::motion::effective_focus(
+                super::motion::window_active(),
+                super::motion::window_visible(),
+                !super::voice_video::is_fake_unfocused(),
+            );
+        if !(plays || always) {
+            return None;
+        }
+        let side = file_side(size, self.ui_scale.get());
+        let (key, url) = self.live_source_in(user, guild, side)?;
+        let Some(image) = self.images.get(&key).cloned() else {
+            self.want_image(key, url, cx);
+            return None;
+        };
+        self.live_avatar_drawn(&key, image, size, cx)
+    }
+
+    /// The moving file `key` as a round avatar `size` points wide, once its first frame is decoded.
+    fn live_avatar_drawn(
+        &self,
+        key: &str,
+        image: std::sync::Arc<gpui::Image>,
+        size: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let side = (size * self.ui_scale.get()).round() as u32;
         // The still avatar stays until the moving one's first frame is decoded: drawn in its place before that, the
         // tile would show nothing for a moment on every hover (its frames are let go once the pointer leaves).
         let pending = {
             let mut tiles = self.gif_tiles.borrow_mut();
-            (!tiles.has_frame_for(&key, &image, (side, side), true))
-                .then(|| tiles.warm(&key, &image, (side, side), true))
+            (!tiles.has_frame_for(key, &image, (side, side), true))
+                .then(|| tiles.warm(key, &image, (side, side), true))
         };
         if let Some(waiting) = pending {
             if waiting {
@@ -180,7 +250,7 @@ impl super::Root {
             div()
                 .relative()
                 .size(px(size))
-                .child(self.gif_art_pixels(&key, image, (side, side), size / 2., None, cx))
+                .child(self.gif_art_pixels(key, image, (side, side), size / 2., None, cx))
                 .into_any_element(),
         )
     }
@@ -408,6 +478,39 @@ mod tests {
                 "{focused} {hovered} {reduced} {on_hover} {auto}"
             );
         }
+    }
+
+    #[test]
+    fn the_call_tile_plays_its_avatar_only_while_speaking_in_focus() {
+        // (speaking, focused, popout_focused, reduced, auto_play) -> plays
+        let table = [
+            (true, true, false, false, true, true),
+            (true, true, true, false, true, true),
+            // Speaking but the main window is not focused: the hook's own focus term shuts it, popout or not.
+            (true, false, false, false, true, false),
+            (true, false, true, false, true, false),
+            // Reduced motion or GIFs not playing automatically keep it still.
+            (true, true, false, true, true, false),
+            (true, true, false, false, false, false),
+            // Silent: still, whatever else holds.
+            (false, true, false, false, true, false),
+            (false, true, true, false, true, false),
+        ];
+        for (speaking, focused, popout, reduced, auto, plays) in table {
+            assert_eq!(
+                user_tile_plays(speaking, focused, popout, reduced, auto),
+                plays,
+                "{speaking} {focused} {popout} {reduced} {auto}"
+            );
+        }
+    }
+
+    #[test]
+    fn dm_call_avatars_play_while_speaking_in_focus() {
+        assert!(call_participant_plays(true, true));
+        assert!(!call_participant_plays(true, false));
+        assert!(!call_participant_plays(false, true));
+        assert!(!call_participant_plays(false, false));
     }
 
     #[test]

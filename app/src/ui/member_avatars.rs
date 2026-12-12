@@ -799,19 +799,18 @@ impl Root {
         avatar_source_for(user, member, side)
     }
 
-    fn live_image_in(
+    /// The animated file of `user`'s avatar in `guild` (their server avatar first) at file side `side`, as a cache key
+    /// and URL; `None` when the avatar does not move.
+    pub(super) fn live_source_in(
         &self,
         user: &User,
         guild: Option<Id>,
-        drawn: f32,
-        hovered: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<(String, Arc<Image>)> {
-        let side = super::avatar_play::file_side(drawn, self.ui_scale.get());
+        side: u32,
+    ) -> Option<(String, String)> {
         // Not in the pinned client: UserPFP's moving avatar, or none over a custom one (`plugin_hooks/userpfp.rs`).
-        let (key, url) = match super::plugin_hooks::userpfp_live_avatar(user) {
-            Some(Some(source)) => source,
-            Some(None) => return None,
+        match super::plugin_hooks::userpfp_live_avatar(user) {
+            Some(Some(source)) => Some(source),
+            Some(None) => None,
             None => {
                 let guild_hash = guild.and_then(|guild| {
                     self.stores
@@ -837,14 +836,26 @@ impl Root {
                         )
                     }
                 };
-                if !super::avatar_play::is_animated(&hash) {
-                    return None;
-                }
-                let key = format!("avatar-live:{base}:{side}");
-                let url = super::avatar_play::animated_url(&base, side);
-                (key, url)
+                super::avatar_play::is_animated(&hash).then(|| {
+                    (
+                        format!("avatar-live:{base}:{side}"),
+                        super::avatar_play::animated_url(&base, side),
+                    )
+                })
             }
-        };
+        }
+    }
+
+    fn live_image_in(
+        &self,
+        user: &User,
+        guild: Option<Id>,
+        drawn: f32,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Arc<Image>)> {
+        let side = super::avatar_play::file_side(drawn, self.ui_scale.get());
+        let (key, url) = self.live_source_in(user, guild, side)?;
         // Not in the pinned client: AlwaysAnimate's `icons` (`plugin_hooks/always_animate.rs`).
         let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons);
         let focused = super::motion::effective_focus(
