@@ -18671,8 +18671,6 @@ impl Render for Root {
         }
         self.interaction_modal_frame(window, cx);
         self.sync_timeout_banner(cx);
-        self.composer_focus
-            .set(self.composer.read(cx).focus_handle(cx).is_focused(window));
         let timeout_until = self.timeout_banner_until();
         let timeout_notice = self.timeout_notice(cx);
         self.ensure_billing_address_editors(cx);
@@ -18758,6 +18756,8 @@ impl Render for Root {
             top.item_ix + usize::from(top.offset_in_item > px(0.)),
         );
         self.sync_focus(window, cx);
+        self.composer_focus
+            .set(self.composer.read(cx).focus_handle(cx).is_focused(window));
         self.sync_mouse_record_tap();
         self.pump_window(window);
         self.trace_start_frame(window, cx);

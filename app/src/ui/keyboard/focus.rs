@@ -410,6 +410,8 @@ pub(in crate::ui) struct State {
     pub(in crate::ui) stops: super::Stops,
     /// Set when switching into a channel/DM so the composer receives focus on sync even for fast A -> B -> A switches.
     pub(in crate::ui) pending_composer_focus: bool,
+    /// The channel whose editor still has to appear in the painted focus tree.
+    opening_editor: Option<Id>,
     /// The last text field that took focus, with what had focus before it: where focus goes back when the field's
     /// popout or dialog closes without giving it back itself.
     field_return: Option<(FocusHandle, Anchor)>,
@@ -810,6 +812,12 @@ impl Root {
         };
         let before = self.keys.seen;
         let pending_composer = std::mem::take(&mut self.keys.pending_composer_focus);
+        if before.channel != now.channel || pending_composer {
+            self.keys.opening_editor = now.channel;
+        }
+        if now.modals > 0 || now.editing || now.layers > 0 {
+            self.keys.opening_editor = None;
+        }
         let anchor_before = self.keys.anchor.clone();
         let restore = self.keys.stack.observe(layers, &anchor_before);
         let mut target = restore;
@@ -877,6 +885,13 @@ impl Root {
             self.keys.field_return = Some((field.clone(), back));
         }
         self.watch_undrawn_focus(window, cx);
+        // Channel changes can render a placeholder first. Like FOCUS_CHANNEL_TEXT_AREA
+        // (699344), verify the channel again after the new editor has mounted.
+        if let Some(channel) = self.keys.opening_editor {
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.finish_opening_editor(channel, window, cx);
+            });
+        }
     }
 
     /// The popups of the call (its tile and bar menus, the soundboard tip, the invite suggestions) where no call is
@@ -971,6 +986,31 @@ impl Root {
             window.focus(&self.focus, cx);
         }
         cx.notify();
+    }
+
+    fn finish_opening_editor(&mut self, channel: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keys.opening_editor != Some(channel) || self.channel != Some(channel) {
+            return;
+        }
+        let composer = self.composer.read(cx).focus_handle(cx);
+        if self.modal_open() > 0 || self.editing.is_some()
+            || window.focused(cx).is_some_and(|handle| {
+                handle != composer && handle != self.focus && self.focus.contains(&handle, window)
+            })
+        {
+            // A dialog or another live control took focus after navigation.
+            self.keys.opening_editor = None;
+            return;
+        }
+        if !self.focus.contains(&composer, window) || !self.composer_drawn() || self.composer_disabled() {
+            // A later render can supply the missing editor. Never spin a refresh loop.
+            return;
+        }
+        self.keys.opening_editor = None;
+        if !composer.is_focused(window) {
+            window.focus(&composer, cx);
+            cx.notify();
+        }
     }
 
     /// Ends the inline edit without saving and gives the composer focus (Escape in the edit box, module 91624 and
@@ -1273,6 +1313,7 @@ impl Root {
 /// The step that a mouse press ends keyboard modality (rings hide for pointer focus).
 impl State {
     pub(in crate::ui) fn pointer_used(&mut self) {
+        self.opening_editor = None;
         self.set_modality(false);
         self.outside_closed_this_press = false;
     }
@@ -2085,6 +2126,32 @@ mod root_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn delayed_chat_focus_is_scoped_to_the_mounted_editor() {
+        with_window(|cx| {
+            let (root, _queue, cx) = root(cx);
+            root.update(cx, |root, cx| {
+                root.select_home(Some(DM));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            root.update_in(cx, |root, window, cx| {
+                window.focus(&root.focus, cx);
+                root.finish_opening_editor(CHAT, window, cx);
+                assert!(root.focus.is_focused(window), "ignore stale requests");
+                root.finish_opening_editor(DM, window, cx);
+                assert!(root.composer.read(cx).focus_handle(cx).is_focused(window));
+                window.focus(&root.focus, cx);
+                root.finish_opening_editor(DM, window, cx);
+                assert!(root.focus.is_focused(window), "one request only");
+                root.keys.opening_editor = Some(DM);
+                root.keys.pointer_used();
+                root.finish_opening_editor(DM, window, cx);
+                assert!(root.focus.is_focused(window), "respect a subsequent click");
+            });
+        });
     }
 
     #[test]
