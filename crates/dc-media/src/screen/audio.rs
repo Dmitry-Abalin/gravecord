@@ -282,12 +282,18 @@ mod native {
                 stop,
                 broken,
             };
-            result.recv_timeout(Duration::from_secs(4)).map_err(|_| {
-                Error::unavailable(
+            match result.recv_timeout(Duration::from_secs(4)) {
+                Ok(Ok(())) => Ok(running),
+                // The system's answer, such as access denied for a process it will not let be captured.
+                Ok(Err(error)) => Err(Error::unavailable(format!(
+                    "Process loopback refused: {} ({:#010x})",
+                    error.message(),
+                    error.code().0
+                ))),
+                Err(_) => Err(Error::unavailable(
                     "Echo-free system audio could not start; Windows build 20348 or newer is required",
-                )
-            })?;
-            Ok(running)
+                )),
+            }
         }
 
         pub(super) fn failing(&self) -> bool {
@@ -346,10 +352,13 @@ mod native {
         }
     }
 
+    /// What a capture that never ran answers its starter: running, or why the system refused it.
+    type Started = SyncSender<windows::core::Result<()>>;
+
     fn run(
         stop: &AtomicBool,
         callback: &mut Callback,
-        started: SyncSender<()>,
+        started: Started,
         mode: Mode,
         broken: &AtomicU32,
     ) -> windows::core::Result<()> {
@@ -360,6 +369,9 @@ mod native {
         let result = keep_capturing(stop, &mut started, mode, RESTART_DELAY, broken, |started| {
             capture(stop, callback, started, mode, broken)
         });
+        if let (Err(error), Some(started)) = (&result, started.take()) {
+            let _ = started.try_send(Err(error.clone()));
+        }
         // SAFETY: matches the CoInitializeEx above, after every COM object of `capture` was dropped.
         unsafe { CoUninitialize() };
         result
@@ -409,7 +421,7 @@ mod native {
     fn capture(
         stop: &AtomicBool,
         callback: &mut Callback,
-        started: &mut Option<SyncSender<()>>,
+        started: &mut Option<Started>,
         mode: Mode,
         broken: &AtomicU32,
     ) -> windows::core::Result<()> {
@@ -502,7 +514,7 @@ mod native {
         // SAFETY: Start/Stop bracket the packet loop on this thread.
         unsafe { client.Start()? };
         if let Some(started) = started.take() {
-            let _ = started.try_send(());
+            let _ = started.try_send(Ok(()));
         }
         let attempts = broken.swap(0, Ordering::AcqRel);
         if attempts > 0 {

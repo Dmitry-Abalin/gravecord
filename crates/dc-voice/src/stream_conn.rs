@@ -571,6 +571,83 @@ const FRAME_QUEUE: usize = 8;
 const HOLD_AT: usize = 2;
 /// Longest stream audio backlog before the oldest frame goes.
 const AUDIO_BACKLOG: usize = 1920 * 6;
+/// A soundshare frame's 48 kHz ticks per channel (20 ms).
+const SOUNDSHARE_FRAME: u32 = rtp::FRAME_SAMPLES;
+/// How far behind the wall clock the soundshare's RTP clock may fall before it moves on: three frames, more than a
+/// late tick and the capture's packet size together.
+const SOUNDSHARE_DRIFT: u32 = 3 * SOUNDSHARE_FRAME;
+
+/// The soundshare's RTP clock. A process loopback delivers nothing while its target is silent (a paused video, a quiet
+/// moment in a game), so counting only the frames sent leaves every later frame stamped as older than it is, by all the
+/// silence so far. A watcher's jitter buffer then reads each pause as that much network delay and grows its playout
+/// delay to match. RTP timestamps follow the sampling instant (RFC 3550 section 5.1): after a pause the clock moves on
+/// by the time that passed, in whole frames, and the sender report pairs its wall time with the RTP time of now.
+#[derive(Debug)]
+struct SoundshareClock {
+    next: u32,
+    /// When the last frame went, and its timestamp.
+    last: Option<(Instant, u32)>,
+    /// For the stream tally: pauses the clock moved on across, and the longest wait between two sends (a burst after
+    /// a late tick shows here) since the tally last read them.
+    jumps: u32,
+    longest_wait: Duration,
+}
+
+impl SoundshareClock {
+    fn new(start: u32) -> Self {
+        Self {
+            next: start,
+            last: None,
+            jumps: 0,
+            longest_wait: Duration::ZERO,
+        }
+    }
+
+    /// The timestamp of a frame sent at `now` while `waiting` ticks per channel (this frame's included) wait to go:
+    /// the frame was captured that long before the newest sound.
+    fn stamp(&mut self, now: Instant, waiting: u32) -> u32 {
+        if let Some((at, last)) = self.last {
+            self.longest_wait = self.longest_wait.max(now.saturating_duration_since(at));
+            let newest = last
+                .wrapping_add(SOUNDSHARE_FRAME)
+                .wrapping_add(ticks(now.saturating_duration_since(at)));
+            let behind = newest.wrapping_sub(waiting).wrapping_sub(self.next);
+            // A wrapped (negative) difference means the clock is ahead of the sound: it never runs backwards.
+            if behind > SOUNDSHARE_DRIFT && behind < u32::MAX / 2 {
+                self.next = self
+                    .next
+                    .wrapping_add(behind / SOUNDSHARE_FRAME * SOUNDSHARE_FRAME);
+                self.jumps += 1;
+            }
+        }
+        let stamp = self.next;
+        self.next = self.next.wrapping_add(SOUNDSHARE_FRAME);
+        self.last = Some((now, stamp));
+        stamp
+    }
+
+    /// Pauses moved across and the longest wait between sends, in milliseconds, since the last call.
+    fn take_tally(&mut self) -> (u32, u64) {
+        let tally = (self.jumps, self.longest_wait.as_millis() as u64);
+        self.jumps = 0;
+        self.longest_wait = Duration::ZERO;
+        tally
+    }
+
+    /// The RTP time of `now` for a sender report, once a frame went.
+    fn now(&self, now: Instant) -> Option<u32> {
+        let (at, last) = self.last?;
+        Some(
+            last.wrapping_add(SOUNDSHARE_FRAME)
+                .wrapping_add(ticks(now.saturating_duration_since(at))),
+        )
+    }
+}
+
+/// 48 kHz ticks in `elapsed`.
+fn ticks(elapsed: Duration) -> u32 {
+    (elapsed.as_micros() * 48 / 1000) as u32
+}
 
 /// Drops a watched stream's audio queue, playout slot, and stream telemetry when its connection ends.
 struct ForgetAudio {
@@ -776,7 +853,7 @@ pub(crate) async fn run(
         false => None,
     };
     let mut audio_sequence: u16 = rand::random();
-    let mut audio_timestamp: u32 = rand::random();
+    let mut audio_clock_out = SoundshareClock::new(rand::random());
     let mut audio_speaking = false;
     let mut encoded = [0u8; 1275];
     let mut preview_at = Instant::now() + PREVIEW_FIRST;
@@ -1370,6 +1447,8 @@ pub(crate) async fn run(
                         let encoder = audio_encoder.as_mut().ok_or("Stream audio encoder missing")?;
                         let length = encoder.encode_float(&stereo, &mut encoded).map_err(|_| "Stream audio encoding failed")?;
                         let data = dave.encrypt(davey::MediaType::AUDIO, davey::Codec::OPUS, &encoded[..length]).map_err(|_| "DAVE stream audio encryption failed")?.into_owned();
+                        let waiting = (pending_audio.len() / 2 + 960) as u32;
+                        let audio_timestamp = audio_clock_out.stamp(now, waiting);
                         let header = rtp::header(audio_sequence, audio_timestamp, ssrc);
                         if let Some(crypto) = transport.as_mut() {
                             let wire = crypto.seal_soundshare(&header, &data, now)?;
@@ -1400,7 +1479,6 @@ pub(crate) async fn run(
                             }
                         }
                         audio_sequence = audio_sequence.wrapping_add(1);
-                        audio_timestamp = audio_timestamp.wrapping_add(rtp::FRAME_SAMPLES);
                     }
                     if !secure {
                         pending_audio.clear();
@@ -1446,7 +1524,7 @@ pub(crate) async fn run(
                                     ssrc,
                                     ntp_sec,
                                     ntp_frac,
-                                    last_audio_timestamp,
+                                    audio_clock_out.now(now).unwrap_or(last_audio_timestamp),
                                     outbound_audio_packets as u32,
                                     outbound_audio_bytes as u32,
                                 );
@@ -1552,6 +1630,7 @@ pub(crate) async fn run(
                     last_received = counts;
                     last_tally_at = now;
                     let decoded = (!sending).then(|| decoders.video_stats(owner)).flatten().unwrap_or_default();
+                    let (soundshare_clock_jumps, soundshare_longest_wait_ms) = audio_clock_out.take_tally();
                     let (stream_audio_underruns, stream_audio_trimmed) = playout.as_ref().map_or_else(
                         || hub.stream_audio_counts(owner),
                         |p| (p.stats_snapshot().stream_underruns, 0),
@@ -1602,6 +1681,8 @@ pub(crate) async fn run(
                         stream_audio_packets,
                         outbound_audio_packets,
                         soundshare_speaking = audio_speaking,
+                        soundshare_clock_jumps,
+                        soundshare_longest_wait_ms,
                         soundshare_failed = capture.as_ref().is_some_and(Capture::soundshare_failed),
                         repairs_sent = sender.as_ref().map_or(0, |sender| sender.repairs),
                         bitrate = sender.as_ref().map_or(0, VideoSender::bitrate),
@@ -2691,6 +2772,32 @@ impl SendWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Steady sound, even sent in late bursts, keeps 20 ms steps; a pause moves the clock on by the time it lasted.
+    #[test]
+    fn the_soundshare_clock_follows_the_wall_clock_across_silence() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let mut clock = SoundshareClock::new(u32::MAX - 960);
+        assert_eq!(clock.now(start), None);
+        assert_eq!(clock.stamp(ms(0), 960), u32::MAX - 960);
+        // A tick 70 ms late finds three frames and a part waiting: still one step each, wrapping.
+        let late: Vec<u32> = (0..3u32)
+            .map(|n| clock.stamp(ms(70), 960 * (3 - n) + 480))
+            .collect();
+        assert_eq!(late, [u32::MAX - 960 + 960, 959, 1919]);
+        // One second of silence, then sound again: the frame is stamped where the second put it.
+        let resumed = clock.stamp(ms(1070), 960);
+        assert_eq!(resumed, 1919 + 960 + 48_000 - 960);
+        assert_eq!(resumed % 960, 1919 % 960, "whole frames");
+        // The sender report's RTP time is now's, 100 ms after that frame began.
+        assert_eq!(clock.now(ms(1150)), Some(resumed + 960 + 80 * 48));
+        // A clock ahead of the sound (a burst of backlog) never runs backwards.
+        let next = clock.stamp(ms(1150), 960 * 20);
+        assert_eq!(next, resumed + 960);
+        assert_eq!(clock.take_tally(), (1, 1000), "one pause, a second long");
+        assert_eq!(clock.take_tally(), (0, 0));
+    }
 
     #[test]
     fn keyframes_are_asked_for_the_clip_buffer_only_while_clipping_and_at_most_every_ten_seconds() {
