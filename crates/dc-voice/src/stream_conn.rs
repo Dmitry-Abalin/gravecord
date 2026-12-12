@@ -1361,11 +1361,11 @@ pub(crate) async fn run(
                     let audio_open = secure && !controls.borrow().paused && sent_keyframe;
                     while audio_open && pending_audio.len() >= 1920 {
                         let stereo: Vec<f32> = pending_audio.drain(..1920).collect();
-                        if !audio_speaking {
-                            if !resuming {
-                                text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking_flags(2, ssrc)).await?;
-                            }
-                            audio_speaking = true;
+                        // Soundshare speaking goes out once the socket can take it; while it resumes, the next frame
+                        // tries again.
+                        if !audio_speaking && !resuming && ws.is_some() {
+                            text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking_flags(2, ssrc)).await?;
+                            audio_speaking = reconnect.is_none();
                         }
                         let encoder = audio_encoder.as_mut().ok_or("Stream audio encoder missing")?;
                         let length = encoder.encode_float(&stereo, &mut encoded).map_err(|_| "Stream audio encoding failed")?;
@@ -1598,6 +1598,11 @@ pub(crate) async fn run(
                         decoder_restarts = received.decoder_restarts,
                         stream_audio_underruns,
                         stream_audio_trimmed,
+                        stream_audio_ssrc = stream_audio_ssrc.unwrap_or(0),
+                        stream_audio_packets,
+                        outbound_audio_packets,
+                        soundshare_speaking = audio_speaking,
+                        soundshare_failed = capture.as_ref().is_some_and(Capture::soundshare_failed),
                         repairs_sent = sender.as_ref().map_or(0, |sender| sender.repairs),
                         bitrate = sender.as_ref().map_or(0, VideoSender::bitrate),
                         "stream packet tally"

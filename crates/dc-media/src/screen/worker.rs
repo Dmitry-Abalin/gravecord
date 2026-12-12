@@ -205,8 +205,12 @@ impl Worker {
                 None => AudioCapture::start(audio),
             };
             match started {
-                Ok(capture) => worker._audio = Some(capture),
-                Err(_) => {
+                Ok(capture) => {
+                    tracing::info!(window_pid = ?pid, target = ?target, "stream audio capture started");
+                    worker._audio = Some(capture);
+                }
+                Err(error) => {
+                    tracing::warn!(window_pid = ?pid, target = ?target, %error, "stream audio capture did not start");
                     worker
                         .state
                         .soundshare_failed
@@ -316,9 +320,14 @@ impl Worker {
         self.state.fell_back.load(Ordering::Acquire)
     }
 
-    /// Whether system audio capture failed to start while video capture kept running (`1001`).
+    /// Whether system audio capture failed to start, or broke and is being opened again, while video capture kept
+    /// running (`1001`).
     pub fn soundshare_failed(&self) -> bool {
         self.state.soundshare_failed.load(Ordering::Acquire)
+            || self
+                ._audio
+                .as_ref()
+                .is_some_and(|audio| audio.finished() || audio.failing())
     }
 
     /// Frames the capture API delivered that the pacing gate accepted.

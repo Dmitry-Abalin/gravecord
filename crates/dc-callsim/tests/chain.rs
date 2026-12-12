@@ -245,3 +245,77 @@ fn repairs_continue_after_an_op_12_moves_the_retransmission_ssrc_mid_stream() {
         sim.connections() == 0
     });
 }
+
+/// The sharer's stream audio reaches a viewer: the sound goes out on the stream connection's audio SSRC, the op 12
+/// that announces the video names that SSRC, and the viewer plays it. Checked for the first viewer and for one that
+/// starts watching after the sound has already been flowing.
+#[test]
+fn a_viewer_hears_the_stream_audio_of_the_sharer() {
+    let sim = Sim::start(
+        Setup {
+            me: 1000,
+            my_session: "test-session".into(),
+            guild: 0,
+            channel: 3003,
+            people: vec![2001, 2002, 2003],
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    sim.peer_add("a", false);
+    sim.peer_add("b", false);
+    sim.peer_add("c", false);
+    wait(
+        "every participant connects",
+        Duration::from_secs(15),
+        || sim.peer_connected("a") && sim.peer_connected("b") && sim.peer_connected("c"),
+    );
+    let tone = dc_voice::sim::plan(&sim.peer_session("b").unwrap())
+        .share_tone_hz
+        .expect("b's share carries a tone");
+    let heard = |name: &str| {
+        let session = sim.peer_session(name).unwrap();
+        dc_voice::sim::report(&session)
+            .tones
+            .iter()
+            .find(|(hz, _)| *hz == tone)
+            .map_or(0.0, |(_, level)| *level)
+    };
+
+    sim.peer_stream_start("b", 320, 180, 30, dc_media::sim::Content::Motion);
+    std::thread::sleep(Duration::from_millis(300));
+    sim.peer_watch("a", "b");
+    wait(
+        "a's first picture of b's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("a", "b", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+    wait("a hears b's stream audio", Duration::from_secs(10), || {
+        heard("a") > 0.02
+    });
+
+    // c starts watching once b's sound has long been going out.
+    std::thread::sleep(Duration::from_secs(2));
+    sim.peer_watch("c", "b");
+    wait(
+        "c's first picture of b's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("c", "b", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+    wait("c hears b's stream audio", Duration::from_secs(10), || {
+        heard("c") > 0.02
+    });
+
+    sim.peer_leave("a");
+    sim.peer_leave("b");
+    sim.peer_leave("c");
+    wait("every connection closes", Duration::from_secs(10), || {
+        sim.connections() == 0
+    });
+}
