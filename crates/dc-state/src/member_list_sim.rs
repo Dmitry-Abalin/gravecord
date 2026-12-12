@@ -22,6 +22,8 @@ pub enum Channels {
     Replace,
     /// The map changes only the channels it names: a channel left out keeps its ranges, and `{}` changes nothing.
     Merge,
+    /// A map that names a channel is the whole subscription, and `{}` changes nothing.
+    ReplaceUnlessEmpty,
 }
 
 /// Which ranges count as joined or left.
@@ -114,6 +116,8 @@ impl MemberListSim {
         });
         let next: HashMap<Id, Vec<Range>> = match self.channels_model {
             Channels::Replace => sent.collect(),
+            Channels::ReplaceUnlessEmpty if channels.is_empty() => self.channels.clone(),
+            Channels::ReplaceUnlessEmpty => sent.collect(),
             Channels::Merge => {
                 let mut next = self.channels.clone();
                 next.extend(sent);

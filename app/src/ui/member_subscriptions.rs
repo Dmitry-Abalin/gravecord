@@ -331,9 +331,9 @@ impl Root {
 
     /// The memory trim of the member lists (`dc_state::guild_subscriptions::trim_member_lists`): the open guild
     /// keeps its open channel's list and the guild of any channel shown in `SidebarChat` keeps the list it shows. A
-    /// channel stays subscribed exactly when the list it reads is kept, so a channel that reads the shown list (any
-    /// channel @everyone sees, beside the open one) keeps its ranges and no `INVALIDATE` reaches the shown rows. The
-    /// other lists stay while they hold rows, until the gateway invalidates them.
+    /// channel of a guild with a kept list stays subscribed exactly when it reads that list, so a channel that reads
+    /// the shown list (any channel @everyone sees, beside the open one) keeps its ranges and no `INVALIDATE` reaches
+    /// the shown rows. A guild's channels are never all dropped, and the other lists stay while they hold rows.
     pub(super) fn prune_inactive_member_lists(&mut self) {
         let mut keep_lists = std::collections::HashMap::new();
         if let Some((guild_id, list_id)) = self.open_list_id() {

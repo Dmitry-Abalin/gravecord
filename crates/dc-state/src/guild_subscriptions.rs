@@ -367,10 +367,17 @@ impl GuildSubscriptions {
 
 /// The memory trim of the member lists and their ranges (the official keeps every list of every guild). For each
 /// guild, `keep` names the one list that stays whatever it holds: the open channel's, or the one a guild shown
-/// elsewhere reads. A channel stays subscribed exactly when `list_of(guild, channel)` is that list, so a channel
-/// beside the open one that reads the shown list keeps its ranges; the others are unsubscribed. Every other list
-/// stays while it holds a row, until the gateway's INVALIDATE takes them back. Returns true when subscription
-/// changes wait to be sent.
+/// elsewhere reads. In such a guild a channel stays subscribed exactly when `list_of(guild, channel)` is that list,
+/// so a channel beside the open one that reads the shown list keeps its ranges, and the others are unsubscribed.
+///
+/// A guild's channels are never all dropped, as 661670 drops them only when the connection closes or goes idle: how
+/// the gateway takes an emptied `channels` map is not recorded, and if it keeps the channels it held, opening the
+/// guild again would send a map without the channels beside the open one, whose INVALIDATE blanks the open list
+/// while the open channel's own ranges look unchanged. So a guild with no kept list, or with no channel that reads
+/// it, keeps its channels and its lists.
+///
+/// Every list that is not kept stays while it holds a row, until the gateway's INVALIDATE takes the rows back.
+/// Returns true when subscription changes wait to be sent.
 pub fn trim_member_lists(
     lists: &mut crate::member_list::MemberLists,
     subscriptions: &mut GuildSubscriptions,
@@ -378,9 +385,23 @@ pub fn trim_member_lists(
     list_of: impl Fn(Id, Id) -> Option<String>,
 ) -> bool {
     lists.retain_kept_or_sent(keep);
-    subscriptions.retain_member_list_channels(|guild, channel| {
+    let reads_kept = |guild: Id, channel: Id| {
         keep.get(&guild)
             .is_some_and(|kept| list_of(guild, channel).as_deref() == Some(kept.as_str()))
+    };
+    let whole: std::collections::HashSet<Id> = subscriptions
+        .guilds
+        .iter()
+        .filter(|known| {
+            !known
+                .channels
+                .iter()
+                .any(|(channel, _)| reads_kept(known.id, *channel))
+        })
+        .map(|known| known.id)
+        .collect();
+    subscriptions.retain_member_list_channels(|guild, channel| {
+        whole.contains(&guild) || reads_kept(guild, channel)
     })
 }
 
@@ -855,7 +876,11 @@ mod tests {
     /// gateway may answer. The rows on screen are sent once the wire is quiet.
     #[test]
     fn switching_servers_and_scrolling_keeps_every_row_in_view() {
-        for channels in [Channels::Replace, Channels::Merge] {
+        for channels in [
+            Channels::Replace,
+            Channels::Merge,
+            Channels::ReplaceUnlessEmpty,
+        ] {
             for ops in [Ops::PerChannel, Ops::PerList] {
                 let model = format!("{channels:?}/{ops:?}");
                 let mut client = Client::new(channels, ops);
