@@ -509,12 +509,32 @@ fn apply_occlusion_transition(root: &Entity<Root>, occluded: bool, cx: &mut App)
     tracing::debug!(occluded, "main window occlusion changed");
     super::motion::set_window_visible(effective_shown());
     sync_main_window_occluded(occluded, cx);
-    root.update(cx, |root, cx| {
-        root.update_power_mode(cx);
-        if !occluded && SHOWN.get() {
-            cx.notify();
+    let hide = HIDES.get() + 1;
+    HIDES.set(hide);
+    if occluded && SHOWN.get() {
+        HIDDEN_AT.set(Some(Instant::now()));
+        let game_running = root.update(cx, |root, cx| {
+            root.update_power_mode(cx);
+            root.release_memory(Hidden, cx);
+            root.game_mode_active()
+        });
+        schedule_hidden_purge(
+            root.downgrade(),
+            hide,
+            hidden_purge_after(game_running),
+            cx,
+        );
+    } else {
+        if effective_shown() {
+            HIDDEN_AT.set(None);
         }
-    });
+        root.update(cx, |root, cx| {
+            root.update_power_mode(cx);
+            if !occluded && SHOWN.get() {
+                cx.notify();
+            }
+        });
+    }
 }
 
 /// Capture runs only: the id of the main window `watch_window` registered.
@@ -544,6 +564,12 @@ pub(crate) fn harness_occlude(occluded: bool, cx: &mut App) {
 pub(crate) fn on_window_focused(window: &Window) -> bool {
     stop_occlusion_poll();
     let was_occluded = OCCLUDED.replace(false);
+    if was_occluded {
+        HIDES.set(HIDES.get() + 1);
+        if SHOWN.get() {
+            HIDDEN_AT.set(None);
+        }
+    }
     super::motion::set_window_visible(effective_shown());
     if !crate::storage::is_capture_run() {
         window.set_occluded(false);
@@ -573,6 +599,23 @@ pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, window: &Window, cx: &
     super::motion::set_window_visible(effective_shown());
     if !crate::storage::is_capture_run() {
         window.set_occluded(occluded);
+    }
+    if !was_occluded && occluded && SHOWN.get() {
+        let hide = HIDES.get() + 1;
+        HIDES.set(hide);
+        HIDDEN_AT.set(Some(Instant::now()));
+        if let Some(root) = weak.upgrade() {
+            let game_running = root.update(cx, |root, cx| {
+                root.release_memory(Hidden, cx);
+                root.game_mode_active()
+            });
+            schedule_hidden_purge(
+                root.downgrade(),
+                hide,
+                hidden_purge_after(game_running),
+                cx,
+            );
+        }
     }
     let poll_gen = OCCLUSION_POLL_GEN.get().wrapping_add(1);
     OCCLUSION_POLL_GEN.set(poll_gen);
@@ -662,7 +705,7 @@ fn schedule_hidden_trim_and_detach(hide: u64, cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(HIDDEN_DETACH_AFTER).await;
         cx.update(|cx| {
-            if !should_run_hidden_detach(hide, HIDES.get(), SHOWN.get()) {
+            if !should_run_hidden_detach(hide, HIDES.get(), effective_shown()) {
                 return;
             }
             super::memory_trim::trim_gpui_buffers(cx);
@@ -917,6 +960,17 @@ impl Root {
             self.clear_go_live_thumbnails(cx);
             self.release_idle_paused_videos(true, cx);
             dc_media::trim_scratch();
+            crate::themes::release_backdrop_cache();
+            if self.settings.is_none() || matches!(reason, HiddenAgain | Critical) {
+                let dropped_previews = self.images.evict_matching_to_budget(
+                    &pre_release_protected,
+                    0,
+                    |key, _| key.starts_with("theme:preview:"),
+                );
+                for key in dropped_previews {
+                    self.requested.remove(&key);
+                }
+            }
         }
         let redraw = redraws(reason);
         let trim_now = trims_gpui_immediately(reason);
@@ -947,7 +1001,7 @@ impl Root {
 
     /// Shortens an active hidden-purge timer to [`HIDDEN_PURGE_GAME_AFTER`] when a game launches while hidden.
     pub(crate) fn on_game_mode_changed(&mut self, playing: bool, cx: &mut Context<Self>) {
-        if !playing || SHOWN.get() || !enabled() {
+        if !playing || effective_shown() || !enabled() {
             return;
         }
         let hide = HIDES.get();

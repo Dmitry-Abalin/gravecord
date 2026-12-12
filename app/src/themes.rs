@@ -408,6 +408,11 @@ fn sync_flags_locked(rt: &ThemeRuntime) {
     }
 }
 
+pub fn release_backdrop_cache() {
+    let mut rt = lock_rt();
+    rt.backdrop_cache.clear();
+}
+
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
@@ -1223,9 +1228,7 @@ pub fn backdrop_image(
         build_gradient_render_image(grad)?
     };
 
-    if rt.backdrop_cache.len() >= 2 {
-        rt.backdrop_cache.remove(0);
-    }
+    rt.backdrop_cache.clear();
     rt.backdrop_cache.push(BackdropCache {
         key: cache_key,
         image: rendered.clone(),
