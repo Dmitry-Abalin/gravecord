@@ -222,41 +222,32 @@ impl GuildSubscriptions {
             .unwrap_or_default()
     }
 
-    /// Clears member-list channel range subscriptions for guilds outside `keep_guilds` and, when
-    /// `active_channel` is given for a kept guild, drops every other channel's ranges in that guild.
-    /// Enqueues updated `channels` maps so the gateway stops pushing background `GUILD_MEMBER_LIST_UPDATE`
-    /// events and re-syncs cleanly when the user revisits those servers or channels.
+    /// Drops the member list ranges of every channel `keep(guild, channel)` refuses and enqueues each changed
+    /// guild's `channels` map, so the gateway stops pushing `GUILD_MEMBER_LIST_UPDATE` for lists the client no
+    /// longer keeps, and selecting such a channel again subscribes it from the start.
+    ///
+    /// The gateway answers a dropped channel with `INVALIDATE` of its ranges on that channel's member list, even
+    /// when another subscribed channel reads the same list. So `keep` must keep every channel whose list is still
+    /// shown, and refuse exactly the channels whose list the store drops: a dropped list whose channel stays
+    /// subscribed is never sent whole again (its ranges look unchanged), and only its group headers come back.
     /// Returns `true` when at least one pending gateway update was enqueued.
-    pub fn prune_member_list_channels(
-        &mut self,
-        keep_guilds: &std::collections::HashSet<Id>,
-        active_channel: Option<(Id, Id)>,
-    ) -> bool {
+    pub fn retain_member_list_channels(&mut self, mut keep: impl FnMut(Id, Id) -> bool) -> bool {
         let mut updates: Vec<(Id, Value)> = Vec::new();
         let mut drop_pending_channels: Vec<Id> = Vec::new();
         for known in &mut self.guilds {
             if known.channels.is_empty() {
                 continue;
             }
-            if !keep_guilds.contains(&known.id) {
-                known.channels.clear();
-                if known.subscribed {
-                    updates.push((known.id, json!({})));
-                } else {
-                    drop_pending_channels.push(known.id);
-                }
-            } else if let Some((active_guild, active_ch)) = active_channel
-                && known.id == active_guild
-            {
-                let before = known.channels.len();
-                known.channels.retain(|(ch, _)| *ch == active_ch);
-                if known.channels.len() != before {
-                    if !known.subscribed && known.channels.is_empty() {
-                        drop_pending_channels.push(known.id);
-                    } else {
-                        updates.push((known.id, known.channels_value()));
-                    }
-                }
+            let guild = known.id;
+            let before = known.channels.len();
+            known.channels.retain(|(channel, _)| keep(guild, *channel));
+            if known.channels.len() == before {
+                continue;
+            }
+            if !known.subscribed && known.channels.is_empty() {
+                drop_pending_channels.push(guild);
+            } else {
+                updates.push((guild, known.channels_value()));
             }
         }
         for guild in drop_pending_channels {
@@ -571,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_member_list_channels_unsubscribes_inactive_guilds_and_channels() {
+    fn retain_member_list_channels_unsubscribes_inactive_guilds_and_channels() {
         let mut subscriptions = GuildSubscriptions::default();
         subscriptions.subscribe_guild(1);
         subscriptions.subscribe_channel(1, 10, &DEFAULT_RANGES, true);
@@ -580,8 +571,13 @@ mod tests {
         subscriptions.subscribe_channel(2, 20, &DEFAULT_RANGES, true);
         assert!(subscriptions.take_pending().is_some());
 
-        let keep = std::collections::HashSet::from([1]);
-        assert!(subscriptions.prune_member_list_channels(&keep, Some((1, 11))));
+        // Nothing refused: nothing to send.
+        assert!(!subscriptions.retain_member_list_channels(|_, _| true));
+        assert!(subscriptions.take_pending().is_none());
+        assert!(
+            subscriptions
+                .retain_member_list_channels(|guild, channel| { guild == 1 && channel == 11 })
+        );
         let pending = subscriptions.take_pending().expect("pending prune");
         assert_eq!(pending["1"]["channels"], json!({"11": [[0, 99]]}));
         assert_eq!(pending["2"]["channels"], json!({}));
@@ -591,5 +587,160 @@ mod tests {
 
         // Returning to guild 2 re-subscribes cleanly even with `only_if_new = true`.
         assert!(subscriptions.subscribe_channel(2, 20, &DEFAULT_RANGES, true));
+    }
+
+    /// The member list each channel of the replayed guild reads: channels 10 and 11 are seen by @everyone, channel
+    /// 12 by a role only.
+    fn list_of(channel: Id) -> String {
+        if channel == 12 { "777" } else { "everyone" }.to_owned()
+    }
+
+    /// The client half of a replay: subscriptions and member lists, against the simulated gateway.
+    struct Client {
+        subscriptions: GuildSubscriptions,
+        lists: crate::member_list::MemberLists,
+        gateway: crate::member_list_sim::MemberListSim,
+    }
+
+    impl Client {
+        fn apply(&mut self, updates: Vec<Value>) {
+            for update in updates {
+                self.lists.apply(1, &update);
+            }
+        }
+
+        fn flush(&mut self) {
+            if let Some(pending) = self.subscriptions.take_pending() {
+                let updates = self.gateway.answer(&pending, list_of);
+                self.apply(updates);
+            }
+        }
+
+        fn select(&mut self, channel: Id) {
+            self.subscriptions.subscribe_guild(1);
+            self.subscriptions
+                .subscribe_channel(1, channel, &DEFAULT_RANGES, true);
+            self.lists.show(1, &list_of(channel));
+            self.flush();
+        }
+
+        fn scroll(&mut self, channel: Id, y: f32) {
+            let ranges = ranges_for(y, 900., 42.);
+            if self
+                .subscriptions
+                .subscribe_channel(1, channel, &ranges, false)
+            {
+                self.flush();
+            }
+        }
+
+        /// The memory trim: the shown list is the only one kept, and with it the channels that read it.
+        fn trim(&mut self, shown: &str) {
+            self.lists
+                .retain_active(&std::collections::HashMap::from([(1, shown.to_owned())]));
+            if self
+                .subscriptions
+                .retain_member_list_channels(|guild, channel| {
+                    guild == 1 && list_of(channel) == shown
+                })
+            {
+                self.flush();
+            }
+        }
+
+        /// The rows of `first..=last` in the shown list that are not sent.
+        fn unsent(&self, first: usize, last: usize) -> Vec<usize> {
+            let list = self.lists.get(&1).expect("the shown list");
+            (first..=last.min(list.rows.len() - 1))
+                .filter(|&index| list.rows[index] == crate::member_list::Row::Unknown)
+                .collect()
+        }
+    }
+
+    fn client() -> Client {
+        Client {
+            subscriptions: GuildSubscriptions::default(),
+            lists: crate::member_list::MemberLists::default(),
+            gateway: crate::member_list_sim::MemberListSim::new(1, 1000),
+        }
+    }
+
+    #[test]
+    fn scrolling_down_up_and_down_after_a_trim_keeps_every_row_in_view() {
+        let mut client = client();
+        client.select(10);
+        client.select(11);
+        client.select(12);
+        client.select(10);
+        assert!(client.unsent(0, 99).is_empty());
+        // Down to row 238, back to the top, down again.
+        client.scroll(10, 10000.);
+        assert!(client.unsent(200, 299).is_empty());
+        client.scroll(10, 0.);
+        client.scroll(10, 10000.);
+        assert!(client.unsent(200, 299).is_empty());
+        // The periodic trim while the list is scrolled: channel 11 reads the shown list and stays subscribed,
+        // channel 12's list goes and its channel with it.
+        client.trim("everyone");
+        assert_eq!(
+            client.subscriptions.ranges(1, 11),
+            Some(&DEFAULT_RANGES[..])
+        );
+        assert!(client.subscriptions.ranges(1, 12).is_none());
+        // The INVALIDATE that answers the dropped channel leaves its list without a row.
+        assert_eq!(
+            client
+                .lists
+                .list(1, "777")
+                .map_or(0, |list| list.rows.populated_len()),
+            0
+        );
+        // Up, down and up again: every row in view is sent each time.
+        client.scroll(10, 0.);
+        assert!(client.unsent(0, 99).is_empty());
+        client.scroll(10, 10000.);
+        assert!(client.unsent(0, 99).is_empty());
+        assert!(client.unsent(200, 299).is_empty());
+        client.scroll(10, 0.);
+        assert!(client.unsent(0, 99).is_empty());
+        // Back to channel 12: subscribed from the start, so its list is sent whole.
+        client.select(12);
+        assert!(client.unsent(0, 99).is_empty());
+    }
+
+    #[test]
+    fn unsubscribing_a_channel_that_reads_the_shown_list_blanks_its_rows() {
+        // What the trim did when it kept only the open channel: channel 11's INVALIDATE reaches the list channel 10
+        // shows, and channel 10's own ranges are unchanged, so nothing sends those rows again.
+        let mut client = client();
+        client.select(11);
+        client.select(10);
+        assert!(
+            client
+                .subscriptions
+                .retain_member_list_channels(|_, channel| channel == 10)
+        );
+        client.flush();
+        assert_eq!(client.unsent(1, 99).len(), 99);
+        client.scroll(10, 10000.);
+        client.scroll(10, 0.);
+        assert_eq!(client.unsent(1, 99).len(), 99);
+    }
+
+    #[test]
+    fn a_dropped_list_takes_its_channel_with_it() {
+        // No channel open in the server: the trim keeps the @everyone list only. Channel 12's list goes, and so must
+        // its subscription; kept, selecting the channel again would send nothing and the next update would rebuild
+        // the list from its groups alone.
+        let mut client = client();
+        client.select(12);
+        client.select(10);
+        client.lists.show(1, "everyone");
+        client.trim("everyone");
+        assert!(client.subscriptions.ranges(1, 12).is_none());
+        let updates = client.gateway.presence_change(list_of);
+        client.apply(updates);
+        client.select(12);
+        assert!(client.unsent(0, 99).is_empty());
     }
 }

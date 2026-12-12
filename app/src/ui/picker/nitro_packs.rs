@@ -623,7 +623,7 @@ impl Root {
             target,
             super::super::plugin_hooks::fake_nitro::emoji_bypass(),
             packs.as_ref(),
-            self.premium(),
+            self.account_premium(),
             id,
             animated,
             || self.custom_emoji_locked(id, animated),
@@ -1132,6 +1132,43 @@ mod tests {
             ),
             "a status emoji ignores the composer bypass"
         );
+    }
+
+    /// NoNitroUpsell's override reads a free account as Nitro for the upsells only: the lock takes the account's own
+    /// tier, so a pack emoji stays locked without real Tier 2 whichever of FakeNitro and NoNitroUpsell is on.
+    #[test]
+    fn a_pack_emoji_stays_locked_under_no_nitro_upsell_without_real_tier_2() {
+        use super::super::Target;
+        let mut store = EmojiPackStore::default();
+        store.apply_packs(&json!([{
+            "id": "p_good",
+            "name": "Wumpus & Friends",
+            "available": true,
+            "emojis": [{ "id": "101", "name": "wave", "animated": false, "available": true }]
+        }]));
+        let pack = "101".parse::<Id>().unwrap();
+        for (fake_nitro, no_upsell) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut state = crate::plugins::State::default();
+            state.set_enabled("FakeNitro", fake_nitro);
+            state.set_enabled("NoNitroUpsell", no_upsell);
+            let spoofed = super::super::super::plugin_hooks::premium_type_override_in(&state);
+            assert_eq!(spoofed, no_upsell.then_some(2));
+            for real in [None, Some(0), Some(1), Some(3)] {
+                assert!(
+                    Root::picker_lock(
+                        Target::Composer,
+                        fake_nitro,
+                        Some(&store),
+                        PremiumType::from_wire(real),
+                        pack,
+                        false,
+                        || false,
+                    ),
+                    "{fake_nitro} {no_upsell} {real:?}"
+                );
+            }
+        }
     }
 
     /// FakeNitro stops the lock for the composer only: the other targets send an emoji raw.

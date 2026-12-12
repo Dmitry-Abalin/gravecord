@@ -7,6 +7,7 @@
 //! without an audio stream advance cleanly on a monotonic [`Instant`] clock.
 
 use crate::video_container::{ContainerError, VideoTrack};
+use crate::video_source::{self, Index, ReadError, Source};
 use dc_media::{
     Picture,
     decode::{VideoCodec, VodConfig, VodDecoder},
@@ -14,7 +15,7 @@ use dc_media::{
 use dc_voice::voice_player::{self, Clip};
 use gpui::RenderImage;
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -27,6 +28,9 @@ const PREVIEW_AHEAD_100NS: i64 = 1_000_000;
 /// Maximum downloadable VOD MP4 size (100 MiB).
 pub(crate) const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 const DEFAULT_FRAME_SECS: f64 = 1.0 / 30.0;
+/// How much of a downloading video's sound is decoded before it starts playing (48 kHz samples): half a second, so the
+/// sound runs ahead of what is heard.
+const SOUND_HEAD_SAMPLES: usize = 24_000;
 const SEEK_END_EPSILON: f64 = 0.02;
 /// How long a Play waits for the audio engine to apply it before its status is believed anyway (a stuck engine). The
 /// first sound of a session opens the output device, which takes a few hundred milliseconds on some machines.
@@ -194,8 +198,38 @@ pub(crate) struct TickResult {
     pub needs_redraw: bool,
 }
 
+/// When each step of the worker's load was first reached, for the start's latency span.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LoadTimeline {
+    pub container: &'static str,
+    pub codec: &'static str,
+    pub backend: &'static str,
+    pub first_byte: Option<Instant>,
+    pub indexed: Option<Instant>,
+    pub decoder_open: Option<Instant>,
+    pub first_picture: Option<Instant>,
+    pub downloaded: Option<Instant>,
+    pub audio_ready: Option<Instant>,
+}
+
+/// A start being timed: from the play that began a load to its first picture on screen and its sound moving.
+#[derive(Clone, Copy, Debug)]
+struct StartSpan {
+    asked: Instant,
+    shown: Option<Instant>,
+    audio: Option<Instant>,
+}
+
+/// How long a start span waits for its picture and sound before it is reported with what it reached.
+const START_SPAN_GIVE_UP: Duration = Duration::from_secs(120);
+
 struct WorkerShared {
     status: LoadStatus,
+    timeline: LoadTimeline,
+    /// The file the worker plays, as it arrives.
+    source: Option<Arc<Source>>,
+    /// The file has a sound track: the picture waits for the sound before its clock runs.
+    audio_expected: bool,
     preloaded: Option<Arc<Vec<u8>>>,
     /// Weak reference to the worker's downloaded file buffer so another player for the same URL (e.g. Lightbox)
     /// can reuse the bytes without re-downloading or extending their lifetime.
@@ -235,6 +269,9 @@ impl WorkerShared {
     fn new(preloaded: Option<Arc<Vec<u8>>>) -> Self {
         Self {
             status: LoadStatus::Idle,
+            timeline: LoadTimeline::default(),
+            source: None,
+            audio_expected: false,
             preloaded,
             live_bytes: std::sync::Weak::new(),
             adapter_luid: None,
@@ -262,6 +299,14 @@ impl WorkerShared {
             shutdown: false,
             #[cfg(feature = "capture")]
             forced_clock_secs: None,
+        }
+    }
+
+    /// Counts a picture put in the ring, and stamps the first.
+    fn picture_pushed(&mut self) {
+        self.decoded_frames += 1;
+        if self.timeline.first_picture.is_none() {
+            self.timeline.first_picture = Some(Instant::now());
         }
     }
 
@@ -309,10 +354,13 @@ pub(crate) struct VodPlayer {
     av: AvClock,
     epoch: Instant,
     worker: Option<std::thread::JoinHandle<()>>,
+    start_span: Option<StartSpan>,
     #[cfg(test)]
     test_engine: Option<Arc<voice_player::Engine>>,
     #[cfg(test)]
     last_applied_output: Option<(f32, bool)>,
+    #[cfg(test)]
+    last_start: Option<(StartSpan, LoadTimeline)>,
 }
 
 impl VodPlayer {
@@ -346,10 +394,13 @@ impl VodPlayer {
             av: AvClock::default(),
             epoch: Instant::now(),
             worker: None,
+            start_span: None,
             #[cfg(test)]
             test_engine: None,
             #[cfg(test)]
             last_applied_output: None,
+            #[cfg(test)]
+            last_start: None,
         }
     }
 
@@ -519,7 +570,12 @@ impl VodPlayer {
             .shared
             .lock()
             .ok()
-            .and_then(|shared| shared.live_bytes.upgrade())
+            .and_then(|shared| {
+                shared
+                    .live_bytes
+                    .upgrade()
+                    .or_else(|| shared.source.as_ref()?.whole())
+            })
     }
 
     /// Shuts down an idle paused `dc-video-vod` worker, its decoder, decoded lookahead ring, and decoded audio clip
@@ -551,6 +607,9 @@ impl VodPlayer {
                 };
                 WorkerShared {
                     status,
+                    timeline: LoadTimeline::default(),
+                    source: None,
+                    audio_expected: false,
                     preloaded: shared.preloaded.clone(),
                     live_bytes: std::sync::Weak::new(),
                     adapter_luid: shared.adapter_luid,
@@ -747,6 +806,13 @@ impl VodPlayer {
                 shared.late_before = None;
             }
             self.frame_stale = self.current_frame.is_some();
+        }
+        if self.current_frame.is_none() && self.start_span.is_none() {
+            self.start_span = Some(StartSpan {
+                asked: Instant::now(),
+                shown: None,
+                audio: None,
+            });
         }
         self.start_load();
         if restart {
@@ -960,6 +1026,7 @@ impl VodPlayer {
             seek_gen,
             pending_seek,
             forced_clock,
+            sound_pending,
         ) = match self.sync.shared.lock() {
             Ok(mut shared) => {
                 retired.append(&mut shared.retired);
@@ -986,6 +1053,7 @@ impl VodPlayer {
                     shared.seek_generation,
                     shared.pending_seek_secs.is_some(),
                     forced,
+                    shared.audio_expected && !shared.audio_done && shared.audio.is_none(),
                 )
             }
             Err(_) => {
@@ -1080,9 +1148,9 @@ impl VodPlayer {
                 }
             }
         } else if self.playing {
-            if !matches!(status, LoadStatus::Ready) {
-                // Still loading: whether there is sound is not known yet, and nothing plays, so time stands still
-                // until the media is ready instead of skipping its start.
+            if !matches!(status, LoadStatus::Ready) || sound_pending {
+                // Still loading (or the file's sound is still on its way): nothing plays, so time stands still until
+                // the media is ready instead of skipping its start or playing it silent.
                 self.clock_base_secs = self.position_secs;
                 self.clock_anchor = Some(Instant::now());
             } else if let Some(anchor) = self.clock_anchor {
@@ -1171,6 +1239,9 @@ impl VodPlayer {
         if wake_worker {
             self.sync.wake.notify_all();
         }
+        if self.start_span.is_some() {
+            self.update_start_span(has_audio, &status);
+        }
 
         let buffered = loaded_at.is_some_and(|at| {
             duration.is_some_and(|d| d >= 1.0) && at.elapsed() >= Duration::from_millis(400)
@@ -1196,6 +1267,64 @@ impl VodPlayer {
             position: self.position_secs,
             buffered,
             needs_redraw,
+        }
+    }
+
+    /// Stamps the start span's picture and sound, and reports it to the latency spans once both are in (or the sound
+    /// is known to be missing), when the load failed, or after [`START_SPAN_GIVE_UP`].
+    fn update_start_span(&mut self, has_audio: bool, status: &LoadStatus) {
+        let Some(mut span) = self.start_span else {
+            return;
+        };
+        let now = Instant::now();
+        if span.shown.is_none() && self.current_frame.is_some() {
+            span.shown = Some(now);
+        }
+        if span.audio.is_none() && has_audio && self.audio_started && self.engine_asked.is_none() {
+            let engine = self.audio_engine().status();
+            if engine.key.as_deref() == Some(&self.key) && engine.playing && engine.rendered > 0 {
+                span.audio = Some(now);
+            }
+        }
+        let (timeline, audio_done) = self
+            .sync
+            .shared
+            .lock()
+            .map(|shared| {
+                let mut timeline = shared.timeline;
+                if let Some(at) = shared.source.as_ref().and_then(|source| source.completed_at()) {
+                    timeline.downloaded = Some(at);
+                }
+                (timeline, shared.audio_done)
+            })
+            .unwrap_or_default();
+        let silent = audio_done && !has_audio;
+        let done = span.shown.is_some() && (span.audio.is_some() || silent);
+        let failed = matches!(status, LoadStatus::Failed(_));
+        if !(done || failed || now.saturating_duration_since(span.asked) >= START_SPAN_GIVE_UP) {
+            self.start_span = Some(span);
+            return;
+        }
+        self.start_span = None;
+        let since = |at: Option<Instant>| {
+            at.map(|at| at.saturating_duration_since(span.asked).as_secs_f64() * 1000.0)
+        };
+        crate::latency::video_started(crate::latency::VideoRecord {
+            seq: 0,
+            container: timeline.container,
+            codec: timeline.codec,
+            backend: timeline.backend,
+            first_byte_ms: since(timeline.first_byte),
+            indexed_ms: since(timeline.indexed),
+            decoder_ms: since(timeline.decoder_open),
+            first_picture_ms: since(timeline.first_picture),
+            shown_ms: since(span.shown),
+            audio_ms: since(span.audio),
+            downloaded_ms: since(timeline.downloaded),
+        });
+        #[cfg(test)]
+        {
+            self.last_start = Some((span, timeline));
         }
     }
 
@@ -1255,40 +1384,195 @@ impl Drop for VodPlayer {
     }
 }
 
-fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
-    let bytes = {
-        let preloaded = sync
-            .shared
-            .lock()
-            .ok()
-            .and_then(|shared| shared.preloaded.clone());
-        match preloaded {
-            Some(bytes) => Ok(bytes),
-            None => fetch_video_bytes(&url).map(Arc::new),
-        }
+/// Closes a worker's file when the worker ends, so its fetches stop.
+struct CloseOnExit(Arc<Source>);
+
+impl Drop for CloseOnExit {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Ends the load with `reason`, letting go of the part of the file that arrived.
+fn fail(sync: &SyncState, reason: String) {
+    if let Ok(mut shared) = sync.shared.lock() {
+        shared.status = LoadStatus::Failed(reason);
+        shared.source = None;
+    }
+}
+
+/// The file a worker plays: in memory already (seeded bytes, a test or capture file), or fetched from `url` as it plays.
+fn open_source(url: &str, sync: &SyncState) -> Result<Arc<Source>, String> {
+    let preloaded = sync
+        .shared
+        .lock()
+        .ok()
+        .and_then(|shared| shared.preloaded.clone());
+    if let Some(bytes) = preloaded {
+        return Ok(Source::complete(bytes));
+    }
+    #[cfg(any(test, feature = "capture"))]
+    if (cfg!(test) || crate::storage::is_capture_run())
+        && let Some(path) = url.strip_prefix("file:")
+    {
+        let local = path.trim_start_matches("//");
+        return std::fs::read(local)
+            .map(|bytes| Source::complete(Arc::new(bytes)))
+            .map_err(|error| format!("file read failed: {error}"));
+    }
+    let source = Source::pending();
+    video_source::fetch(url, &source, MAX_VIDEO_BYTES)?;
+    Ok(source)
+}
+
+/// The number of sound tracks in an MP4 header.
+fn sound_tracks(header: &[u8]) -> usize {
+    use crate::spinner::{boxes, child, path};
+    let Some(moov) = child(header, b"moov") else {
+        return 0;
     };
-    let bytes = match bytes {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            if let Ok(mut shared) = sync.shared.lock() {
-                shared.status = LoadStatus::Failed(error);
+    boxes(moov)
+        .into_iter()
+        .filter(|entry| &entry.kind == b"trak")
+        .filter(|trak| {
+            path(trak.payload, &[b"mdia", b"hdlr"]).and_then(|hdlr| hdlr.get(8..12)) == Some(b"soun")
+        })
+        .count()
+}
+
+/// Gives the decoded sound to the player.
+fn publish_sound(sync: &SyncState, clip: &Arc<Clip>) {
+    if let Ok(mut shared) = sync.shared.lock()
+        && !shared.shutdown
+    {
+        shared.timeline.audio_ready.get_or_insert_with(Instant::now);
+        shared.audio = Some(Arc::clone(clip));
+    }
+}
+
+/// Decodes a video's sound on its own thread: as the file downloads when it is an MP4 with one AAC track (the clip
+/// grows while it plays), else from the whole file once it is in. Opening the picture never waits for it.
+fn decode_sound(source: Arc<Source>, progressive: bool, capacity: usize, sync: Arc<SyncState>) {
+    let stopped = {
+        let sync = Arc::clone(&sync);
+        move || sync.shared.lock().map_or(true, |shared| shared.shutdown)
+    };
+    let mut done = false;
+    if progressive {
+        let capacity = capacity.min(dc_voice::sound::ATTACHMENT_MAX_SECONDS * 48_000);
+        let (clip, writer) = Clip::growing(capacity);
+        let clip = Arc::new(clip);
+        let mut published = false;
+        let reader = video_source::Reader::new(Arc::clone(&source), Arc::new(stopped.clone()));
+        let scanned = source.demux_len().map(|len| len as u64);
+        let decoded = dc_voice::sound::decode_stream(reader, scanned, |samples| {
+            writer.push(samples);
+            if !published && writer.len() >= SOUND_HEAD_SAMPLES {
+                publish_sound(&sync, &clip);
+                published = true;
             }
+            !stopped()
+        });
+        writer.finish();
+        if let Err(error) = decoded {
+            debug!("VOD streamed sound stopped: {error}");
+        }
+        if !writer.is_empty() {
+            if !published {
+                publish_sound(&sync, &clip);
+            }
+            done = true;
+        }
+    }
+    if !done
+        && let Ok(bytes) = source.whole_when_in(&stopped)
+    {
+        let audio = dc_clips::mp4::read_clip(&mut std::io::Cursor::new(bytes.as_slice()))
+            .ok()
+            .filter(|clip| !clip.audio.is_empty())
+            .map(|clip| clip.decode_mixed_mono(None))
+            .filter(|samples| !samples.is_empty())
+            .map(|samples| Arc::new(Clip::from_samples(samples)))
+            .or_else(|| Clip::from_shared_file(bytes).ok().map(Arc::new));
+        if let Some(clip) = audio {
+            publish_sound(&sync, &clip);
+        }
+    }
+    if let Ok(mut shared) = sync.shared.lock()
+        && !shared.shutdown
+    {
+        if let Some(clip_secs) = shared.audio.as_ref().map(|clip| clip.seconds())
+            && let Some(duration) = shared.duration_secs
+        {
+            shared.duration_secs = Some(duration.max(clip_secs));
+        }
+        shared.audio_done = true;
+    }
+}
+
+fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
+    let source = match open_source(&url, &sync) {
+        Ok(source) => source,
+        Err(error) => {
+            fail(&sync, error);
             return;
         }
     };
-    let codec = crate::mp4_info::read(&bytes);
+    let _close = CloseOnExit(Arc::clone(&source));
     if let Ok(mut shared) = sync.shared.lock() {
-        shared.media = Some(Arc::new(MediaInfo {
-            codec,
-            file_size: bytes.len(),
-        }));
-        shared.live_bytes = Arc::downgrade(&bytes);
+        shared.source = Some(Arc::clone(&source));
+    }
+    let shutdown = || sync.shared.lock().map_or(true, |shared| shared.shutdown);
+    let index = match source.index(&shutdown) {
+        Ok(index) => index,
+        Err(ReadError::Cancelled) => return,
+        Err(ReadError::Failed(error)) => {
+            fail(&sync, error);
+            return;
+        }
+    };
+    // Exactly one of these holds what the track is read from: the whole file, or its head (`ftyp`, `moov`) while the
+    // rest arrives.
+    let (whole, header, file_size) = match index {
+        Index::Whole(bytes) => {
+            let size = bytes.len();
+            (Some(bytes), Vec::new(), size)
+        }
+        Index::Moov { header, total } => (None, header, total),
+    };
+    let info_bytes: &[u8] = whole.as_deref().map_or(&header, Vec::as_slice);
+    let codec = crate::mp4_info::read(info_bytes);
+    let progressive_sound = whole.is_none()
+        && codec
+            .audio_codec
+            .as_deref()
+            .is_some_and(|codec| codec.starts_with("mp4a"))
+        && sound_tracks(&header) == 1;
+    let audio_expected = codec.audio_codec.is_some();
+    if let Ok(mut shared) = sync.shared.lock() {
+        shared.timeline.first_byte = source.first_byte();
+        shared.audio_expected = audio_expected;
+        shared.media = Some(Arc::new(MediaInfo { codec, file_size }));
+        if let Some(bytes) = &whole {
+            shared.live_bytes = Arc::downgrade(bytes);
+        }
         if shared.shutdown {
             return;
         }
     }
-    let track = match VideoTrack::read(&bytes) {
-        Ok(track) => track,
+    let track = match whole.as_deref() {
+        Some(bytes) => VideoTrack::read(bytes),
+        None => VideoTrack::read_mp4_moov(&header, file_size),
+    };
+    let track = match track {
+        Ok(track) => {
+            if let Ok(mut shared) = sync.shared.lock() {
+                shared.timeline.indexed.get_or_insert_with(Instant::now);
+                shared.timeline.container = track.container().label();
+                shared.timeline.codec = track.codec().label();
+            }
+            track
+        }
         Err(error) => {
             let reason = match error {
                 ContainerError::UnsupportedCodec { container, codec } => {
@@ -1299,47 +1583,48 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                 }
                 ContainerError::Malformed(msg) => format!("container error ({key}): {msg}"),
             };
-            if let Ok(mut shared) = sync.shared.lock() {
-                shared.status = LoadStatus::Failed(reason);
-            }
+            fail(&sync, reason);
             return;
         }
     };
-    // Decode the audio track in parallel on a separate thread using zero-copy `Arc<Vec<u8>>` so opening the
-    // video decoder and rendering frame 0 never wait on full-track audio decode.
+    // The sound decodes on its own thread so opening the video decoder and rendering frame 0 never wait on it.
     {
-        let audio_bytes = Arc::clone(&bytes);
+        let capacity = {
+            let (_, total_100ns, _) = track.vod_timing();
+            usize::try_from(total_100ns.max(0) / 10_000_000 + 1).unwrap_or(0) * 48_000
+        };
+        let audio_source = Arc::clone(&source);
         let audio_sync = Arc::clone(&sync);
-        if std::thread::Builder::new()
-            .name("dc-video-vod-audio".to_owned())
-            .spawn(move || {
-                let audio =
-                    dc_clips::mp4::read_clip(&mut std::io::Cursor::new(audio_bytes.as_slice()))
-                        .ok()
-                        .filter(|clip| !clip.audio.is_empty())
-                        .map(|clip| clip.decode_mixed_mono(None))
-                        .filter(|samples| !samples.is_empty())
-                        .map(|samples| Arc::new(Clip::from_samples(samples)))
-                        .or_else(|| Clip::from_shared_file(audio_bytes).ok().map(Arc::new));
-                if let Ok(mut shared) = audio_sync.shared.lock()
-                    && !shared.shutdown
-                {
-                    if let Some(clip) = audio {
-                        let clip_secs = clip.seconds();
-                        if let Some(dur) = shared.duration_secs {
-                            shared.duration_secs = Some(dur.max(clip_secs));
-                        }
-                        shared.audio = Some(clip);
-                    }
-                    shared.audio_done = true;
-                }
-            })
-            .is_err()
-            && let Ok(mut shared) = sync.shared.lock()
-        {
+        let spawned = if audio_expected || whole.is_some() {
+            std::thread::Builder::new()
+                .name("dc-video-vod-audio".to_owned())
+                .spawn(move || decode_sound(audio_source, progressive_sound, capacity, audio_sync))
+                .is_ok()
+        } else {
+            false
+        };
+        if !spawned && let Ok(mut shared) = sync.shared.lock() {
             shared.audio_done = true;
         }
     }
+    // A sample of the file: from memory, or once its bytes arrive. A newer seek or the player stopping cancels the
+    // wait.
+    let read_unit = |index: usize, generation: u64| -> Result<Vec<u8>, ReadError> {
+        if whole.is_some() {
+            return track.vod_sample(index).map_err(ReadError::Failed);
+        }
+        let (offset, len) = track
+            .sample_location(index)
+            .ok_or_else(|| ReadError::Failed("sample not found".to_owned()))?;
+        let cancel = || {
+            sync.shared.lock().map_or(true, |shared| {
+                shared.shutdown || shared.seek_generation != generation
+            })
+        };
+        source
+            .read(offset, len, &cancel, |raw| track.unit_from(index, raw))?
+            .map_err(ReadError::Failed)
+    };
     let (samples, total_100ns, reorder_depth) = {
         let (samples, total_100ns, reorder_depth) = track.vod_timing();
         (samples.to_vec(), total_100ns, reorder_depth)
@@ -1379,6 +1664,13 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         }
     };
     decoder.set_reorder(reorder_depth);
+    if let Ok(mut shared) = sync.shared.lock() {
+        shared
+            .timeline
+            .decoder_open
+            .get_or_insert_with(Instant::now);
+        shared.timeline.backend = decoder.backend_name();
+    }
     debug!(
         key,
         container = track.container().label(),
@@ -1489,14 +1781,23 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                 let batch = if decode_idx < samples.len() {
                     let sample = &samples[decode_idx];
                     decode_idx += 1;
-                    match track.vod_sample(sample.index) {
+                    match read_unit(sample.index, active_gen) {
                         Ok(au) => {
                             if sample.is_sync {
                                 update_h264_colour(track.codec(), &au, &mut colour);
                             }
                             decoder.decode(&au, sample.pts_100ns, sample.is_sync)
                         }
-                        Err(error) => {
+                        Err(ReadError::Cancelled) => {
+                            decode_idx -= 1;
+                            aborted = true;
+                            break;
+                        }
+                        Err(ReadError::Failed(error)) => {
+                            if let Some(reason) = source.failure() {
+                                fail(&sync, reason);
+                                return;
+                            }
                             debug!("VOD sample error at {}: {error}", sample.index);
                             continue;
                         }
@@ -1533,7 +1834,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                                 if let Ok(mut shared) = sync.shared.lock() {
                                     if shared.seek_generation == active_gen && !shared.shutdown {
                                         shared.ring.push_back(frame);
-                                        shared.decoded_frames += 1;
+                                        shared.picture_pushed();
                                     } else {
                                         retire_frame(&mut shared.retired, frame.frame);
                                     }
@@ -1587,11 +1888,11 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
                     }
                     if let Some(frame) = pre_target {
                         shared.ring.push_back(frame);
-                        shared.decoded_frames += 1;
+                        shared.picture_pushed();
                     }
                     for frame in lookahead {
                         shared.ring.push_back(frame);
-                        shared.decoded_frames += 1;
+                        shared.picture_pushed();
                     }
                     if decode_idx > samples.len() {
                         shared.eof_decoded = true;
@@ -1608,14 +1909,23 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
         let batch = if decode_idx < samples.len() {
             let sample = &samples[decode_idx];
             decode_idx += 1;
-            match track.vod_sample(sample.index) {
+            match read_unit(sample.index, active_gen) {
                 Ok(au) => {
                     if sample.is_sync {
                         update_h264_colour(track.codec(), &au, &mut colour);
                     }
                     decoder.decode(&au, sample.pts_100ns, sample.is_sync)
                 }
-                Err(error) => {
+                Err(ReadError::Cancelled) => {
+                    // A seek or the player stopping: the loop's top takes it up, and this sample is read again.
+                    decode_idx -= 1;
+                    continue;
+                }
+                Err(ReadError::Failed(error)) => {
+                    if let Some(reason) = source.failure() {
+                        fail(&sync, reason);
+                        return;
+                    }
                     debug!("VOD sample read error: {error}");
                     continue;
                 }
@@ -1692,7 +2002,7 @@ fn worker_main(key: String, url: String, sync: Arc<SyncState>) {
             shared.dropped_frames += late;
             for frame in converted {
                 shared.ring.push_back(frame);
-                shared.decoded_frames += 1;
+                shared.picture_pushed();
             }
             if decode_idx > samples.len() {
                 shared.eof_decoded = true;
@@ -1816,50 +2126,6 @@ fn picture_to_render_image(
     Some(Arc::new(
         RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
     ))
-}
-
-fn fetch_video_bytes(url: &str) -> Result<Vec<u8>, String> {
-    #[cfg(any(test, feature = "capture"))]
-    if (cfg!(test) || crate::storage::is_capture_run())
-        && let Some(path) = url.strip_prefix("file:")
-    {
-        let local = path.trim_start_matches("//");
-        return std::fs::read(local).map_err(|error| format!("file read failed: {error}"));
-    }
-    if url.is_empty() {
-        return Err("empty video URL".to_owned());
-    }
-    if !url.starts_with("https://") {
-        return Err("refusing non-HTTPS video URL".to_owned());
-    }
-    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    let runtime = RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .ok()
-        })
-        .as_ref()
-        .ok_or("no HTTP runtime")?;
-    let url = url.to_owned();
-    runtime.block_on(async move {
-        let fetch = dc_http::download::Fetch {
-            max_bytes: MAX_VIDEO_BYTES,
-            timeout: Some(Duration::from_secs(60)),
-            redirects: 5,
-            https_redirects: true,
-        };
-        match dc_http::download::get(&url, fetch).await {
-            Ok(file) => Ok(file.bytes),
-            Err(dc_http::download::Failure::Status(code)) => Err(format!("HTTP {code}")),
-            Err(dc_http::download::Failure::TooLarge) => {
-                Err("video exceeds 100 MiB size limit".to_owned())
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    })
 }
 
 /// Generates an offline multi-frame H.264 MP4 fixture with `stss` keyframes and distinct colored frames (`[R, G, B]`)
@@ -2903,3 +3169,7 @@ mod tests {
         assert!(lost.tick().frame.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "video_vod_bench.rs"]
+mod bench;

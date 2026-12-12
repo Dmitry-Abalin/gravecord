@@ -115,7 +115,7 @@ pub enum Update {
     /// An event of the voice connection with this number (`Request::VoiceConnect`): a connection that was replaced
     /// still reports its end, and that must not reach the call that replaced it.
     Voice(u64, dc_voice::Event),
-    /// The system-wide push to talk keybind went down or up.
+    /// The system-wide push to talk keybind went down or up (the held state is already set).
     PushToTalk(bool),
     /// A global raw mouse button transition observed for active keybind recording.
     RawMouseButton {
@@ -2835,6 +2835,42 @@ async fn schedule_message(
 }
 
 /// The name a voice message's file goes by. The desktop client's native recorder names its file; the name is not in
+/// The type of a voice message's file: the desktop recorder's `.ogg` file is made a `File` of `audio/ogg`
+/// (module 198620).
+pub(crate) const VOICE_CONTENT_TYPE: &str = "audio/ogg";
+
+/// `POST /channels/{id}/attachments` of a voice message: `getUploadPayload` (module 122924) for the recording, a
+/// `File` named [`VOICE_FILENAME`] of type [`VOICE_CONTENT_TYPE`], no clip.
+pub(crate) fn voice_upload_request(file_size: usize) -> Value {
+    json!({"files": [{
+        "filename": VOICE_FILENAME,
+        "file_size": file_size,
+        "id": "1",
+        "is_clip": false,
+        "original_content_type": VOICE_CONTENT_TYPE,
+    }]})
+}
+
+/// The message of a voice message once its file is uploaded: `em` in module 841817 (`content: ""`,
+/// `flags: IS_VOICE_MESSAGE`) with the attachment entry of `OW` in module 292348, `duration_secs` and `waveform`
+/// included.
+pub(crate) fn voice_message_body(
+    channel: u64,
+    uploaded: &str,
+    duration_secs: f64,
+    waveform: &str,
+    reply: Option<(Option<u64>, u64, bool)>,
+    extra_flags: u64,
+) -> Value {
+    let mut entry = attachment_entry(0, VOICE_FILENAME, uploaded, None);
+    entry["duration_secs"] = json!(duration_secs);
+    entry["waveform"] = json!(waveform);
+    let mut body = send_body(channel, "", reply);
+    body["flags"] = json!(dc_state::VOICE_MESSAGE_FLAG | extra_flags);
+    body["attachments"] = json!([entry]);
+    body
+}
+
 /// the snapshot, this is the name the message list shows for the file.
 pub(crate) const VOICE_FILENAME: &str = "voice-message.ogg";
 
@@ -2850,12 +2886,7 @@ async fn send_voice(
     reply: Option<(Option<u64>, u64, bool)>,
     extra_flags: u64,
 ) -> Value {
-    let request = json!({"files": [{
-        "filename": VOICE_FILENAME,
-        "file_size": file.len(),
-        "id": "1",
-        "is_clip": false,
-    }]});
+    let request = voice_upload_request(file.len());
     let granted = match client
         .post(&format!("/channels/{channel}/attachments"), &request)
         .await
@@ -2877,12 +2908,14 @@ async fn send_voice(
         warn!("voice upload failed: {error}");
         return json!({"ok": false, "status": 0, "body": {"message": error.to_string()}});
     }
-    let mut entry = attachment_entry(0, VOICE_FILENAME, uploaded, None);
-    entry["duration_secs"] = json!(duration_secs);
-    entry["waveform"] = json!(waveform);
-    let mut body = send_body(channel, "", reply);
-    body["flags"] = json!(dc_state::VOICE_MESSAGE_FLAG | extra_flags);
-    body["attachments"] = json!([entry]);
+    let body = voice_message_body(
+        channel,
+        uploaded,
+        duration_secs,
+        waveform,
+        reply,
+        extra_flags,
+    );
     match client
         .post(&format!("/channels/{channel}/messages"), &body)
         .await
@@ -7413,6 +7446,41 @@ mod reaction_request_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A voice message goes out in the official shape: the upload request of `getUploadPayload` (module 122924) and
+    /// the message of `em` (module 841817) with the attachment entry of `OW` (module 292348).
+    #[test]
+    fn a_voice_message_is_uploaded_and_sent_in_the_official_shape() {
+        let request = super::voice_upload_request(12_345);
+        assert_eq!(
+            request,
+            serde_json::json!({"files": [{
+                "filename": "voice-message.ogg",
+                "file_size": 12_345,
+                "id": "1",
+                "is_clip": false,
+                "original_content_type": "audio/ogg",
+            }]})
+        );
+        let body = super::voice_message_body(7, "abc/voice-message.ogg", 27.5, "AAEC", None, 0);
+        assert_eq!(body["content"], "");
+        assert_eq!(body["flags"], 8192);
+        assert_eq!(
+            body["attachments"],
+            serde_json::json!([{
+                "id": "0",
+                "filename": "voice-message.ogg",
+                "uploaded_filename": "abc/voice-message.ogg",
+                "duration_secs": 27.5,
+                "waveform": "AAEC",
+            }])
+        );
+        assert!(body.get("message_reference").is_none());
+        // SilentMessageToggle's flag is added to the voice flag; a reply names its message.
+        let body = super::voice_message_body(7, "u", 1., "", Some((Some(3), 9, false)), 4096);
+        assert_eq!(body["flags"], 8192 | 4096);
+        assert_eq!(body["message_reference"]["message_id"], "9");
+    }
+
     /// A picture host that misbehaves the way a very bad connection does, then recovers: by `phase`, it announces the
     /// whole picture and drops the connection half-way, twice sends part of it as a body that ends with the connection
     /// (no length announced, so only the picture's own segments tell), drops the connection before answering, answers

@@ -188,6 +188,11 @@ impl Root {
     }
 
     pub(super) fn guild_rail_counts(&self, guild: &Guild) -> Counts {
+        self.guild_rail_counts_as(guild, true)
+    }
+
+    /// The counts of a server whose rail tile is or is not `drawn` (`dc_state::unread::guild_counts_unseen`).
+    pub(super) fn guild_rail_counts_as(&self, guild: &Guild, drawn: bool) -> Counts {
         #[cfg(feature = "capture")]
         if guild.id == 1568692564637524109
             && let Some((count, low)) = self.capture_badge
@@ -198,7 +203,14 @@ impl Root {
                 unread: count > 0,
             };
         }
-        dc_state::unread::guild_counts(&self.stores, guild, chrono::Utc::now())
+        let now = chrono::Utc::now();
+        #[cfg(feature = "capture")]
+        let drawn = drawn || crate::perf::legacy("far_counts");
+        if drawn {
+            dc_state::unread::guild_counts(&self.stores, guild, now)
+        } else {
+            dc_state::unread::guild_counts_unseen(&self.stores, guild, now)
+        }
     }
 
     #[cfg(feature = "capture")]

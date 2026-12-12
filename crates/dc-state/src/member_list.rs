@@ -631,6 +631,33 @@ mod tests {
     }
 
     #[test]
+    fn the_sent_rows_are_every_known_row_of_the_whole_list_in_its_order() {
+        let group = |count| Row::Group {
+            id: "online".to_owned(),
+            count,
+        };
+        let mut rows = SparseRows::default();
+        rows.resize_unknown(100_000);
+        rows.set(3, group(1));
+        rows.set(70_000, group(2));
+        rows.set(99_999, group(3));
+        rows.insert(10, group(4));
+        let known = |rows: &SparseRows| -> Vec<Row> {
+            rows.iter()
+                .filter(|row| **row != Row::Unknown)
+                .cloned()
+                .collect()
+        };
+        let sent = |rows: &SparseRows| -> Vec<Row> { rows.populated_values().cloned().collect() };
+        assert_eq!(sent(&rows), known(&rows));
+        assert_eq!(sent(&rows).len(), 4);
+        // A shorter list lets go of the rows past its end.
+        rows.resize_unknown(50_000);
+        assert_eq!(sent(&rows), known(&rows));
+        assert_eq!(sent(&rows).len(), 2);
+    }
+
+    #[test]
     fn member_updates_retain_visible_tags_and_bot_identity() {
         let mut item = member("1", "online");
         item["member"]["user"]["bot"] = json!(true);

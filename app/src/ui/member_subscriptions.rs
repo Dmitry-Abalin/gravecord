@@ -153,6 +153,8 @@ impl Root {
                 .parse::<Id>()
                 .is_ok_and(|guild| self.stores.guild(guild).is_some())
         });
+        #[cfg(feature = "capture")]
+        self.member_sim_answer(&mut pending);
         if !pending.is_empty() {
             let _ = self.requests.send(crate::net::Request::Subscribe {
                 subscriptions: pending,
@@ -322,20 +324,15 @@ impl Root {
         }
     }
 
-    /// Drops cached `MemberList` entries and gateway channel range subscriptions for inactive guilds
-    /// and non-active channel lists inside the open guild, keeping only the active guild's active list
-    /// and any guild currently shown in `SidebarChat`.
+    /// Drops cached `MemberList` entries for inactive guilds and for the open guild's other lists, keeping the
+    /// active guild's active list and the list of any guild shown in `SidebarChat`. The gateway range subscriptions
+    /// go with their lists: a channel stays subscribed exactly when the list it reads is kept, so a channel that
+    /// reads the shown list (any channel @everyone sees, beside the open one) keeps its ranges and no `INVALIDATE`
+    /// reaches the shown rows, and a channel whose list was dropped is subscribed from the start when selected again.
     pub(super) fn prune_inactive_member_lists(&mut self) {
         let mut keep_lists = std::collections::HashMap::new();
-        let mut active_channel = None;
         if let Some((guild_id, list_id)) = self.open_list_id() {
             keep_lists.insert(guild_id, list_id);
-            if let Some(channel) = self.channel
-                && let Some(guild) = self.stores.guild(guild_id)
-                && let Some(list_ch) = list_channel(guild, channel)
-            {
-                active_channel = Some((guild_id, list_ch.id));
-            }
         }
         for channel in super::plugin_hooks::sidebar_chat::shown_channels() {
             if let Some(guild) = self.stores.guild_of_channel(channel) {
@@ -344,13 +341,166 @@ impl Root {
                     .or_insert_with(|| self.stores.member_lists.shown_id(guild.id).to_owned());
             }
         }
-        let keep_guilds: std::collections::HashSet<Id> = keep_lists.keys().copied().collect();
         self.stores.member_lists.retain_active(&keep_lists);
+        #[cfg(feature = "capture")]
+        if crate::perf::legacy("member_prune") {
+            // The earlier trim, for before-and-after captures: the open guild keeps the open channel's ranges alone,
+            // whatever list its other channels read.
+            let active = self.guild.zip(self.channel.and_then(|channel| {
+                let guild = self.stores.guild(self.guild?)?;
+                list_channel(guild, channel).map(|list| list.id)
+            }));
+            if self
+                .guild_subscriptions
+                .retain_member_list_channels(|guild, channel| match active {
+                    Some((open, kept)) if open == guild => channel == kept,
+                    _ => keep_lists.contains_key(&guild),
+                })
+            {
+                self.flush_guild_subscriptions();
+            }
+            return;
+        }
+        let stores = &self.stores;
         if self
             .guild_subscriptions
-            .prune_member_list_channels(&keep_guilds, active_channel)
+            .retain_member_list_channels(|guild, channel| {
+                keeps_list_channel(stores, &keep_lists, guild, channel)
+            })
         {
             self.flush_guild_subscriptions();
         }
+    }
+
+    /// Capture only: `members sim <guild> <members>` answers that guild's member list subscriptions from now on with
+    /// a stand-in gateway (`dc_state::member_list_sim`) instead of sending them, and starts the guild's lists and
+    /// subscription over. Nothing is sent anywhere.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_members(&mut self, words: &[&str]) -> String {
+        let ["sim", guild, members] = words else {
+            return "members: usage `members sim <guild id> <member count>`".to_owned();
+        };
+        let (Ok(guild), Ok(members)) = (guild.parse::<Id>(), members.parse::<u64>()) else {
+            return "members: usage `members sim <guild id> <member count>`".to_owned();
+        };
+        self.member_window.sim = Some(dc_state::member_list_sim::MemberListSim::new(
+            guild, members,
+        ));
+        self.stores.member_lists.remove(&guild);
+        if self
+            .guild_subscriptions
+            .retain_member_list_channels(|known, _| known != guild)
+        {
+            self.flush_guild_subscriptions();
+        }
+        self.member_window.seen = None;
+        format!("members: sim {guild} with {members} members")
+    }
+
+    /// Capture only: the stand-in gateway's answer to the part of `pending` for its guild, which is not sent.
+    #[cfg(feature = "capture")]
+    fn member_sim_answer(&mut self, pending: &mut serde_json::Map<String, serde_json::Value>) {
+        let Some(sim) = self.member_window.sim.as_mut() else {
+            return;
+        };
+        let guild = sim.guild();
+        let Some(subscription) = pending.remove(&guild.to_string()) else {
+            return;
+        };
+        let stores = &self.stores;
+        let list_of = |channel: Id| {
+            stores
+                .guild(guild)
+                .and_then(|known| {
+                    let channel = known.channels.iter().find(|one| one.id == channel)?;
+                    Some(member_list::list_id(known, channel, None))
+                })
+                .unwrap_or_else(|| member_list::EVERYONE.to_owned())
+        };
+        let mut only = serde_json::Map::new();
+        only.insert(guild.to_string(), subscription);
+        let updates = sim.answer(&only, list_of);
+        for update in updates {
+            self.stores.dispatch("GUILD_MEMBER_LIST_UPDATE", &update);
+        }
+        self.request_member_images();
+    }
+}
+
+/// Whether the member list subscription of `channel` (a channel a member list is subscribed for, so never a thread)
+/// stays: the list it reads is the one kept for its guild.
+fn keeps_list_channel(
+    stores: &dc_state::Stores,
+    keep_lists: &std::collections::HashMap<Id, String>,
+    guild: Id,
+    channel: Id,
+) -> bool {
+    let Some(kept) = keep_lists.get(&guild) else {
+        return false;
+    };
+    let Some(known) = stores.guild(guild) else {
+        return false;
+    };
+    known
+        .channels
+        .iter()
+        .find(|known| known.id == channel)
+        .is_some_and(|channel| member_list::list_id(known, channel, None) == *kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A server whose channels 101 and 102 @everyone sees and whose channel 103 only role 300 sees.
+    fn stores() -> dc_state::Stores {
+        let mut stores = dc_state::Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "1", "username": "me"},
+                "guilds": [
+                    {"id": "100", "properties": {"id": "100", "name": "a"}, "joined_at": "2020-01-01T00:00:00Z",
+                     "channels": [
+                        {"id": "101", "type": 0, "name": "general"},
+                        {"id": "102", "type": 0, "name": "memes"},
+                        {"id": "103", "type": 0, "name": "staff", "permission_overwrites": [
+                            {"id": "100", "type": 0, "allow": "0", "deny": "1024"},
+                            {"id": "300", "type": 0, "allow": "1024", "deny": "0"}
+                        ]}
+                     ],
+                     "roles": [{"id": "100", "name": "@everyone", "permissions": "1024"}]}
+                ],
+                "read_state": {"entries": []},
+            }),
+        );
+        stores
+    }
+
+    #[test]
+    fn a_channel_stays_subscribed_while_the_list_it_reads_is_kept() {
+        let stores = stores();
+        let keep = std::collections::HashMap::from([(100, member_list::EVERYONE.to_owned())]);
+        // Beside the open channel, another channel @everyone sees reads the same list: dropping it would
+        // invalidate the shown rows.
+        assert!(keeps_list_channel(&stores, &keep, 100, 101));
+        assert!(keeps_list_channel(&stores, &keep, 100, 102));
+        // The staff channel reads its own list, which the trim drops: its subscription goes with it.
+        assert!(!keeps_list_channel(&stores, &keep, 100, 103));
+        // Its list kept, the staff channel stays and the @everyone channels go.
+        let guild = stores.guild(100).unwrap();
+        let staff = guild
+            .channels
+            .iter()
+            .find(|channel| channel.id == 103)
+            .unwrap();
+        let keep =
+            std::collections::HashMap::from([(100, member_list::list_id(guild, staff, None))]);
+        assert!(keeps_list_channel(&stores, &keep, 100, 103));
+        assert!(!keeps_list_channel(&stores, &keep, 100, 101));
+        // A server with no kept list, and a channel the server does not have, keep nothing.
+        assert!(!keeps_list_channel(&stores, &keep, 200, 201));
+        assert!(!keeps_list_channel(&stores, &keep, 100, 999));
     }
 }

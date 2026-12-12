@@ -5,8 +5,8 @@
 //! on a single relaxed `AtomicBool` load (zero per-frame overhead, zero extra RAM).
 
 use dc_themes::{
-    FontFaceSpec, GradientSpec, ResolvedTheme, ThemeBackground, ThemeDiagnostics, ThemeMeta,
-    compile_stylesheets, extract_imports, parse_meta,
+    FontFaceSpec, GradientSpec, ResolvedTheme, ThemeBackground, ThemeDiagnostics, ThemeLayout,
+    ThemeMeta, compile_stylesheets, extract_imports, parse_meta,
 };
 use dc_tokens::Theme;
 use gpui::{RenderImage, Rgba, rgba};
@@ -727,6 +727,15 @@ pub fn active_background(base_theme: Theme) -> Option<ThemeBackground> {
         .background
         .is_active()
         .then(|| resolved.background.clone())
+}
+
+/// Floating-panel geometry of the active CSS themes (`dc_themes::layout`), when they space the panels apart.
+pub fn active_layout(base_theme: Theme) -> Option<ThemeLayout> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut rt = lock_rt();
+    ensure_compiled_locked(&mut rt, base_theme).layout
 }
 
 /// Diagnostics for Settings -> Themes.

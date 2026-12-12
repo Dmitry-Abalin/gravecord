@@ -398,7 +398,7 @@ fn push(effective: &Effective) {
     processing.set_threshold_db(effective.threshold);
     processing.set_auto_threshold(effective.auto_threshold);
     processing.set_advanced_voice_activity(effective.advanced_voice_activity);
-    processing.set_push_to_talk_held(false);
+    release_push_to_talk();
 }
 
 /// `Number.prototype.toFixed`: the sign kept apart and halves rounded away from zero.
@@ -692,6 +692,16 @@ pub(super) fn shortcut_down(shortcut: &[[u32; 3]], held: &[u32]) -> bool {
             matches!(*kind, KEYBOARD_KEY | KEYBOARD_MODIFIER_KEY)
                 && dc_hotkey::key_matches(*code, held)
         })
+}
+
+/// The system-wide hook saw the shortcut let go: its keys other than the modifiers leave the keys the window holds, so
+/// a key that went up where the window did not see it (another window of the client had the keys) does not keep
+/// holding the shortcut there. The modifiers stay, as gpui reports them as the set held.
+pub(super) fn forget_shortcut_keys(shortcut: &[[u32; 3]], held: &mut Vec<u32>) {
+    held.retain(|code| {
+        matches!(*code, 16..=18 | 91 | 92 | 160..=165)
+            || !shortcut.iter().any(|[_, part, _]| part == code)
+    });
 }
 
 /// The modifier keys down, as the codes of `ctrl`, `shift`, `alt` and `meta`.
@@ -1715,25 +1725,22 @@ impl Root {
         }
     }
 
-    /// Push to talk is held while every key of the keybind is down (in this window; the system-wide hook is
-    /// another task).
+    /// The window's own keys hold push to talk while every key of the shortcut is down in it. They report it whether
+    /// or not the system-wide hook runs, so the shortcut works in the focused window (a text field included, which
+    /// still gets the key as typing) even where the hook does not see it there; the hook's own report stays apart
+    /// ([`Talk`]), so neither lets go of a press the other holds.
     fn update_push_to_talk(&mut self) {
         if self.voice.recording {
-            set_push_to_talk_held(false);
+            release_push_to_talk();
             self.ptt_down = false;
-            self.sync_ptt_hook();
-            return;
-        }
-        // While the system-wide hook runs it reports the keybind itself, with the window's keys included.
-        if self.ptt_hook.is_some() {
             self.sync_ptt_hook();
             return;
         }
         let stored = &self.voice.stored;
         let held =
             stored.effective().push_to_talk && shortcut_down(&stored.shortcut, &self.voice.held);
-        set_push_to_talk_held(held);
-        self.ptt_held_changed(held);
+        set_push_to_talk_held(Talk::Window, held);
+        self.ptt_held_changed();
         self.sync_ptt_hook();
     }
 
@@ -1791,13 +1798,25 @@ impl Root {
         false
     }
 
-    /// The push to talk state changed (from the window's keys or the hook): its sound, inside a call.
-    pub(in crate::ui) fn ptt_held_changed(&mut self, held: bool) {
+    /// The system-wide hook reported the shortcut down or up (the held state is already set). Its up also ends the
+    /// window's hold of the shortcut ([`forget_shortcut_keys`]).
+    pub(in crate::ui) fn ptt_hook_changed(&mut self, held: bool) {
+        if !held {
+            forget_shortcut_keys(&self.voice.stored.shortcut, &mut self.voice.held);
+            set_push_to_talk_held(Talk::Window, false);
+        }
+        self.ptt_held_changed();
+    }
+
+    /// A source of push to talk changed (the window's keys, the hook or a keybind): the sound of the state all of
+    /// them make, inside a call.
+    pub(in crate::ui) fn ptt_held_changed(&mut self) {
         if self.voice.recording {
-            set_push_to_talk_held(false);
+            release_push_to_talk();
             self.ptt_down = false;
             return;
         }
+        let held = push_to_talk_held();
         if std::mem::replace(&mut self.ptt_down, held) == held || self.call.is_none() {
             return;
         }
@@ -1823,7 +1842,8 @@ impl Root {
             // Stopping lets go of push to talk (`on_change(false)`).
             if let Some(hook) = self.ptt_hook.take() {
                 hook.stop();
-                self.ptt_held_changed(false);
+                set_push_to_talk_held(Talk::Hook, false);
+                self.ptt_held_changed();
             }
             return;
         }
@@ -1840,7 +1860,7 @@ impl Root {
                     let updates = self.updates.clone();
                     let label = dc_intl::tr("Push to Talk");
                     match dc_hotkey::start_named("push-to-talk", label, shortcut, move |held| {
-                        set_push_to_talk_held(held);
+                        set_push_to_talk_held(Talk::Hook, held);
                         let _ = updates.send(crate::net::Update::PushToTalk(held));
                     }) {
                         Ok(hook) => {
@@ -1892,16 +1912,14 @@ impl Root {
         }
     }
 
-    /// The window lost the focus with no hook to see the keys: nothing may stay held.
+    /// The window lost the focus and will not see its keys go up: what it held lets go. A press the hook or a keybind
+    /// holds goes on until they see its release.
     pub(in crate::ui) fn release_push_to_talk_on_blur(&mut self) {
-        if self.ptt_hook.is_some() {
-            return;
-        }
         self.voice.held.clear();
         self.voice.held_modifiers.clear();
         self.voice.modifiers = Modifiers::default();
-        set_push_to_talk_held(false);
-        self.ptt_held_changed(false);
+        set_push_to_talk_held(Talk::Window, false);
+        self.ptt_held_changed();
     }
 
     // ----- rows -----
@@ -3039,7 +3057,7 @@ impl Root {
                 this.voice.held.clear();
                 this.voice.held_modifiers.clear();
                 this.voice.modifiers = Modifiers::default();
-                set_push_to_talk_held(false);
+                release_push_to_talk();
                 this.ptt_down = false;
                 this.sync_ptt_hook();
                 this.kb_sync_hooks();
@@ -3134,10 +3152,75 @@ fn store_slider_volume(key: &str, fraction: f32) {
     }
 }
 
-/// The app-level push to talk switch: held while the keybind is down (`PUSH_TO_TALK_STATE_CHANGE`). Called from key
-/// down and up in the window; a system-wide hook can call it too.
-pub(in crate::ui) fn set_push_to_talk_held(held: bool) {
-    dc_voice::prefs().processing.set_push_to_talk_held(held);
+/// What reports push to talk held: the system-wide hook of the Voice & Video shortcut, the focused window's keys
+/// against that shortcut, and the Push to Talk keybinds of the Keybinds page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum Talk {
+    Hook,
+    Window,
+    Keybind,
+}
+
+/// Push to talk is held while any source holds it, as `CC` of module 596339 keeps a set of the held keybinds and
+/// forces the input while the set is not empty (`setForceAudioInput(held.size > 0)` through module 140175). Each
+/// source only sets its own state, so the window's keys going up or down never let go of a press the hook or a
+/// keybind holds.
+#[derive(Debug, Default)]
+pub(in crate::ui) struct TalkSources {
+    held: std::sync::Mutex<[bool; 3]>,
+}
+
+impl TalkSources {
+    const fn new() -> Self {
+        Self {
+            held: std::sync::Mutex::new([false; 3]),
+        }
+    }
+
+    /// Sets one source and hands `apply` whether any source holds push to talk now, under the same lock so that
+    /// the hook's thread and the window's cannot apply in the reverse order of their changes.
+    fn set(&self, source: Talk, held: bool, apply: impl FnOnce(bool)) -> bool {
+        let mut sources = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        sources[source as usize] = held;
+        let any = sources.iter().any(|held| *held);
+        apply(any);
+        any
+    }
+
+    /// Every source lets go (a mode push, `t6` of module 754712 dispatching `PUSH_TO_TALK_STATE_CHANGE` false).
+    fn clear(&self, apply: impl FnOnce(bool)) {
+        let mut sources = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        *sources = [false; 3];
+        apply(false);
+    }
+
+    fn any(&self) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|held| *held)
+    }
+}
+
+static TALK: TalkSources = TalkSources::new();
+
+/// The app-level push to talk switch (`PUSH_TO_TALK_STATE_CHANGE`): `source` holds it or lets go, and the engine is
+/// held while any source holds it. Returns whether push to talk is held now.
+pub(in crate::ui) fn set_push_to_talk_held(source: Talk, held: bool) -> bool {
+    TALK.set(source, held, |any| {
+        dc_voice::prefs().processing.set_push_to_talk_held(any);
+    })
+}
+
+/// Every source lets go of push to talk.
+pub(in crate::ui) fn release_push_to_talk() {
+    TALK.clear(|_| dc_voice::prefs().processing.set_push_to_talk_held(false));
+}
+
+/// Whether any source holds push to talk.
+pub(in crate::ui) fn push_to_talk_held() -> bool {
+    TALK.any()
 }
 
 impl Root {
@@ -3156,6 +3239,102 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drives one [`TalkSources`] and returns what the engine was last told.
+    fn talk(sources: &TalkSources, engine: &mut bool, source: Talk, held: bool) -> bool {
+        sources.set(source, held, |any| *engine = any)
+    }
+
+    /// V held as the Voice & Video shortcut in the focused window, with the composer focused: the hook reports the
+    /// down first, then every key edge the window sees (V's own down, other keys typed meanwhile) reports the
+    /// window's view. Push to talk stays held until both have let go.
+    #[test]
+    fn a_window_key_edge_never_lets_go_of_what_the_hook_holds() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        assert!(talk(&sources, &mut engine, Talk::Hook, true));
+        assert!(talk(&sources, &mut engine, Talk::Window, false));
+        assert!(
+            engine,
+            "a window edge without the shortcut down keeps the hook's press"
+        );
+        assert!(talk(&sources, &mut engine, Talk::Window, true));
+        assert!(talk(&sources, &mut engine, Talk::Window, false));
+        assert!(
+            engine,
+            "the window's up alone does not end the hook's press"
+        );
+        assert!(!talk(&sources, &mut engine, Talk::Hook, false));
+        assert!(!engine);
+    }
+
+    /// The hook's up takes the shortcut's keys out of what the window holds, so a V that went up out of the window's
+    /// sight cannot hold push to talk again at the next key the window sees; held modifiers and other keys stay.
+    #[test]
+    fn the_hook_letting_go_ends_the_window_hold_of_the_shortcut() {
+        const V: u32 = 86;
+        let shortcut = [[KEYBOARD_KEY, V, WINDOWS]];
+        let mut held = vec![V, 65];
+        forget_shortcut_keys(&shortcut, &mut held);
+        assert_eq!(held, vec![65]);
+        assert!(!shortcut_down(&shortcut, &held));
+        let ctrl_v = [[KEYBOARD_KEY, 162, WINDOWS], [KEYBOARD_KEY, V, WINDOWS]];
+        let mut held = vec![162, V];
+        forget_shortcut_keys(&ctrl_v, &mut held);
+        assert_eq!(held, vec![162]);
+    }
+
+    /// A hook that never reports the key in the focused window: the window's keys alone hold and release.
+    #[test]
+    fn the_window_alone_holds_and_releases_when_the_hook_is_silent() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        assert!(talk(&sources, &mut engine, Talk::Window, true));
+        assert!(engine);
+        assert!(!talk(&sources, &mut engine, Talk::Window, false));
+        assert!(!engine);
+    }
+
+    /// Losing the focus lets go of the window's view only: the hook still sees the keys and ends its press itself.
+    #[test]
+    fn blur_keeps_a_press_the_hook_holds() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        talk(&sources, &mut engine, Talk::Hook, true);
+        talk(&sources, &mut engine, Talk::Window, true);
+        assert!(talk(&sources, &mut engine, Talk::Window, false));
+        assert!(engine);
+        assert!(!talk(&sources, &mut engine, Talk::Hook, false));
+    }
+
+    /// A Push to Talk keybind of the Keybinds page held while the window reports the Voice & Video shortcut up:
+    /// the keybind's press goes on (`CC` of module 596339 keeps it in its held set).
+    #[test]
+    fn a_keybind_press_survives_the_window_shortcut_going_up() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        talk(&sources, &mut engine, Talk::Keybind, true);
+        assert!(talk(&sources, &mut engine, Talk::Window, false));
+        assert!(talk(&sources, &mut engine, Talk::Hook, false));
+        assert!(engine);
+        assert!(!talk(&sources, &mut engine, Talk::Keybind, false));
+        assert!(!engine);
+    }
+
+    /// A mode push lets go of every source; a source going up afterwards does not bring the others back.
+    #[test]
+    fn a_mode_push_lets_go_of_every_source() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        for source in [Talk::Hook, Talk::Window, Talk::Keybind] {
+            talk(&sources, &mut engine, source, true);
+        }
+        sources.clear(|any| engine = any);
+        assert!(!engine);
+        assert!(!sources.any());
+        assert!(!talk(&sources, &mut engine, Talk::Hook, false));
+        assert!(!engine);
+    }
 
     /// 754712 `e7` over the stored values: Custom shows them, the presets force theirs and keep the rest.
     #[test]

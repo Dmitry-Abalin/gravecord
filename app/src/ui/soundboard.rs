@@ -47,7 +47,7 @@ const TOP_SOUNDS_KEY: &str = "TopSoundboardSoundStore";
 const TOP_SOUNDS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const UPSELL_DISMISSED: &str = "soundboard.upsell_dismissed";
 const FAVORITES: &str = "soundboard.favorites";
-const CDN: &str = "https://cdn.discordapp.com/soundboard-sounds/";
+pub(super) const CDN: &str = "https://cdn.discordapp.com/soundboard-sounds/";
 /// `MORE_SOUNDBOARD`: 200 slots; every server has 8 (the Soundboard settings page counts the same way).
 const BASE_SLOTS: usize = 8;
 const MORE_SLOTS: usize = 200;
@@ -262,13 +262,14 @@ impl Section {
     }
 }
 
-/// How many sounds a server holds (module 473145 `fA` without boosts).
-pub(super) fn slots(features: &[String]) -> usize {
-    if features.iter().any(|feature| feature == "MORE_SOUNDBOARD") {
+/// How many sounds a server holds (module 473145 `fA`): `max(MORE_SOUNDBOARD ? 200 : 8, 8 + additionalSoundSlots)`.
+pub(super) fn slots(features: &[String], additional: u64) -> usize {
+    let floor = if features.iter().any(|feature| feature == "MORE_SOUNDBOARD") {
         MORE_SLOTS
     } else {
         BASE_SLOTS
-    }
+    };
+    floor.max(BASE_SLOTS.saturating_add(usize::try_from(additional).unwrap_or(usize::MAX)))
 }
 
 /// Where a sound button is drawn: the picker (its tooltip side, and whether a press picks the sound for a gift), or
@@ -890,7 +891,11 @@ pub(crate) struct Board {
     playing: HashMap<String, usize>,
     user_playing: HashMap<Id, usize>,
     handles: Vec<Handle>,
-    decoded: Arc<Mutex<HashMap<String, Arc<Decoded>>>>,
+    pub(super) decoded: Arc<Mutex<HashMap<String, Arc<Decoded>>>>,
+    /// The sound a Soundboard settings row plays (`r.current` of module 989433 `fo`).
+    pub(super) settings_preview: Option<Handle>,
+    /// A row's remove waiting for its confirm: the server, the sound and its name.
+    pub(super) settings_delete: Option<(Id, String, String)>,
 }
 
 impl Board {
@@ -1463,11 +1468,14 @@ impl Root {
                 || permissions::can_in_guild(guild, me, permissions::MANAGE_GUILD_EXPRESSIONS));
         Ctx {
             current: guild.map(|guild| guild.id),
-            everywhere: dc_state::premium::PremiumType::from_wire(self.premium_wire())
+            everywhere: self
+                .account_premium()
                 .has(dc_state::premium::Feature::SoundboardEverywhere),
             external,
             can_create,
-            slots: guild.map_or(BASE_SLOTS, |guild| slots(&guild.features)),
+            slots: guild.map_or(BASE_SLOTS, |guild| {
+                slots(&guild.features, guild.additional_sound_slots)
+            }),
         }
     }
 
@@ -4147,8 +4155,10 @@ mod tests {
             ..Ctx::default()
         };
         assert_eq!(sections(&ctx, &guilds, &sounds, &[], &[])[0].add, None);
-        assert_eq!(slots(&[]), 8);
-        assert_eq!(slots(&["MORE_SOUNDBOARD".to_owned()]), 200);
+        assert_eq!(slots(&[], 0), 8);
+        assert_eq!(slots(&["MORE_SOUNDBOARD".to_owned()], 0), 200);
+        assert_eq!(slots(&[], 40), 48);
+        assert_eq!(slots(&["MORE_SOUNDBOARD".to_owned()], 40), 200);
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub(in crate::ui) mod theme_mix_tokens;
 mod theme_state;
 mod themes;
 mod voice;
+#[cfg(feature = "capture")]
+pub(in crate::ui) use voice::{Talk, set_push_to_talk_held};
 pub(in crate::ui) mod voice_camera;
 pub(super) use actions::State as ActionsState;
 pub(super) use clips::ClipsState;

@@ -468,6 +468,7 @@ mod server_roles;
 mod server_safety;
 mod server_safety_community;
 mod server_settings;
+mod server_settings_nav;
 mod server_settings_pages;
 mod server_sounds;
 mod server_stickers;
@@ -476,6 +477,7 @@ mod server_tag;
 mod server_template;
 mod server_webhooks;
 mod settings;
+mod sound_upload;
 mod soundboard;
 mod soundboard_nux;
 mod stream_menus;
@@ -489,6 +491,7 @@ mod tag_badges_extra;
 mod thread_embed;
 mod thread_side;
 mod threads;
+mod timeout_banner;
 mod tooltip;
 mod transfer_ownership;
 mod tutorial_tips;
@@ -689,6 +692,53 @@ pub(crate) fn color(name: &str) -> Rgba {
     } else {
         colour
     }
+}
+
+/// Floating-panel geometry of the active CSS theme (`dc_themes::layout`). `None` on the login screen and under a
+/// colour theme, whose layers draw the window's frame themselves.
+pub(crate) fn theme_layout() -> Option<dc_themes::ThemeLayout> {
+    if THEME_OVERRIDES_SUSPENDED.load(std::sync::atomic::Ordering::Relaxed)
+        || settings::client_theme::active().is_some()
+    {
+        return None;
+    }
+    crate::themes::active_layout(theme())
+}
+
+/// One panel of a floating-panel theme around `content`: the theme's fill and corner radius, its border drawn over
+/// the edge so the content keeps its size.
+pub(crate) fn theme_panel(layout: dc_themes::ThemeLayout, content: impl IntoElement) -> gpui::Div {
+    div()
+        .relative()
+        .rounded(px(layout.radius))
+        .bg(theme_panel_fill(layout))
+        .child(content)
+        .children(theme_panel_border(layout))
+}
+
+/// The fill of a floating-panel theme's panels: the theme's own, else the panel surface token.
+pub(crate) fn theme_panel_fill(layout: dc_themes::ThemeLayout) -> Rgba {
+    layout
+        .background
+        .map(rgba)
+        .unwrap_or_else(|| color("--background-base-lower"))
+}
+
+/// The border of a floating-panel theme's panel, laid over the panel's edge as its last child.
+pub(crate) fn theme_panel_border(layout: dc_themes::ThemeLayout) -> Option<gpui::Div> {
+    (layout.border_width > 0.).then(|| {
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(layout.radius))
+            .border(px(layout.border_width))
+            .border_color(
+                layout
+                    .border_color
+                    .map(rgba)
+                    .unwrap_or_else(|| color("--border-subtle")),
+            )
+    })
 }
 
 /// Selection highlight, measured on the official client. The bundle sets no `::selection`.
@@ -988,6 +1038,12 @@ pub struct Root {
     reapply_after_remove: Option<Id>,
     slowmode: dc_state::slowmode::SlowmodeStore,
     slowmode_ticking: bool,
+    /// Servers whose timeout notice was dismissed (`timeout_banner.rs`), read from storage on first use.
+    timeout_dismissed: Option<std::collections::HashSet<Id>>,
+    /// The timeout banner's countdown is ticking.
+    timeout_ticking: bool,
+    /// The composer's text area had focus when the frame started (`.channelTextArea_2x8-Qn:focus-within`).
+    composer_focus: std::cell::Cell<bool>,
     /// The typing state the chat's bottom fade was last drawn for (`messages_typing_gradient`).
     chat_fade_typing: std::cell::Cell<bool>,
     presence_ticking: bool,
@@ -1997,6 +2053,9 @@ impl Root {
             reapply_after_remove: None,
             slowmode: Default::default(),
             slowmode_ticking: false,
+            timeout_dismissed: None,
+            timeout_ticking: false,
+            composer_focus: std::cell::Cell::new(false),
             chat_fade_typing: std::cell::Cell::new(false),
             presence_ticking: false,
             nameplates: Default::default(),
@@ -2617,6 +2676,22 @@ impl Root {
         (rail_w + side_w - 16.).max(180.)
     }
 
+    /// Width the gaps of a floating-panel theme take from the page: before the server list, after it and after the
+    /// channel list, and after the page.
+    pub(in crate::ui) fn theme_layout_inset(&self) -> f32 {
+        let Some(layout) = theme_layout() else {
+            return 0.;
+        };
+        let rail = !plugin_hooks::collapsible_ui::guild_bar_collapsed();
+        let sidebar = !plugin_hooks::collapsible_ui::channel_list_collapsed();
+        layout.gap * (2. + f32::from(u8::from(rail)) + f32::from(u8::from(sidebar)))
+    }
+
+    /// What separates the member list from the chat: its 1px border, or a floating-panel theme's gap.
+    pub(in crate::ui) fn member_list_separation() -> f32 {
+        theme_layout().map_or(1., |layout| layout.gap)
+    }
+
     fn chat_column_width(&self, include_dm_profile: bool, extra_right: f32) -> f32 {
         let left_w = (if plugin_hooks::collapsible_ui::guild_bar_collapsed() {
             0.
@@ -2642,7 +2717,7 @@ impl Root {
             && self.thread_side.is_none()
             && !search_open
         {
-            self.member_list_width() + 1.
+            self.member_list_width() + Self::member_list_separation()
         } else if !members_collapsed && self.current_dm().is_some() {
             let dm_profile = if include_dm_profile {
                 self.dm_profile_region_width(self.viewport.0, self.viewport.1)
@@ -2651,7 +2726,7 @@ impl Root {
                 0.
             };
             let group_members = if self.group_members_shown() {
-                self.member_list_width() + 1.
+                self.member_list_width() + Self::member_list_separation()
             } else {
                 0.
             };
@@ -2672,6 +2747,7 @@ impl Root {
         };
         let mod_view = if self.mod_view.is_some() { 480. } else { 0. };
         self.viewport.0
+            - self.theme_layout_inset()
             - left_w
             - search_w
             - members_w
@@ -2699,7 +2775,12 @@ impl Root {
             } else {
                 0.
             };
-            return (self.viewport.0 - left_w - sidebar_chat_w - extra_right).max(1.);
+            return (self.viewport.0
+                - self.theme_layout_inset()
+                - left_w
+                - sidebar_chat_w
+                - extra_right)
+                .max(1.);
         }
         self.chat_column_width(false, extra_right).max(1.)
     }
@@ -2763,7 +2844,13 @@ impl Root {
             .group("sidebar-resize")
             .absolute()
             // Not in the pinned client: BetterFolders' column moves it (`plugin_hooks/better_folders.rs`).
-            .left(px(rail_w + self.sidebar_width() - 4.))
+            // A floating-panel theme moves it to the middle of the gap after the channel list.
+            .left(px(rail_w
+                + self.sidebar_width()
+                + theme_layout().map_or(0., |layout| {
+                    layout.gap * if rail_w > 0. { 2.5 } else { 1.5 }
+                })
+                - 4.))
             .top(px(top_h))
             .bottom(px(0.))
             .w(px(8.))
@@ -3734,7 +3821,7 @@ impl Root {
                 key,
                 event,
             } => self.on_stream_event(generation, key, event, cx),
-            Update::PushToTalk(held) => self.ptt_held_changed(held),
+            Update::PushToTalk(held) => self.ptt_hook_changed(held),
             Update::RawMouseButton { code, down } => {
                 if motion::window_active()
                     && self.is_recording_shortcut()
@@ -5483,11 +5570,14 @@ impl Root {
         }
     }
 
-    /// Whether the open channel has messages in memory to list.
+    /// Whether the open channel has messages in memory to list: not only what the gateway brought before its first
+    /// page, which the chat does not list (`chat_skeleton::gateway_only`).
     pub(in crate::ui) fn open_channel_has_messages(&self) -> bool {
-        self.channel
-            .and_then(|channel| self.stores.messages.get(&channel))
-            .is_some_and(|messages| !messages.is_empty())
+        !self.chat_gateway_only()
+            && self
+                .channel
+                .and_then(|channel| self.stores.messages.get(&channel))
+                .is_some_and(|messages| !messages.is_empty())
     }
 
     pub(in crate::ui) fn clear_navigation_overlays(&mut self) {
@@ -7309,9 +7399,10 @@ impl Root {
             .w(px(self.member_list_width()))
             .h_full()
             // A colour theme's chat layer behind it is the member list's own (the official repaints one layer).
-            .when(settings::client_theme::active().is_none(), |panel| {
-                panel.bg(color("--background-base-lower"))
-            })
+            .when(
+                settings::client_theme::active().is_none() && theme_layout().is_none(),
+                |panel| panel.bg(color("--background-base-lower")),
+            )
             .relative()
             .flex()
             .flex_col()
@@ -7635,10 +7726,13 @@ impl Root {
         }
         self.refresh_command_mentions();
         self.rows.clear();
-        let has_messages = self
-            .channel
-            .and_then(|channel| self.stores.messages.get(&channel))
-            .is_some_and(|list| !list.is_empty());
+        // Before the first page, what the gateway brought is not listed: the loading placeholders show instead.
+        let gateway_only = self.chat_gateway_only();
+        let has_messages = !gateway_only
+            && self
+                .channel
+                .and_then(|channel| self.stores.messages.get(&channel))
+                .is_some_and(|list| !list.is_empty());
         let history_cutoff = self
             .channel
             .and_then(|channel| self.impersonate_history_cutoff(channel));
@@ -7667,6 +7761,7 @@ impl Root {
         let empty = Vec::new();
         let messages = self
             .channel
+            .filter(|_| !gateway_only)
             .and_then(|channel| self.stores.messages.get(&channel))
             .unwrap_or(&empty);
         let mut last_day = None;
@@ -10533,10 +10628,12 @@ impl Root {
                         }
                         if far {
                             // The mention badge keeps its place in its transition while the row is not built.
-                            motion::badges::frame(
-                                motion::key(&("channel-badge", row.id)),
-                                mentions,
-                            );
+                            motion::unseen(|| {
+                                motion::badges::frame(
+                                    motion::key(&("channel-badge", row.id)),
+                                    mentions,
+                                )
+                            });
                             // Capture only: where the row would be, for `channel click` to scroll to it.
                             #[cfg(feature = "capture")]
                             {
@@ -10563,10 +10660,12 @@ impl Root {
                                 sidebar_items.push((y, y + 34., unread, mentions > 0));
                             }
                             if far {
-                                motion::badges::frame(
-                                    motion::key(&("thread-badge", thread.id)),
-                                    mentions,
-                                );
+                                motion::unseen(|| {
+                                    motion::badges::frame(
+                                        motion::key(&("thread-badge", thread.id)),
+                                        mentions,
+                                    )
+                                });
                             }
                             y += 34.;
                         }
@@ -10718,15 +10817,18 @@ impl Root {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .border_l_1()
-                    .when(!has_top_notice, |d| d.border_t_1().rounded_tl(px(12.)))
-                    // `.sidebarList_pog62O`: start and top borders in `--app-frame-border` (`sidebarListRounded` drops under a top notice).
-                    .border_color(color("--app-frame-border")),
-            )
+            // A floating-panel theme draws the channel list's border round its panel (`crate::ui::theme_panel`).
+            .when(theme_layout().is_none(), |sidebar| {
+                sidebar.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_l_1()
+                        .when(!has_top_notice, |d| d.border_t_1().rounded_tl(px(12.)))
+                        // `.sidebarList_pog62O`: start and top borders in `--app-frame-border` (`sidebarListRounded` drops under a top notice).
+                        .border_color(color("--app-frame-border")),
+                )
+            })
             .when(!has_top_notice, |sidebar| {
                 sidebar.child(div().flex_none().h(px(1.)))
             })
@@ -11777,6 +11879,36 @@ impl Root {
             .bg(color("--background-base-low"))
             .border_1()
             .border_color(color(settings::client_theme::panels_border()))
+            // A floating-panel theme: a gap from the window's edges, under the server list and the channel list (the
+            // channel list only when the server list runs the full height), the theme's corners and border.
+            .when_some(theme_layout(), |panel, layout| {
+                let rail_w = if plugin_hooks::collapsible_ui::guild_bar_collapsed() {
+                    0.
+                } else {
+                    72. + Self::better_folders_width()
+                };
+                let side_w = if plugin_hooks::collapsible_ui::channel_list_collapsed() {
+                    0.
+                } else {
+                    self.sidebar_width()
+                };
+                let (left, width) = if layout.rail_full_height && rail_w > 0. && side_w > 0. {
+                    (layout.gap + rail_w + layout.gap, side_w)
+                } else if rail_w > 0. && side_w > 0. {
+                    (layout.gap, rail_w + layout.gap + side_w)
+                } else {
+                    (layout.gap, (rail_w + side_w).max(180.))
+                };
+                panel
+                    .left(px(left))
+                    .bottom(px(layout.gap))
+                    .w(px(width))
+                    .rounded(px(layout.radius))
+                    .border(px(layout.border_width))
+                    .when_some(layout.border_color, |panel, border| {
+                        panel.border_color(rgba(border))
+                    })
+            })
             .flex()
             .flex_col()
             .children(settings::client_theme::panels_cover())
@@ -12080,7 +12212,8 @@ impl Root {
             .parity_below("chat-header", 1.)
             .flex_none()
             .h(px(49.))
-            .when(!in_call_area, |this| {
+            // A floating-panel theme's header is a panel of its own (`crate::ui::theme_panel`): no fill, no border.
+            .when(!in_call_area && theme_layout().is_none(), |this| {
                 // `.container_ybUK7Z`: `border-bottom: 1px solid var(--border-subtle)`.
                 this.border_b_1()
                     .border_color(color("--border-subtle"))
@@ -17663,8 +17796,14 @@ impl Root {
                     .when(settings::client_theme::active().is_none(), |composer| {
                         composer.bg(color("--chat-background-default"))
                     })
+                    // `.channelTextArea_2x8-Qn`: `--border-muted`, `--border-subtle` while the text area has focus
+                    // (`:focus-within`, measured in the channel DOM dumps); a disabled one never takes it.
                     .border_1()
-                    .border_color(color("--background-mod-subtle"))
+                    .border_color(color(if self.composer_focus.get() && !disabled {
+                        "--border-subtle"
+                    } else {
+                        "--border-muted"
+                    }))
                     .flex()
                     .flex_col()
                     .children(self.file_upload_progress_bar(cx))
@@ -18466,6 +18605,11 @@ impl Render for Root {
             self.hovered = None;
         }
         self.interaction_modal_frame(window, cx);
+        self.sync_timeout_banner(cx);
+        self.composer_focus
+            .set(self.composer.read(cx).focus_handle(cx).is_focused(window));
+        let timeout_until = self.timeout_banner_until();
+        let timeout_notice = self.timeout_notice(cx);
         self.ensure_billing_address_editors(cx);
         self.location_frame();
         self.home_link_frame();
@@ -19530,7 +19674,9 @@ impl Render for Root {
                     return;
                 }
                 if keys.key == "escape"
-                    && (this.sound_dialog.take().is_some() || this.stream_report.take().is_some())
+                    && (this.sound_dialog.take().is_some()
+                        || this.soundboard.settings_delete.take().is_some()
+                        || this.stream_report.take().is_some())
                 {
                     cx.notify();
                     cx.stop_propagation();
@@ -20158,6 +20304,35 @@ impl Render for Root {
                             regions::style_of_sidebar(sidebar_width),
                         )
                     };
+                    // A floating-panel theme: the server list and the channel list each a panel, a gap after each,
+                    // both ending a gap above the user panel (the server list runs down beside it when the theme
+                    // gives it no bottom margin).
+                    let layout = theme_layout();
+                    let (rail, sidebar) = match layout {
+                        Some(layout) => {
+                            let above_panel = if plugin_hooks::collapsible_ui::user_area_detached() {
+                                0.
+                            } else {
+                                self.user_panel_height.map_or(0., f32::from) + layout.gap
+                            };
+                            let column = |content: AnyElement, bottom: f32| {
+                                theme_panel(layout, content)
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .mr(px(layout.gap))
+                                    .mb(px(bottom))
+                                    .into_any_element()
+                            };
+                            (
+                                column(rail, if layout.rail_full_height { 0. } else { above_panel }),
+                                column(sidebar, above_panel),
+                            )
+                        }
+                        None => (rail, sidebar),
+                    };
+                    let mut chat_page = false;
                     let content =
                         if self.discover_active() {
                             self.discover_page(window, cx)
@@ -20208,6 +20383,7 @@ impl Render for Root {
                         } else if self.guild.is_some() && self.channel.is_none() {
                             self.no_text_channels_view()
                         } else {
+                            chat_page = true;
                             let gating = self.spoiler_gating_channel();
                             let themed = settings::client_theme::active().is_some();
                             let beside_panel = self.new_thread.is_some() || self.thread_side_docked();
@@ -20247,7 +20423,7 @@ impl Render for Root {
                                         // `voice_view`, not this column. Under a colour theme the column has no
                                         // background of its own (its rows lay their layers on the window's
                                         // gradient), so the border comes as a row carrying the chat's surface.
-                                        .when(!themed, |chat| chat.border_t_1())
+                                        .when(!themed && layout.is_none(), |chat| chat.border_t_1())
                                         .border_color(color("--app-frame-border"))
                                         .when(themed && !beside_panel, |chat| {
                                             chat.child(settings::client_theme::frame_border_row(
@@ -20275,10 +20451,22 @@ impl Render for Root {
                                             // The header moves into the call area while a call shows (module 540462
                                             // `useExternalHeader`).
                                             Some(area) => area,
-                                            None => self.regions.place(
-                                                regions::Kind::Header,
-                                                regions::style_of(regions::Kind::Header),
-                                            ),
+                                            None => {
+                                                let header = self.regions.place(
+                                                    regions::Kind::Header,
+                                                    regions::style_of(regions::Kind::Header),
+                                                );
+                                                // A floating-panel theme's header is a panel, a gap above the chat.
+                                                match layout {
+                                                    Some(layout) => theme_panel(layout, header)
+                                                        .flex_none()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .mb(px(layout.gap))
+                                                        .into_any_element(),
+                                                    None => header,
+                                                }
+                                            }
                                         })
                                         .child(
                                             div()
@@ -20286,7 +20474,9 @@ impl Render for Root {
                                                 .flex_col()
                                                 .flex_1()
                                                 .min_h(px(0.))
-                                                .bg(color("--background-base-lower"))
+                                                .when(layout.is_none(), |chat| {
+                                                    chat.bg(color("--background-base-lower"))
+                                                })
                                                 .flex_row()
                                                 // "Hide chat": the call has the whole column (`.wrapper.noChat`).
                                                 .when(self.dm_call_chat_hidden(), |chat| {
@@ -20302,6 +20492,12 @@ impl Render for Root {
                                                 div()
                                                     .flex()
                                                     .flex_col()
+                                                    // A floating-panel theme's chat is a panel.
+                                                    .when_some(layout, |chat, layout| {
+                                                        chat.relative()
+                                                            .rounded(px(layout.radius))
+                                                            .bg(theme_panel_fill(layout))
+                                                    })
                                                     .flex_1()
                                                     .min_w(px(0.))
                                                     .h_full()
@@ -20315,6 +20511,7 @@ impl Render for Root {
                                                         regions::Kind::Messages,
                                                         regions::style_of(regions::Kind::Messages),
                                                     ))
+                                                    .children(timeout_notice)
                                                     .child(match self.chat_blocker() {
                                                         // `wrapper_ST_Y69` sits where the composer's form does: 8px in
                                                         // and over the list's last 16px.
@@ -20333,6 +20530,11 @@ impl Render for Root {
                                                                 }
                                                             })
                                                             .into_any_element(),
+                                                        // Module 699344 `renderMessageBanner`: a timeout replaces
+                                                        // the whole form, ahead of the gates inside it.
+                                                        None if let Some(until) = timeout_until => {
+                                                            self.timeout_composer(until, cx)
+                                                        }
                                                         // Module 678655's order: the Follow bar, an account
                                                         // that is not claimed, rules screening, then the
                                                         // server's other verification reasons.
@@ -20367,7 +20569,8 @@ impl Render for Root {
                                                             .unwrap_or_else(|| {
                                                                 self.composer_bar(cx).into_any_element()
                                                             }),
-                                                    }),
+                                                    })
+                                                    .children(layout.and_then(theme_panel_border)),
                                             )
                                                 })
                                                 .when_some(
@@ -20394,31 +20597,44 @@ impl Render for Root {
                                                             motion::side_panel::step(
                                                                 motion::side_panel::Slot::Members,
                                                                 shown,
-                                                                1. + member_w,
+                                                                Self::member_list_separation() + member_w,
                                                             )
                                                             .map(|frame| (frame, member_w))
                                                         }
                                                     },
                                                     |this, (frame, member_w)| {
+                                                        let members = self.regions.place(
+                                                            regions::Kind::Members,
+                                                            regions::style_of_members(member_w),
+                                                        );
+                                                        let separation = Self::member_list_separation();
                                                         let panel = div()
                                                             .flex_none()
-                                                            .w(px(1. + member_w))
+                                                            .w(px(separation + member_w))
                                                             .h_full()
                                                             .flex()
                                                             .flex_row()
                                                             .child(
                                                                 div()
                                                                     .flex_none()
-                                                                    .w(px(1.))
+                                                                    .w(px(separation))
                                                                     .h_full()
-                                                                    .bg(color(
-                                                                        "--background-mod-subtle",
-                                                                    )),
+                                                                    .when(layout.is_none(), |border| {
+                                                                        border.bg(color(
+                                                                            "--background-mod-subtle",
+                                                                        ))
+                                                                    }),
                                                             )
-                                                            .child(self.regions.place(
-                                                                regions::Kind::Members,
-                                                                regions::style_of_members(member_w),
-                                                            ))
+                                                            // A floating-panel theme's member list is a panel.
+                                                            .child(match layout {
+                                                                Some(layout) => theme_panel(layout, members)
+                                                                    .flex_none()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .overflow_hidden()
+                                                                    .into_any_element(),
+                                                                None => members,
+                                                            })
                                                             .into_any_element();
                                                         this.child(motion::side_panel::wrap(
                                                             frame, panel,
@@ -20634,7 +20850,34 @@ impl Render for Root {
                                 .children(self.sidebar_chat_panel(cx))
                                 .into_any_element()
                         };
-                    motion::layers::faded(self.main_row(rail, sidebar, content, cx), base_opacity)
+                    // A floating-panel theme: a page other than a channel's is one panel; the window keeps a gap
+                    // around the panels (a channel's header, messages and member list are panels of their own).
+                    let row = match layout {
+                        Some(layout) => {
+                            let content = if chat_page {
+                                content
+                            } else {
+                                theme_panel(layout, content)
+                                    .flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .into_any_element()
+                            };
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .min_w(px(0.))
+                                .pl(px(layout.gap))
+                                .pr(px(layout.gap))
+                                .pb(px(layout.gap))
+                                .child(self.main_row(rail, sidebar, content, cx))
+                                .into_any_element()
+                        }
+                        None => self.main_row(rail, sidebar, content, cx),
+                    };
+                    motion::layers::faded(row, base_opacity)
                 })
                 .when(!plugin_hooks::collapsible_ui::channel_list_collapsed(), |this| {
                     this.child(self.sidebar_resize_handle(cx))

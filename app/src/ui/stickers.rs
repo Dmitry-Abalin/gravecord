@@ -304,7 +304,7 @@ impl Root {
         SendContext {
             signed_in: self.stores.me().is_some(),
             everywhere: self
-                .premium()
+                .account_premium()
                 .has(dc_state::premium::Feature::StickersEverywhere),
             channel_guild: self.guild,
             external,

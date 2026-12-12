@@ -2257,8 +2257,10 @@ impl Root {
                 format!("push-to-talk mode={}", self.kb_push_to_talk())
             }
             ["ptt-event", value @ ("on" | "off")] => {
-                dc_voice::prefs().processing.set_push_to_talk_held(*value == "on");
-                self.ptt_held_changed(*value == "on");
+                use crate::ui::settings::{Talk, set_push_to_talk_held};
+                // A report of the system-wide hook.
+                set_push_to_talk_held(Talk::Hook, *value == "on");
+                self.ptt_held_changed();
                 cx.notify();
                 format!(
                     "ptt={} engine={}",

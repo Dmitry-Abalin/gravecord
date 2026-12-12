@@ -1062,7 +1062,7 @@ impl Root {
             })
             .map(|guild| guild.premium_tier);
         Account {
-            premium: self.premium_wire(),
+            premium: self.account_premium_wire(),
             guild_tier,
             stream_quality_bypass: super::plugin_hooks::fake_nitro_stream_quality(),
         }

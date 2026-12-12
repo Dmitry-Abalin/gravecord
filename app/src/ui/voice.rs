@@ -620,6 +620,12 @@ impl Root {
         }
     }
 
+    /// The account session ends while in a call: `CONNECTION_CLOSED` after `LOGOUT` destroys the RTC connection
+    /// (module 495867 `w()`). No voice state is sent from here; the gateway sends its leave as it shuts down.
+    pub(super) fn end_voice_for_session_end(&mut self, cx: &mut Context<Self>) {
+        self.end_voice(false, cx);
+    }
+
     /// Ends the call here; `tell` sends the voice state that leaves the channel.
     #[track_caller]
     fn end_voice(&mut self, tell: bool, cx: &mut Context<Self>) {

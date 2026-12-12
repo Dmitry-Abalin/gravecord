@@ -1413,6 +1413,13 @@ pub async fn run(
                 });
                 let _ = writeln!(output, "ch: {line}");
             }
+            // Capture only: `fakenitro probe` logs what FakeNitro would send for another server's emoji and sticker in
+            // the open channel; nothing is sent (`ui/plugin_hooks/fake_nitro.rs`).
+            #[cfg(feature = "capture")]
+            ["fakenitro", rest @ ..] => {
+                let line = root.update(cx, |root, _| root.script_fake_nitro(rest));
+                let _ = writeln!(output, "{line}");
+            }
             // Capture only: the call, stream and report surveys (`ui::feedback`).
             #[cfg(feature = "capture")]
             ["feedback", rest @ ..] => {
@@ -2770,6 +2777,15 @@ pub async fn run(
             }
             ["content", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_content(rest, cx));
+                let _ = writeln!(output, "{line}");
+            }
+            // Capture only: `members sim <guild id> <member count>` (see `ui/member_subscriptions.rs`).
+            ["members", rest @ ..] => {
+                let line = root.update(cx, |root, cx| {
+                    let line = root.script_members(rest);
+                    cx.notify();
+                    line
+                });
                 let _ = writeln!(output, "{line}");
             }
             // Capture only: `jump <message id>`, `jump reply` (the first reply whose original is not loaded),

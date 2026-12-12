@@ -922,8 +922,10 @@ impl super::Root {
     }
 }
 
-/// NoNitroUpsell (Equicord `src/equicordplugins/noNitroUpsell`): `premiumTypeOverride = 2` while it is on, so every
-/// place that reads the account's tier takes it as Nitro and leaves its upsell out, as the original tricks the client.
+/// NoNitroUpsell (Equicord `src/equicordplugins/noNitroUpsell`): `premiumTypeOverride = 2` while it is on, so the
+/// upsells, labels and hints read the account as Nitro and are left out (`Root::premium`). What may really be sent,
+/// used or saved keeps the account's own tier (`Root::account_premium`, the original's `premiumTypeActual`), as
+/// FakeNitro's `canUseEmotes` and `canUseStickers` read it.
 pub(super) fn premium_type_override() -> Option<u64> {
     if crate::plugins::bypassed() {
         return None;
@@ -931,7 +933,7 @@ pub(super) fn premium_type_override() -> Option<u64> {
     crate::plugins::with(premium_type_override_in)
 }
 
-fn premium_type_override_in(state: &State) -> Option<u64> {
+pub(in crate::ui) fn premium_type_override_in(state: &State) -> Option<u64> {
     state.is_on("NoNitroUpsell").then_some(2)
 }
 

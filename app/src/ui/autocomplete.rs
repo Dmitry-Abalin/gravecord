@@ -530,7 +530,7 @@ impl Root {
             ));
         }
         // Custom emoji: this server's, and every other server's with Nitro + USE_EXTERNAL_EMOJIS.
-        let tier = dc_state::premium::PremiumType::from_wire(self.premium_wire());
+        let tier = self.account_premium();
         let channel_allows_external = self.guild.is_none()
             || self
                 .autocomplete_channel()

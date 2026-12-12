@@ -36,6 +36,7 @@ pub mod interactions;
 pub mod local_activity;
 pub mod location_metadata;
 pub mod member_list;
+pub mod member_list_sim;
 pub mod members;
 pub mod users;
 pub mod message_kinds;
@@ -756,6 +757,9 @@ pub struct Guild {
     pub alerts_channel: Option<Id>,
     pub premium_tier: u64,
     pub premium_subscription_count: u64,
+    /// `premium_features.additional_sound_slots` (`premiumFeatures.additionalSoundSlots`, module 537975): soundboard
+    /// slots on top of the base eight (`fA` of module 473145).
+    pub additional_sound_slots: u64,
     /// Stage video is available only when the guild's advertised capacity is positive (module 279250).
     pub max_stage_video_channel_users: u64,
     /// `max_video_channel_users`: the video seats of a voice channel (`maxVideoChannelUsers`, `Pd` of module 147036).
@@ -1195,6 +1199,9 @@ impl Guild {
             alerts_channel: id(&properties["safety_alerts_channel_id"])
                 .or_else(|| id(&properties["public_updates_channel_id"])),
             premium_tier: properties["premium_tier"].as_u64().unwrap_or(0),
+            additional_sound_slots: properties["premium_features"]["additional_sound_slots"]
+                .as_u64()
+                .unwrap_or(0),
             premium_subscription_count: value["premium_subscription_count"]
                 .as_u64()
                 .or(properties["premium_subscription_count"].as_u64())
@@ -1274,6 +1281,11 @@ impl Guild {
                 .or_else(|| id(&value["public_updates_channel_id"]));
         }
         self.premium_tier = value["premium_tier"].as_u64().unwrap_or(self.premium_tier);
+        if value.get("premium_features").is_some() {
+            self.additional_sound_slots = value["premium_features"]["additional_sound_slots"]
+                .as_u64()
+                .unwrap_or(0);
+        }
         self.premium_subscription_count = value["premium_subscription_count"]
             .as_u64()
             .unwrap_or(self.premium_subscription_count);
@@ -6179,6 +6191,24 @@ mod tests {
     }
 
     #[test]
+    fn premium_features_carry_the_extra_sound_slots() {
+        let mut stores = super::Stores::default();
+        stores.dispatch(
+            "GUILD_CREATE",
+            &serde_json::json!({"id": "5", "name": "g", "channels": [],
+                "premium_features": {"features": [], "additional_sound_slots": 16}}),
+        );
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 16);
+        stores.dispatch("GUILD_UPDATE", &serde_json::json!({"id": "5", "name": "g"}));
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 16);
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "g", "premium_features": null}),
+        );
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 0);
+    }
+
+    #[test]
     fn guild_update_sets_preserves_and_clears_banner() {
         let mut stores = super::Stores::default();
         stores.dispatch(
@@ -6533,6 +6563,7 @@ mod tests {
                 .collect(),
             premium_tier: 0,
             premium_subscription_count: 0,
+            additional_sound_slots: 0,
             max_stage_video_channel_users: 0,
             max_video_channel_users: 0,
             max_members: None,

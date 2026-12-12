@@ -309,6 +309,7 @@ impl Shell {
     /// Ends the session and shows the login screen. `server`: the user asked to log out, so the token is retired at
     /// Discord too; a token Discord already refused is only dropped here.
     fn end_session(&mut self, server: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_account_session(cx);
         if let Some(session) = self.session.take() {
             session.abort();
         }
@@ -434,6 +435,7 @@ impl Shell {
         if crate::inert::skip("add account") {
             return;
         }
+        self.close_account_session(cx);
         if let Some(session) = self.session.take() {
             session.abort();
         }
@@ -441,6 +443,15 @@ impl Shell {
         crate::ui::start_cache::forget();
         self.switched = true;
         self.signed_in(token, window, cx);
+    }
+
+    /// The account session of the main view ends (`LOGOUT`): its call ends, its rings and every other looping sound
+    /// stop, and none of them can start again under the next session.
+    fn close_account_session(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Main(root) = &self.screen {
+            root.update(cx, |root, cx| root.end_account_session(cx));
+        }
+        crate::sounds::end_session();
     }
 
     /// The signed in account's token goes into its own credential entry, so Switch Accounts can come back to it.
@@ -485,6 +496,7 @@ impl Shell {
             }
             return;
         };
+        self.close_account_session(cx);
         if let Some(session) = self.session.take() {
             session.abort();
         }

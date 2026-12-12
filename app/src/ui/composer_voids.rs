@@ -159,7 +159,8 @@ impl Root {
             }
             // A custom emoji the user can use here by its name (`getDisambiguatedEmojiContext`).
             RawKind::Emoji(name) => {
-                let premium = dc_state::premium::PremiumType::from_wire(self.premium_wire())
+                let premium = self
+                    .account_premium()
                     .has(dc_state::premium::Feature::EmojisEverywhere);
                 self.stores
                     .guilds

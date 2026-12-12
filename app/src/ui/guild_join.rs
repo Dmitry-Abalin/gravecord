@@ -309,7 +309,7 @@ impl Root {
             .is_some_and(|user| user.has_flag(dc_state::USER_FLAG_STAFF));
         staff
             || self
-                .premium()
+                .account_premium()
                 .has(dc_state::premium::Feature::IncreasedGuildLimit)
     }
 

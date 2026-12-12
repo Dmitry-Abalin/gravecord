@@ -337,6 +337,18 @@ fn label_of(action: &str) -> &'static str {
         .map_or("", |(_, label, _)| label)
 }
 
+/// A Push to Talk keybind went down or up: whether any of them is held now. Each one counts apart, so letting go of one
+/// leaves the input open while another is held (`CC` of module 596339 adds and deletes ids in its set and forces the
+/// input while the set is not empty).
+fn talk_held(talking: &mut HashSet<String>, id: &str, down: bool) -> bool {
+    if down {
+        talking.insert(id.to_owned());
+    } else {
+        talking.remove(id);
+    }
+    !talking.is_empty()
+}
+
 /// What a keybind does in this client when it goes down or up.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::ui) enum Effect {
@@ -633,6 +645,8 @@ pub(in crate::ui) struct State {
     fired: Vec<String>,
     /// `PUSH_TO_MUTE` is held.
     pub temp_mute: bool,
+    /// The Push to Talk keybinds held down (`held` of `CC` in module 596339).
+    talking: HashSet<String>,
 }
 
 impl State {
@@ -914,6 +928,12 @@ impl Root {
     /// The press or release of a keybind that owns it. `synthetic`: the release is a hook stopping, or the window
     /// losing a press it alone saw, not keys going up.
     fn kb_act(&mut self, id: &str, down: bool, synthetic: bool, cx: &mut Context<Self>) {
+        // A Push to Talk keybind let go stops counting whatever else applies (deleted meanwhile, the other mode).
+        if !down && self.settings_extra.kb.talking.contains(id) {
+            let any = talk_held(&mut self.settings_extra.kb.talking, id, false);
+            super::voice::set_push_to_talk_held(super::voice::Talk::Keybind, any);
+            self.ptt_held_changed();
+        }
         let Some(keybind) = load().into_iter().find(|keybind| keybind.id == id) else {
             return;
         };
@@ -933,6 +953,12 @@ impl Root {
             return;
         };
         if holds {
+            let effect = match effect {
+                Effect::Talk(held) => {
+                    Effect::Talk(talk_held(&mut self.settings_extra.kb.talking, id, held))
+                }
+                other => other,
+            };
             self.kb_apply(&keybind.action, down, effect, cx);
             return;
         }
@@ -1022,8 +1048,8 @@ impl Root {
                 }
             }
             Effect::Talk(held) => {
-                super::voice::set_push_to_talk_held(held);
-                self.ptt_held_changed(held);
+                super::voice::set_push_to_talk_held(super::voice::Talk::Keybind, held);
+                self.ptt_held_changed();
             }
             Effect::PushToMute(held) => {
                 self.settings_extra.kb.temp_mute = held;
@@ -2172,6 +2198,20 @@ mod tests {
         let (acts, handed) = claim(handed, Source::Hook, false, t);
         assert!(acts);
         assert_eq!(handed.owner, None);
+    }
+
+    /// Two Push to Talk keybinds held: letting go of one keeps the input open until the other goes up too.
+    #[test]
+    fn push_to_talk_stays_held_while_any_keybind_is() {
+        let mut talking = HashSet::new();
+        assert!(talk_held(&mut talking, "1", true));
+        assert!(talk_held(&mut talking, "2", true));
+        assert!(talk_held(&mut talking, "1", false));
+        assert!(!talk_held(&mut talking, "2", false));
+        assert!(
+            !talk_held(&mut talking, "2", false),
+            "a second up changes nothing"
+        );
     }
 
     /// Focused, a Ctrl+M toggle is reported by the hook and by the window, in either order and with either one's

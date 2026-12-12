@@ -449,6 +449,14 @@ pub fn chat_input(
     }
 }
 
+/// Module 699344 `renderMessageBanner`: while the account's timeout is still ahead (316031 `n`:
+/// `communicationDisabledUntil` after now) and it may not `can(ADMINISTRATOR, guild)` (which the owner also passes),
+/// the timed-out banner takes the place of the whole chat form. Returns the timeout's end in Unix milliseconds.
+pub fn timeout_banner_until(guild: &Guild, me: Me, now_ms: i64) -> Option<i64> {
+    let until = guild.my_timeout_until.filter(|until| *until > now_ms)?;
+    (compute(guild, &[], me, now_ms) & ADMINISTRATOR == 0).then_some(until)
+}
+
 /// 148719: a private channel. A voice or stage channel @everyone cannot connect to, or any channel whose @everyone
 /// overwrite denies View Channel.
 pub fn is_private(guild: &Guild, channel: &Channel) -> bool {
@@ -1040,6 +1048,86 @@ mod chat_input_tests {
         assert!(input(&stores, ANNOUNCEMENTS, true).shows_disabled());
         // @everyone never reaches a private thread.
         assert!(!input(&stores, 15, true).previewing);
+    }
+
+    fn member_update(stores: &mut crate::Stores, roles: &[Id], until: Option<String>) {
+        stores.dispatch(
+            "GUILD_MEMBER_UPDATE",
+            &json!({
+                "guild_id": "100",
+                "user": {"id": "5", "username": "me"},
+                "roles": roles.iter().map(Id::to_string).collect::<Vec<_>>(),
+                "communication_disabled_until": until,
+            }),
+        );
+    }
+
+    fn banner(stores: &crate::Stores, now_ms: i64) -> Option<i64> {
+        timeout_banner_until(stores.guild(GUILD).unwrap(), ME, now_ms)
+    }
+
+    #[test]
+    fn a_timeout_replaces_the_form_until_it_ends_or_is_lifted() {
+        let mut stores = stores(9, &[]);
+        let now = now_ms();
+        assert_eq!(banner(&stores, now), None);
+        let end = chrono::Utc::now() + chrono::Duration::minutes(5);
+        member_update(&mut stores, &[], Some(end.to_rfc3339()));
+        assert_eq!(banner(&stores, now), Some(end.timestamp_millis()));
+        // The text area under it has lost Send Messages too, in channels and threads alike.
+        assert!(disabled(&stores, OPEN));
+        assert!(disabled(&stores, 10));
+        // Once the end has passed, the composer is back without any gateway event.
+        assert_eq!(banner(&stores, end.timestamp_millis()), None);
+        assert_eq!(banner(&stores, end.timestamp_millis() + 1), None);
+        // A moderator lifting it sends the member with a null timeout.
+        member_update(&mut stores, &[], None);
+        assert_eq!(banner(&stores, now), None);
+        assert!(!disabled(&stores, OPEN));
+    }
+
+    #[test]
+    fn administrators_and_the_owner_never_see_the_timeout_banner() {
+        let end = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let mut admin = stores(9, &[ADMINS]);
+        member_update(&mut admin, &[ADMINS], Some(end.clone()));
+        assert_eq!(banner(&admin, now_ms()), None);
+        assert!(!disabled(&admin, ANNOUNCEMENTS));
+        let mut owner = stores(ME.id, &[]);
+        member_update(&mut owner, &[], Some(end.clone()));
+        assert_eq!(banner(&owner, now_ms()), None);
+        // A moderator role without Administrator does not exempt.
+        let mut moderator = stores(9, &[MODS]);
+        member_update(&mut moderator, &[MODS], Some(end));
+        assert!(banner(&moderator, now_ms()).is_some());
+    }
+
+    #[test]
+    fn slowmode_is_bypassed_with_the_permission_from_a_role_overwrite_or_administrator() {
+        let mut stores = stores(9, &[MODS]);
+        let bypass = |stores: &crate::Stores, channel: Id| {
+            let guild = stores.guild(GUILD).unwrap();
+            let channel = guild.channels.iter().find(|c| c.id == channel).unwrap();
+            can_in_channel(guild, channel, ME, BYPASS_SLOWMODE)
+        };
+        assert!(!bypass(&stores, OPEN));
+        stores.dispatch(
+            "CHANNEL_UPDATE",
+            &json!({"id": "1", "guild_id": "100", "type": 0, "name": "open", "permission_overwrites": [
+                {"id": "200", "type": 0, "allow": BYPASS_SLOWMODE.to_string(), "deny": "0"}
+            ]}),
+        );
+        assert!(bypass(&stores, OPEN));
+        // A member overwrite denying it wins over the role's allow.
+        stores.dispatch(
+            "CHANNEL_UPDATE",
+            &json!({"id": "1", "guild_id": "100", "type": 0, "name": "open", "permission_overwrites": [
+                {"id": "200", "type": 0, "allow": BYPASS_SLOWMODE.to_string(), "deny": "0"},
+                {"id": "5", "type": 1, "allow": "0", "deny": BYPASS_SLOWMODE.to_string()}
+            ]}),
+        );
+        assert!(!bypass(&stores, OPEN));
+        assert!(bypass(&super::chat_input_tests::stores(9, &[ADMINS]), OPEN));
     }
 }
 

@@ -4,6 +4,10 @@
 
 use crate::aliases::expand_aliases;
 use crate::color::{eval_numeric, parse_color, split_top_level};
+use crate::layout::{
+    PANEL_PROPS, Panel, ThemeLayout, derive_layout, discord_length_default, expand_box_shorthand,
+    panel_of_class,
+};
 use cssparser::{Parser, ParserInput, Token};
 use dc_tokens::Theme;
 use serde::{Deserialize, Serialize};
@@ -75,6 +79,8 @@ pub struct ResolvedTheme {
     pub font_faces: Vec<FontFaceSpec>,
     /// Window wallpaper / gradient / blur / shading configuration.
     pub background: ThemeBackground,
+    /// Floating-panel geometry, when the theme spaces the main window's panels apart.
+    pub layout: Option<ThemeLayout>,
     /// Diagnostic counts & warnings for the user.
     pub diagnostics: ThemeDiagnostics,
 }
@@ -88,12 +94,20 @@ struct RawDecl {
     order: usize,
 }
 
+/// A box property declared on one of the main window's panels (`layout::Panel`).
+#[derive(Clone, Debug)]
+struct PanelDecl {
+    panel: Panel,
+    decl: RawDecl,
+}
+
 #[derive(Clone, Debug)]
 struct ContainerBlock {
     cond: ContainerCond,
     decls: Vec<RawDecl>,
     bg_decls: Vec<RawDecl>,
     font_decls: Vec<RawDecl>,
+    panel_decls: Vec<PanelDecl>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +124,7 @@ struct CollectState {
     var_decls: Vec<RawDecl>,
     bg_decls: Vec<RawDecl>,
     font_decls: Vec<RawDecl>,
+    panel_decls: Vec<PanelDecl>,
     containers: Vec<ContainerBlock>,
     total_rules: usize,
     matched_rules: usize,
@@ -141,6 +156,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     let mut extra_vars = state.var_decls.clone();
     let mut extra_bg = state.bg_decls.clone();
     let mut extra_font = state.font_decls.clone();
+    let mut extra_panel = state.panel_decls.clone();
     let mut activated_any = false;
     for block in &state.containers {
         if eval_container_cond(&block.cond, &resolved_vars) {
@@ -148,6 +164,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
             extra_vars.extend(block.decls.iter().cloned());
             extra_bg.extend(block.bg_decls.iter().cloned());
             extra_font.extend(block.font_decls.iter().cloned());
+            extra_panel.extend(block.panel_decls.iter().cloned());
         }
     }
     if activated_any {
@@ -177,8 +194,10 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
     let code_font = extract_code_font(&resolved_vars);
 
     // Resolve background image / gradient / blur / shading.
-    let bg_props = apply_decl_cascade(&extra_bg);
-    let background = extract_background(&resolved_vars, &bg_props);
+    let background = extract_background(&resolved_vars, &extra_bg);
+
+    // Floating-panel geometry from the rules aimed at the main window's panels.
+    let layout = derive_layout(&panel_props(&extra_panel, &resolved_vars, base_theme));
 
     let custom_vars_count = resolved_vars.len();
     let resolved_tokens = tokens.len();
@@ -191,6 +210,7 @@ pub fn compile_stylesheets(sources: &[&str], base_theme: Theme) -> ResolvedTheme
         code_font,
         font_faces: state.font_faces,
         background,
+        layout,
         diagnostics: ThemeDiagnostics {
             total_rules: state.total_rules,
             matched_rules: state.matched_rules,
@@ -271,6 +291,11 @@ fn parse_rule_list(
                 }
                 state.total_rules += 1;
                 let scope = match_selector_scope(&selector, base_theme);
+                let panels = if scope.is_none() {
+                    match_panel_selectors(&selector, base_theme)
+                } else {
+                    Vec::new()
+                };
                 let _ = parser.parse_nested_block(|nested| {
                     if let Some(scope) = scope {
                         state.matched_rules += 1;
@@ -318,6 +343,33 @@ fn parse_rule_list(
                                     cb.font_decls.push(d);
                                 } else {
                                     state.font_decls.push(d);
+                                }
+                            }
+                        }
+                    } else if !panels.is_empty() {
+                        state.matched_rules += 1;
+                        for (name, value, important) in parse_declaration_block(nested) {
+                            if !PANEL_PROPS.contains(&name.as_str()) {
+                                continue;
+                            }
+                            for (longhand, side) in expand_box_shorthand(&name, &value) {
+                                for &(panel, specificity) in &panels {
+                                    state.order_seq += 1;
+                                    let d = PanelDecl {
+                                        panel,
+                                        decl: RawDecl {
+                                            name: longhand.clone(),
+                                            value: side.clone(),
+                                            important,
+                                            specificity,
+                                            order: state.order_seq,
+                                        },
+                                    };
+                                    if let Some(ref mut cb) = active_container {
+                                        cb.panel_decls.push(d);
+                                    } else {
+                                        state.panel_decls.push(d);
+                                    }
                                 }
                             }
                         }
@@ -395,6 +447,24 @@ fn parse_at_rule(
                 Ok::<_, cssparser::ParseError<'_, ()>>(())
             });
         }
+        // `@property --x { initial-value: v }`: the value a toggle has when no rule sets it, below every rule.
+        "property" if has_block && !imports_only => {
+            let name = prelude.trim().to_owned();
+            let _ = parser.parse_nested_block(|nested| {
+                for (prop, value, _) in parse_declaration_block(nested) {
+                    if prop == "initial-value" && name.starts_with("--") {
+                        state.var_decls.push(RawDecl {
+                            name: name.clone(),
+                            value,
+                            important: false,
+                            specificity: 0,
+                            order: 0,
+                        });
+                    }
+                }
+                Ok::<_, cssparser::ParseError<'_, ()>>(())
+            });
+        }
         "media" if has_block => {
             let matches_media = imports_only || media_matches(&prelude, base_theme);
             let _ = parser.parse_nested_block(|nested| {
@@ -419,6 +489,7 @@ fn parse_at_rule(
                     decls: Vec::new(),
                     bg_decls: Vec::new(),
                     font_decls: Vec::new(),
+                    panel_decls: Vec::new(),
                 };
                 let _ = parser.parse_nested_block(|nested| {
                     parse_rule_list(nested, base_theme, state, false, Some(&mut block));
@@ -611,6 +682,45 @@ fn match_selector_scope(selector_list: &str, base_theme: Theme) -> Option<ScopeM
         }
     }
     best
+}
+
+/// The main-window panels a selector list styles (`layout::Panel`), each with its specificity: a selector counts when
+/// its last compound is exactly one panel class and everything before it is a root scope (`#app-mount`, `body`,
+/// `.theme-dark`, ...). A pseudo-class, a second class or a sibling combinator on the panel leaves it out.
+fn match_panel_selectors(selector_list: &str, base_theme: Theme) -> Vec<(Panel, u16)> {
+    let cleaned = strip_css_comments(selector_list);
+    let mut out: Vec<(Panel, u16)> = Vec::new();
+    for raw_sel in split_top_level(&cleaned, ',') {
+        let segments: Vec<&str> = raw_sel
+            .split(|c: char| c.is_ascii_whitespace() || c == '>')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some((last, scopes)) = segments.split_last() else {
+            continue;
+        };
+        let Some(panel) = last.strip_prefix('.').and_then(panel_of_class) else {
+            continue;
+        };
+        let mut specificity: u16 = 10;
+        let mut scoped = true;
+        for seg in scopes {
+            match match_single_selector(seg, base_theme) {
+                Some(m) => specificity = specificity.saturating_add(m.specificity),
+                None => {
+                    scoped = false;
+                    break;
+                }
+            }
+        }
+        if !scoped {
+            continue;
+        }
+        match out.iter_mut().find(|(p, _)| *p == panel) {
+            Some(entry) => entry.1 = entry.1.max(specificity),
+            None => out.push((panel, specificity)),
+        }
+    }
+    out
 }
 
 fn match_single_selector(sel: &str, base_theme: Theme) -> Option<ScopeMatch> {
@@ -863,6 +973,37 @@ fn resolve_all_vars(raw: &HashMap<String, String>, base_theme: Theme) -> HashMap
     resolved
 }
 
+/// Each panel's winning box properties, `var()` expanded against the theme's variables.
+fn panel_props(
+    decls: &[PanelDecl],
+    vars: &HashMap<String, String>,
+    base_theme: Theme,
+) -> HashMap<(Panel, String), String> {
+    let mut best: HashMap<(Panel, &str), &RawDecl> = HashMap::new();
+    for PanelDecl { panel, decl } in decls {
+        let key = (*panel, decl.name.as_str());
+        let replace = best.get(&key).is_none_or(|prev| {
+            (decl.important, decl.specificity, decl.order)
+                >= (prev.important, prev.specificity, prev.order)
+        });
+        if replace {
+            best.insert(key, decl);
+        }
+    }
+    best.into_iter()
+        .map(|((panel, name), decl)| {
+            let value = expand_var_expr(
+                &decl.value,
+                vars,
+                &mut HashMap::new(),
+                &mut HashSet::new(),
+                base_theme,
+            );
+            ((panel, name.to_owned()), value)
+        })
+        .collect()
+}
+
 fn resolve_var_key(
     key: &str,
     raw: &HashMap<String, String>,
@@ -880,6 +1021,8 @@ fn resolve_var_key(
         expand_var_expr(val, raw, cache, visiting, base_theme)
     } else if let Some(packed) = base_theme.get(key) {
         format_packed_rgba(packed)
+    } else if let Some(length) = discord_length_default(key) {
+        length.to_owned()
     } else {
         String::new()
     };
@@ -1145,10 +1288,7 @@ fn first_usable_font_family(list: &str) -> Option<String> {
     None
 }
 
-fn extract_background(
-    vars: &HashMap<String, String>,
-    bg_props: &HashMap<String, String>,
-) -> ThemeBackground {
+fn extract_background(vars: &HashMap<String, String>, bg_decls: &[RawDecl]) -> ThemeBackground {
     let mut bg = ThemeBackground {
         opacity: 1.0,
         ..Default::default()
@@ -1174,20 +1314,39 @@ fn extract_background(
         }
     }
 
-    // 2. Fallback to `body` / `#app-mount` / `.bg_*` `background-image` / `background` rules
+    // 2. Fallback to `body` / `#app-mount` / `.bg_*` `background-image` / `background` rules. These name different
+    //    elements, so a `background: transparent` that clears one of them (Midnight's `body, #app-mount, .app_*`)
+    //    does not take away the picture another one carries (its `#app-mount .bg_*`): the winner is picked among
+    //    the declarations that carry a picture or a gradient.
     if !bg.is_active() {
-        for key in ["background-image", "background"] {
-            if let Some(raw) = bg_props.get(key) {
-                let expanded = expand_var_expr(raw, vars, &mut HashMap::new(), &mut HashSet::new(), Theme::Darker);
-                if let Some(u) = extract_css_url(&expanded) {
-                    bg.image_url = Some(u);
-                    break;
-                }
-                if let Some(grad) = parse_linear_gradient(&expanded) {
-                    bg.gradient = Some(grad);
-                    break;
-                }
+        let mut best: Option<(&RawDecl, Option<String>, Option<GradientSpec>)> = None;
+        for decl in bg_decls {
+            let expanded = expand_var_expr(
+                &decl.value,
+                vars,
+                &mut HashMap::new(),
+                &mut HashSet::new(),
+                Theme::Darker,
+            );
+            let url = extract_css_url(&expanded);
+            let gradient = url
+                .is_none()
+                .then(|| parse_linear_gradient(&expanded))
+                .flatten();
+            if url.is_none() && gradient.is_none() {
+                continue;
             }
+            let wins = best.as_ref().is_none_or(|(prev, ..)| {
+                (decl.important, decl.specificity, decl.order)
+                    >= (prev.important, prev.specificity, prev.order)
+            });
+            if wins {
+                best = Some((decl, url, gradient));
+            }
+        }
+        if let Some((_, url, gradient)) = best {
+            bg.image_url = url;
+            bg.gradient = gradient;
         }
     }
 
@@ -1464,6 +1623,115 @@ body {
             cv_res.background.blur_px,
             cv_res.background.shading,
             cv_res.tokens.get("--brand-500"),
+        );
+    }
+
+    /// The floating-panel pattern of Midnight's `main.css` and `user-panel.css`: a panel rule listing the main
+    /// window's boxes among other selectors, margins in `var(--gap)`, a toggle declared with `@property`.
+    const PANELS_CSS: &str = r#"
+@property --small-user-panel { syntax: 'off | on'; inherits: false; initial-value: off; }
+body {
+    --gap: 10px;
+    --border-thickness: 2px;
+    --border-subtle: #ff0000;
+}
+.container_rhYbEd > .toolbar_rhYbEd,
+.guilds_pog62O,
+.sidebarList_pog62O,
+.chatContent_z_gUBg,
+.container_86es0b {
+    background-color: var(--background-base-lower);
+    border-radius: var(--radius-lg);
+    border: var(--border-thickness) solid var(--border-subtle);
+    &:hover { border-color: #00ff00; }
+}
+.guilds_pog62O:hover { margin-right: 99px; }
+.sidebar_pog62O { margin: 0 var(--gap) var(--gap) var(--gap); }
+.guilds_pog62O {
+    margin-bottom: calc(var(--custom-app-panels-height, 0) + var(--gap));
+    margin-right: var(--gap);
+}
+.container_86es0b { margin-left: var(--gap); }
+@container body style(--small-user-panel: on) {
+    .guilds_pog62O { margin-bottom: 0; }
+}
+"#;
+
+    #[test]
+    fn panel_rules_give_the_floating_layout() {
+        let res = compile_stylesheets(&[PANELS_CSS], Theme::Darker);
+        let layout = res.layout.expect("layout");
+        assert_eq!(layout.gap, 10.);
+        // `--radius-lg` is the official client's 16px when the theme leaves it alone.
+        assert_eq!(layout.radius, 16.);
+        assert_eq!(layout.border_width, 2.);
+        assert_eq!(layout.border_color, Some(0xff00_00ff));
+        assert_eq!(
+            layout.background,
+            Some(Theme::Darker.color("--background-base-lower"))
+        );
+        // `@property`'s `off` keeps the server list above the user panel.
+        assert!(!layout.rail_full_height);
+
+        let small = format!("{PANELS_CSS}\nbody {{ --small-user-panel: on; }}");
+        let res = compile_stylesheets(&[&small], Theme::Darker);
+        assert!(res.layout.expect("layout").rail_full_height);
+    }
+
+    #[test]
+    fn no_layout_without_space_between_panels() {
+        assert_eq!(compile_stylesheets(&[], Theme::Darker).layout, None);
+        let css = r#"
+.chatContent_z_gUBg { border-radius: 8px; border: 1px solid red; }
+.guilds_pog62O.extra_x { margin-right: 12px; }
+.wrapper .guilds_pog62O { margin-right: 12px; }
+.guilds_pog62O + div { margin-right: 12px; }
+"#;
+        assert_eq!(compile_stylesheets(&[css], Theme::Darker).layout, None);
+        let scoped = "#app-mount .theme-dark .guilds_pog62O { margin-right: var(--space-8); }";
+        assert_eq!(
+            compile_stylesheets(&[scoped], Theme::Darker)
+                .layout
+                .map(|l| l.gap),
+            Some(8.)
+        );
+    }
+
+    #[test]
+    fn property_initial_value_switches_container_blocks() {
+        let css = r#"
+@property --colors { syntax: 'off | on'; inherits: false; initial-value: on; }
+@container root style(--colors: on) {
+    .theme-dark { --background-brand: #123456; }
+}
+"#;
+        let res = compile_stylesheets(&[css], Theme::Darker);
+        assert_eq!(res.tokens.get("--background-brand"), Some(&0x1234_56ff));
+        let off = format!("{css}\n:root {{ --colors: off; }}");
+        let res = compile_stylesheets(&[&off], Theme::Darker);
+        assert_ne!(res.tokens.get("--background-brand"), Some(&0x1234_56ff));
+    }
+
+    #[test]
+    fn a_transparent_root_background_does_not_hide_the_wallpaper_layer() {
+        // Midnight's `background-image.css` and the end of its `main.css`.
+        let css = r#"
+body { --background-image: on; --background-image-url: url('https://example.com/iceland.jpg'); }
+@container body style(--background-image: on) {
+    #app-mount .bg_Fd0FEH { background: var(--background-image-url); background-size: cover; }
+}
+.app_QbT-Jy, #app-mount, body { background: transparent !important; }
+"#;
+        let res = compile_stylesheets(&[css], Theme::Darker);
+        assert_eq!(
+            res.background.image_url.as_deref(),
+            Some("https://example.com/iceland.jpg")
+        );
+        let off = css.replacen("--background-image: on", "--background-image: off", 1);
+        assert!(
+            !compile_stylesheets(&[&off], Theme::Darker)
+                .background
+                .is_active()
         );
     }
 }

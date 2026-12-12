@@ -113,20 +113,23 @@ impl Root {
     /// `server-settings <page>`: Server Settings of the server in view (the fixture server when none is) on a page named
     /// as the variant, in lower case: `emoji`, `roles`, `automod`.
     pub(crate) fn script_server_settings(&mut self, name: &str, cx: &mut Context<Self>) -> String {
-        const PAGES: [Page; 23] = [
+        const PAGES: [Page; 29] = [
             Page::Profile,
             Page::Tag,
+            Page::GuildTheme,
             Page::Engagement,
             Page::BoostPerks,
             Page::Emoji,
             Page::Stickers,
             Page::Soundboard,
+            Page::OfficialMessages,
             Page::Members,
             Page::Roles,
             Page::Invites,
             Page::Access,
             Page::Integrations,
             Page::AppDirectory,
+            Page::LinkedGameOrganization,
             Page::SafetySetup,
             Page::AuditLog,
             Page::Bans,
@@ -136,6 +139,9 @@ impl Root {
             Page::Insights,
             Page::Welcome,
             Page::Landing,
+            Page::RoleSubscriptions,
+            Page::GuildProducts,
+            Page::Promo,
             Page::Template,
         ];
         let Some(page) = PAGES

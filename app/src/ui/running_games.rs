@@ -373,7 +373,7 @@ impl Root {
                 .flat_map(|guild| guild.emojis.iter())
                 .find(|emoji| emoji.id == custom.emoji_id && emoji.available)
                 .filter(|emoji| {
-                    let tier = self.premium();
+                    let tier = self.account_premium();
                     tier.has(dc_state::premium::Feature::EmojisEverywhere)
                         && (!emoji.animated || tier.has(dc_state::premium::Feature::AnimatedEmojis))
                 })

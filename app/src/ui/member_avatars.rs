@@ -949,7 +949,8 @@ impl Root {
             .guild
             .and_then(|guild| self.stores.member_lists.get(&guild))
             .into_iter()
-            .flat_map(|list| list.rows.iter())
+            // Only the rows that were sent: a large server's list is mostly slots nobody scrolled to.
+            .flat_map(|list| list.rows.populated_values())
             .filter_map(|row| match row {
                 dc_state::member_list::Row::Member { user, .. } => {
                     Some((user.id, self.equipped_decoration(user).cloned()))

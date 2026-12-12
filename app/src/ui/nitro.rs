@@ -2628,7 +2628,7 @@ impl Root {
         id: impl PartialEq<u64> + Copy,
         animated: bool,
     ) -> bool {
-        let tier = self.premium();
+        let tier = self.account_premium();
         let own = self
             .guild
             .and_then(|current| self.stores.guilds.iter().find(|guild| guild.id == current))
@@ -2816,19 +2816,25 @@ impl Root {
         )
     }
 
-    /// Whether the account has any Nitro (`premium_type`), including UI-only plugin overrides such as `NoNitroUpsell`.
+    /// The tier the Nitro upsells, labels and hints are drawn for: NoNitroUpsell's override when it is on, else the
+    /// account's own. Whatever decides what may be sent, used or saved reads `account_premium` instead.
     pub(super) fn premium(&self) -> PremiumType {
         PremiumType::from_wire(self.premium_wire())
     }
 
-    /// The account's actual Nitro tier from Discord (`stores.account.premium_type`), never spoofed by UI-only
-    /// plugins like `NoNitroUpsell`. Use this for server-enforced limits such as message length and upload size.
+    /// The account's own Nitro tier from Discord (`premiumTypeActual`), never NoNitroUpsell's override. Every lock
+    /// and every send, upload or save decision reads this, since Discord holds the account to it.
     pub(super) fn account_premium(&self) -> PremiumType {
-        PremiumType::from_wire(self.stores.account.premium_type)
+        PremiumType::from_wire(self.account_premium_wire())
     }
 
-    /// The account's `premium_type` as `UserStore` gives it: `premiumTypeOverride ?? premiumType`. Not in the pinned
-    /// client: NoNitroUpsell's override (`plugin_hooks.rs`).
+    /// `account_premium` as the wire value (0 none, 1 Classic, 2 Nitro, 3 Basic).
+    pub(super) fn account_premium_wire(&self) -> Option<u64> {
+        self.stores.account.premium_type
+    }
+
+    /// The account's `premium_type` as `UserStore` gives it: `premiumTypeOverride ?? premiumType`, for upsell
+    /// rendering only. Not in the pinned client: NoNitroUpsell's override (`plugin_hooks.rs`).
     pub(super) fn premium_wire(&self) -> Option<u64> {
         super::plugin_hooks::premium_type_override().or(self.stores.account.premium_type)
     }

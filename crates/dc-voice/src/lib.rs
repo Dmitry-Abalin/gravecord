@@ -97,6 +97,7 @@ mod quiet_lab;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sound;
+pub mod sound_clip;
 #[cfg(test)]
 mod speech_lab;
 mod stream_conn;

@@ -1049,8 +1049,14 @@ impl Root {
     }
 
     pub(super) fn clips_export_clip(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(clip) = self.clips.engine.clips.get(id) else {
+            return;
+        };
+        let (edit, _) = super::model::Edit::of(&clip.meta, clip.meta.length as f64 / 1000.);
+        let file_name =
+            actions::export_file_name(edit.name.as_deref(), clip.meta.created_at, "mp4");
         if let Some(job) = self.clips_stored_job(id) {
-            self.clips_export_job(job, cx);
+            self.clips_export_job(job, file_name, cx);
         }
     }
 
