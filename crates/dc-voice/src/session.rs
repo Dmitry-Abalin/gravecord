@@ -567,19 +567,27 @@ pub(crate) struct UdpFailures {
     consecutive: u32,
     pub sent_packets: u64,
     pub sent_bytes: u64,
+    /// Datagrams the socket refused, and the last reason, for the debug log.
+    pub failed_packets: u64,
+    pub last_error: Option<std::io::ErrorKind>,
 }
 impl UdpFailures {
     /// Best-effort datagram send (RTCP feedback, keepalives, discovery retransmits): never kills
     /// the call on transient routing/interface errors.
     pub(crate) fn send_best_effort(&mut self, socket: &UdpSocket, data: &[u8]) -> bool {
-        if socket.try_send(data).is_ok() {
-            self.since = None;
-            self.consecutive = 0;
-            self.sent_packets += 1;
-            self.sent_bytes += data.len() as u64;
-            true
-        } else {
-            false
+        match socket.try_send(data) {
+            Ok(_) => {
+                self.since = None;
+                self.consecutive = 0;
+                self.sent_packets += 1;
+                self.sent_bytes += data.len() as u64;
+                true
+            }
+            Err(error) => {
+                self.failed_packets += 1;
+                self.last_error = Some(error.kind());
+                false
+            }
         }
     }
 

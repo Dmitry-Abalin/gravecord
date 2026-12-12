@@ -352,6 +352,20 @@ impl Sim {
         }
     }
 
+    /// Nothing `name`'s Go Live socket sends reaches the stream server any more, while the server's reports still reach
+    /// it (`VoiceServer::deafen_uplink`).
+    pub fn stream_deafen_uplink(&self, name: &str) -> String {
+        let count = self.inner.stream_server.deafen_uplink(name, true);
+        format!("{count} stream uplink(s) of {name} went deaf")
+    }
+
+    /// No socket of `name`'s current Go Live connection is heard any more, a fresh one included
+    /// (`VoiceServer::deafen_connection`).
+    pub fn stream_deafen_connection(&self, name: &str) -> String {
+        let count = self.inner.stream_server.deafen_connection(name, true);
+        format!("{count} stream connection(s) of {name} went deaf")
+    }
+
     /// The stream server drops our connections to its streams with `code`, and nothing is dispatched: a transient
     /// loss the client has to recover from by itself.
     pub fn stream_drop(&self, code: u16) -> String {

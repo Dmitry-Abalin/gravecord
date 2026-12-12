@@ -819,6 +819,11 @@ pub(crate) fn keepalive(sequence: u32) -> [u8; 8] {
     packet
 }
 
+/// The server's echo of a [`keepalive`]: it hands the eight bytes back unchanged.
+pub(crate) fn is_keepalive(packet: &[u8]) -> bool {
+    packet.len() == 8 && packet[..4] == [0x13, 0x37, 0xca, 0xfe]
+}
+
 /// Voice servers advertise public addresses; anything else would point media at the LAN.
 pub(crate) fn public_ip(ip: IpAddr) -> bool {
     // The call simulator listens on loopback, and only there.
@@ -909,6 +914,9 @@ mod tests {
     #[test]
     fn keepalive_counter_is_little_endian() {
         assert_eq!(keepalive(0x0102_0304), [0x13, 0x37, 0xca, 0xfe, 4, 3, 2, 1]);
+        assert!(is_keepalive(&keepalive(7)));
+        assert!(!is_keepalive(&keepalive(7)[..7]));
+        assert!(!is_keepalive(&[0x80, 0xc8, 0, 1, 0, 0, 0, 0]));
     }
 
     #[test]
