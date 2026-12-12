@@ -11,9 +11,10 @@
 /// Image names whose top-level windows are frames around another process's content.
 const FRAME_HOSTS: [&str; 2] = ["ApplicationFrameHost.exe", "WWAHost.exe"];
 
-/// Whether the image path ends with a frame host's name (compared as the native code does, byte for byte).
+/// Whether the image path names a frame host: the native code looks for the name anywhere in the path
+/// (`std::string::rfind` against `npos`), byte for byte.
 fn framed(path: &str) -> bool {
-    FRAME_HOSTS.iter().any(|host| path.ends_with(host))
+    FRAME_HOSTS.iter().any(|host| path.contains(host))
 }
 
 /// The process `getPidFromWindowHandle` names for a window owned by `frame_pid` whose image path is `image`, given the
@@ -103,6 +104,12 @@ mod native {
         BOOL(1)
     }
 
+    /// The executable's file name, for the log.
+    pub(crate) fn image_name(pid: u32) -> Option<String> {
+        let path = image_path(pid)?;
+        Some(path.rsplit('\\').next().unwrap_or(&path).to_owned())
+    }
+
     fn image_path(pid: u32) -> Option<String> {
         // SAFETY: a query-only handle, closed below; the buffer is sized as passed.
         unsafe {
@@ -165,7 +172,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::{access, window_process};
+pub(crate) use native::{access, image_name, window_process};
 
 /// A window of this process that is never shown, for tests that need a window's owner. It lasts until the thread that
 /// made it destroys it or the process ends.
@@ -220,9 +227,13 @@ mod tests {
         // Only frames of its own: the last owner stored stands; no children at all is no soundshare.
         assert_eq!(frame_target(10, Some(host), [10, 10]), Some(10));
         assert_eq!(frame_target(10, Some(host), []), None);
-        // A name that only contains a frame host's.
+        // The name anywhere in the path counts, as `rfind` finds it; another case does not.
         assert_eq!(
             frame_target(10, Some(r"C:\x\ApplicationFrameHost.exe.bak"), [77]),
+            Some(77)
+        );
+        assert_eq!(
+            frame_target(10, Some(r"C:\x\applicationframehost.exe"), [77]),
             Some(10)
         );
     }
@@ -276,10 +287,14 @@ mod tests {
         assert_eq!(access(owner.id()), Access::Normal);
         let heard = Arc::new(Mutex::new(Vec::<(Instant, Vec<f32>)>::new()));
         let sink = heard.clone();
-        let capture =
-            super::super::audio::AudioCapture::start_process(target.unwrap(), move |chunk| {
-                sink.lock().unwrap().push((Instant::now(), chunk.samples));
-            })
+        // The share's own start: the window's process tree, no pump for gravecord's media, no fallback.
+        let audio =
+            super::super::worker::start_audio(super::super::SourceId::Window(hwnd), move |chunk| {
+                sink.lock().unwrap().push((Instant::now(), chunk.samples))
+            });
+        assert!(audio.pump.is_none() && !audio.failed);
+        let capture = audio
+            .capture
             .expect("process loopback of the window's process");
         let quiet_from = Instant::now();
         std::thread::sleep(Duration::from_millis(500));
@@ -314,6 +329,29 @@ mod tests {
         );
         assert!(rms > 0.002, "the tone was not heard (rms {rms})");
         assert!(at_tone / total > 0.5, "what was heard is not the tone");
+    }
+
+    /// What the system answers for a process that does not exist: either the activation is refused, and its answer
+    /// reaches the error, or it runs and hears nothing.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "hardware: opens a process loopback capture"]
+    fn a_capture_of_a_process_that_does_not_exist() {
+        let gone = 0xFFFF_FFFD;
+        assert_eq!(access(gone), Access::Gone);
+        match super::super::audio::AudioCapture::start_process(gone, |_| {}) {
+            Ok(capture) => println!(
+                "process loopback of a missing process runs (failing: {})",
+                capture.failing()
+            ),
+            Err(error) => {
+                println!("process loopback of a missing process is refused: {error}");
+                assert!(
+                    error.to_string().contains("0x"),
+                    "the system's answer: {error}"
+                );
+            }
+        }
     }
 
     /// Energy at `hz` (Goertzel over the whole buffer) and the buffer's whole energy, on the same scale.

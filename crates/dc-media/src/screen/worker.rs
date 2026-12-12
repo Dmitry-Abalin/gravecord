@@ -403,10 +403,10 @@ fn source_process(source: super::SourceId) -> Option<u32> {
 
 /// A share's sound as it started: the capture, the pump mixing gravecord's own media into a whole-machine capture,
 /// and whether a capture was wanted and refused.
-struct AudioStart {
-    capture: Option<AudioCapture>,
-    pump: Option<super::app_audio::Pump>,
-    failed: bool,
+pub(super) struct AudioStart {
+    pub(super) capture: Option<AudioCapture>,
+    pub(super) pump: Option<super::app_audio::Pump>,
+    pub(super) failed: bool,
 }
 
 impl AudioStart {
@@ -419,7 +419,7 @@ impl AudioStart {
 
 /// Starts the sound of a share of `source`. A window's process tree that cannot be captured stays unheard (soundshare
 /// failed, `1001`); the share never falls back to the whole machine, which would send every other application.
-fn start_audio(
+pub(super) fn start_audio(
     source: super::SourceId,
     audio: impl FnMut(AudioChunk) + Send + 'static,
 ) -> AudioStart {
@@ -445,9 +445,17 @@ fn start_audio(
         }
         None => AudioCapture::start(audio),
     };
+    // What the target is, for the log either way: a capture that starts can still hear nothing.
+    #[cfg(windows)]
+    let (image, access) = (
+        target.and_then(super::soundshare::image_name),
+        target.map(super::soundshare::access),
+    );
+    #[cfg(not(windows))]
+    let (image, access): (Option<String>, Option<()>) = (None, None);
     match started {
         Ok(capture) => {
-            tracing::info!(window_pid = ?pid, target = ?target, "stream audio capture started");
+            tracing::info!(window_pid = ?pid, target = ?target, ?image, ?access, "stream audio capture started");
             AudioStart {
                 capture: Some(capture),
                 pump,
@@ -455,11 +463,7 @@ fn start_audio(
             }
         }
         Err(error) => {
-            #[cfg(windows)]
-            let access = target.map(super::soundshare::access);
-            #[cfg(not(windows))]
-            let access: Option<()> = None;
-            tracing::warn!(window_pid = ?pid, target = ?target, ?access, %error, "stream audio capture did not start");
+            tracing::warn!(window_pid = ?pid, target = ?target, ?image, ?access, %error, "stream audio capture did not start");
             AudioStart {
                 failed: true,
                 ..AudioStart::NONE

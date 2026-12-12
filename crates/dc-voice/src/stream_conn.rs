@@ -577,11 +577,12 @@ const SOUNDSHARE_FRAME: u32 = rtp::FRAME_SAMPLES;
 /// late tick and the capture's packet size together.
 const SOUNDSHARE_DRIFT: u32 = 3 * SOUNDSHARE_FRAME;
 
-/// The soundshare's RTP clock. A process loopback delivers nothing while its target is silent (a paused video, a quiet
-/// moment in a game), so counting only the frames sent leaves every later frame stamped as older than it is, by all the
-/// silence so far. A watcher's jitter buffer then reads each pause as that much network delay and grows its playout
-/// delay to match. RTP timestamps follow the sampling instant (RFC 3550 section 5.1): after a pause the clock moves on
-/// by the time that passed, in whole frames, and the sender report pairs its wall time with the RTP time of now.
+/// The soundshare's RTP clock. Counting only the frames sent leaves every frame after a stretch of audio that never
+/// went out (a backlog trimmed after a late tick, chunks dropped on a full channel, a capture that stopped and opened
+/// again) stamped as older than it is, which a watcher's jitter buffer reads as network delay. RTP timestamps follow
+/// the sampling instant (RFC 3550 section 5.1): once the sound is further behind the wall clock than a late tick
+/// explains, the clock moves on by the time that passed, in whole frames, and the sender report pairs its wall time
+/// with the RTP time of now rather than of the last packet.
 #[derive(Debug)]
 struct SoundshareClock {
     next: u32,
@@ -854,6 +855,8 @@ pub(crate) async fn run(
     };
     let mut audio_sequence: u16 = rand::random();
     let mut audio_clock_out = SoundshareClock::new(rand::random());
+    // The loudest soundshare sample sent since the tally last read it: a capture that runs but hears nothing shows 0.
+    let mut soundshare_peak = 0.0f32;
     let mut audio_speaking = false;
     let mut encoded = [0u8; 1275];
     let mut preview_at = Instant::now() + PREVIEW_FIRST;
@@ -1438,6 +1441,7 @@ pub(crate) async fn run(
                     let audio_open = secure && !controls.borrow().paused && sent_keyframe;
                     while audio_open && pending_audio.len() >= 1920 {
                         let stereo: Vec<f32> = pending_audio.drain(..1920).collect();
+                        soundshare_peak = stereo.iter().fold(soundshare_peak, |peak, s| peak.max(s.abs()));
                         // Soundshare speaking goes out once the socket can take it; while it resumes, the next frame
                         // tries again.
                         if !audio_speaking && !resuming && ws.is_some() {
@@ -1631,6 +1635,7 @@ pub(crate) async fn run(
                     last_tally_at = now;
                     let decoded = (!sending).then(|| decoders.video_stats(owner)).flatten().unwrap_or_default();
                     let (soundshare_clock_jumps, soundshare_longest_wait_ms) = audio_clock_out.take_tally();
+                    let sent_peak = std::mem::take(&mut soundshare_peak);
                     let (stream_audio_underruns, stream_audio_trimmed) = playout.as_ref().map_or_else(
                         || hub.stream_audio_counts(owner),
                         |p| (p.stats_snapshot().stream_underruns, 0),
@@ -1683,6 +1688,7 @@ pub(crate) async fn run(
                         soundshare_speaking = audio_speaking,
                         soundshare_clock_jumps,
                         soundshare_longest_wait_ms,
+                        soundshare_peak = sent_peak,
                         soundshare_failed = capture.as_ref().is_some_and(Capture::soundshare_failed),
                         repairs_sent = sender.as_ref().map_or(0, |sender| sender.repairs),
                         bitrate = sender.as_ref().map_or(0, VideoSender::bitrate),
