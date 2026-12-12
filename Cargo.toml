@@ -7,7 +7,7 @@ exclude = ["vendor", "third_party"]
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
-repository = "https://github.com/Dmitry-Abalin/gravecord"
+repository = "https://github.com/SHADXWBXRN244/gravecord"
 
 [workspace.dependencies]
 anyhow = "1"

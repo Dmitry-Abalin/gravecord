@@ -894,17 +894,17 @@ fn nightly_builds_update_in_order_and_channels_do_not_cross_by_themselves() {
 
 #[test]
 fn each_channel_has_a_feed_on_github_and_its_downloads_are_allowed() {
-    let repository = "https://github.com/Dmitry-Abalin/gravecord";
+    let repository = "https://github.com/SHADXWBXRN244/gravecord";
     assert_eq!(Channel::Stable.feed(repository), DEFAULT_FEED);
     let nightly = Channel::Nightly.feed(&format!("{repository}/"));
     assert_eq!(
         nightly,
-        "https://api.github.com/repos/Dmitry-Abalin/gravecord/releases/tags/nightly"
+        "https://api.github.com/repos/SHADXWBXRN244/gravecord/releases/tags/nightly"
     );
     let feed = Policy::STRICT.feed_url(&nightly).unwrap();
     let go = |to: &str| redirect_allowed(&feed, &Url::parse(to).unwrap(), Policy::STRICT);
     assert!(go(
-        "https://github.com/Dmitry-Abalin/gravecord/releases/download/nightly/gravecord-setup.exe"
+        "https://github.com/SHADXWBXRN244/gravecord/releases/download/nightly/gravecord-setup.exe"
     ));
     assert!(go("https://release-assets.githubusercontent.com/x"));
     assert!(go("https://objects.githubusercontent.com/x"));

@@ -7,10 +7,10 @@
 **Нативный клиент Discord для Windows на Rust (GPUI) со встроенным SOCKS5 / HTTP-прокси и автообновлениями.**<br>
 Без Electron и браузерного движка в интерфейсе, без DLL-инжекторов (Droute / MinHook) и со всеми 328 встроенными плагинами Vencord и Equicord.
 
-<a href="https://github.com/Dmitry-Abalin/gravecord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download Gravecord for Windows"></a>
+<a href="https://github.com/SHADXWBXRN244/gravecord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download Gravecord for Windows"></a>
 
-![Release](https://img.shields.io/github/v/release/Dmitry-Abalin/gravecord?style=flat-square&label=release&color=5865F2)
-![Downloads](https://img.shields.io/github/downloads/Dmitry-Abalin/gravecord/total?style=flat-square&color=2b2b2b)
+![Release](https://img.shields.io/github/v/release/SHADXWBXRN244/gravecord?style=flat-square&label=release&color=5865F2)
+![Downloads](https://img.shields.io/github/downloads/SHADXWBXRN244/gravecord/total?style=flat-square&color=2b2b2b)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-2b2b2b?style=flat-square)
 ![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2b2b2b?style=flat-square&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2b2b2b?style=flat-square)
@@ -50,7 +50,7 @@
 
 ## Установка
 
-Скачайте нужный вариант со страницы [**Releases**](https://github.com/Dmitry-Abalin/gravecord/releases/latest):
+Скачайте нужный вариант со страницы [**Releases**](https://github.com/SHADXWBXRN244/gravecord/releases/latest):
 
 1. **Установщик (`gravecord-setup.exe`)** — стандартная установка на Windows с автоматическим обновлением и проверкой Ed25519-подписи.
 2. **Портативная версия (`gravecord-portable.zip`)** — распакуйте архив в любую папку и запускайте `gravecord.exe` (рядом должна лежать папка `app`). Идеально, чтобы делиться готовой сборкой без установки.
@@ -94,7 +94,7 @@
 Требования: Windows 10/11 x64, Rust, Visual Studio Build Tools (MSVC + Windows SDK), LLVM (`LIBCLANG_PATH`), NASM и Git.
 
 ```powershell
-git clone https://github.com/Dmitry-Abalin/gravecord.git
+git clone https://github.com/SHADXWBXRN244/gravecord.git
 cd gravecord
 
 git clone https://github.com/zed-industries/zed vendor/zed
