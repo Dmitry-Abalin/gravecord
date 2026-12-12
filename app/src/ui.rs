@@ -4040,6 +4040,7 @@ impl Root {
                     || self.shiki_fetched(&key, &body, cx)
                     || self.favorite_anything_fetched(&key, &body, cx)
                     || self.more_stickers_fetched(&key, &body, cx)
+                    || self.fake_nitro_fetched(&key, &body, cx)
                     || self.music_controls_fetched(&key, &body, cx)
                     || self.sidebar_chat_dm_created(&key, &body, cx)
                     || self.login_with_qr_fetched(&key, &body, cx)
@@ -8323,7 +8324,7 @@ impl Root {
                 EditorEvent::Submit(content) => {
                     // Built-in plugins that rewrite outgoing text (ClearURLs), then FakeNitro's tokens.
                     let (content, faked) =
-                        this.fake_nitro_outgoing(&crate::plugins::outgoing(content));
+                        this.fake_nitro_outgoing_edit(&crate::plugins::outgoing(content));
                     // FakeNitro's `preEdit`: a rewritten edit of a channel without the embed permission asks first,
                     // and the box keeps the text until the answer (`plugin_hooks/fake_nitro.rs`).
                     if faked && this.fake_nitro_embed_blocked() && this.destructive.is_none() {
@@ -8564,6 +8565,22 @@ impl Root {
             cx.notify();
             return;
         }
+        // FakeNitro's animated sticker goes out as a GIF upload: without `ATTACH_FILES` the original stops the send
+        // with a notice, and the text and the sticker stay.
+        if let Some(sticker) = self.sticker_ui.staged()
+            && self.fake_nitro_apng(sticker)
+            && !self.fake_nitro_can_attach()
+        {
+            self.destructive = Some(destructive::Pending::fake_nitro_no_attach());
+            let held = content.clone();
+            self.composer.update(cx, |editor, _| {
+                if editor.text().is_empty() && !held.is_empty() {
+                    editor.set_text(&held);
+                }
+            });
+            cx.notify();
+            return;
+        }
         if !self.translate_intercept_outgoing(&content, cx) {
             self.send(content);
             if let Some(popout) = self.content_warning.as_ref() {
@@ -8607,6 +8624,27 @@ impl Root {
         // Not in the pinned client: SilentMessageToggle's pre-send listener, for a message that goes out
         // (`plugin_hooks/silent_message_toggle.rs`).
         let mut content = self.silent_message_presend(content);
+        // FakeNitro's `preSend` for an animated (APNG) sticker the account may not send: the message waits for the
+        // sticker's GIF and goes out with it as an upload (`plugin_hooks/fake_nitro.rs`).
+        if let Some(sticker) = staged
+            && let Some(channel) = self.channel
+            && self.fake_nitro_apng(sticker)
+            && self.fake_nitro_can_attach()
+        {
+            let ping = self.reply_ping;
+            let reply = self
+                .replying
+                .take()
+                .map(|message| (self.guild, message.id, ping));
+            let files = self
+                .pending_files
+                .drain(..)
+                .map(|pending| pending.upload())
+                .collect();
+            self.stores.stickers.track(&[sticker], picker::now_ms());
+            self.fake_nitro_send_apng(channel, sticker, content, files, reply);
+            return;
+        }
         // FakeNitro's `preSend`: a sticker the account may not send becomes its CDN link, and leaves the composer
         // (`plugin_hooks/fake_nitro.rs`).
         staged = self.fake_nitro_append_sticker(&mut content, staged);

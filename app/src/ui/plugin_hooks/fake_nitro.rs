@@ -10,14 +10,17 @@
 //! CDN link instead (`preSend` and `preEdit` of the original); an incoming link is read back as the emoji or sticker
 //! (`transformAst`, `patchFakeNitroStickers`, `shouldIgnoreEmbed` and `filterAttachments`). The pure string and URL
 //! rules are in `crate::plugins::fake_nitro`; this file holds the settings, the stores and the send and receive
-//! wiring. An APNG sticker goes out as its still `.png` link: the original turns it into a GIF upload, which is not
-//! built yet.
+//! wiring. An APNG sticker goes out as a GIF upload named after its id (`makeAnimatedStickerFile`).
+//!
+//! The pickers follow the original's patches: the composer's emoji picker and autocomplete stop locking another
+//! server's and animated emojis (the `CHAT` intention of `getEmojiUnavailableReason`), and the sticker picker reads
+//! `canUseCustomStickersEverywhere` as yes and every sticker as available (`"SENDABLE"`).
 
 use crate::plugins::State;
 use crate::plugins::fake_nitro as rules;
 use crate::ui::Root;
 use dc_markdown::{Block, Kind, Span, parse};
-use dc_state::stickers::{Format, Sendability, StickersStore};
+use dc_state::stickers::{Format, SendContext, Sendability, Sticker, StickersStore};
 use dc_state::{Attachment, Embed, Id, Message, Stores};
 use std::collections::HashSet;
 
@@ -26,6 +29,36 @@ const ID: &str = "FakeNitro";
 /// `DEFAULT_EMOJI_SIZE` and `DEFAULT_STICKER_SIZE` of the original.
 const DEFAULT_EMOJI_SIZE: u64 = 48;
 const DEFAULT_STICKER_SIZE: u64 = 160;
+
+/// The `PluginFetchBytes` key of an APNG sticker's frames.
+const APNG_KEY_PREFIX: &str = "fakenitro:apng:";
+
+/// A message held while its APNG sticker becomes a GIF.
+struct ApngSend {
+    channel: Id,
+    sticker: Id,
+    size: u32,
+    content: String,
+    files: Vec<crate::net::Upload>,
+    reply: Option<(Option<Id>, Id, bool)>,
+}
+
+thread_local! {
+    static PENDING_APNG: std::cell::RefCell<std::collections::HashMap<String, ApngSend>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Writes the GIF where the upload reads it from: the app's cache, under the sticker's id.
+fn write_sticker_gif(sticker: Id, gif: &[u8]) -> Option<std::path::PathBuf> {
+    let dir = crate::storage::data_dir()?.join("cache").join("fake_nitro");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!(
+        "{}-{sticker}.gif",
+        chrono::Utc::now().timestamp_millis()
+    ));
+    std::fs::write(&path, gif).ok()?;
+    Some(path)
+}
 
 /// `canStreamQuality` answers yes while the plugin and its stream setting are on.
 pub(in crate::ui) fn fake_nitro_stream_quality() -> bool {
@@ -107,7 +140,7 @@ pub(in crate::ui) fn emoji_bypass() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(emoji_bypass_in)
 }
 
-fn emoji_bypass_in(state: &State) -> bool {
+pub(in crate::ui) fn emoji_bypass_in(state: &State) -> bool {
     state.is_on(ID) && state.value(ID, "enableEmojiBypass").as_bool() == Some(true)
 }
 
@@ -116,7 +149,7 @@ pub(in crate::ui) fn sticker_bypass() -> bool {
     !crate::plugins::bypassed() && crate::plugins::with(sticker_bypass_in)
 }
 
-fn sticker_bypass_in(state: &State) -> bool {
+pub(in crate::ui) fn sticker_bypass_in(state: &State) -> bool {
     state.is_on(ID) && state.value(ID, "enableStickerBypass").as_bool() == Some(true)
 }
 
@@ -400,8 +433,18 @@ impl Root {
     /// `preSend` and `preEdit`: a custom emoji the account may not use becomes its CDN link. Returns the rewritten
     /// content and whether anything was replaced (the original's `hasBypass`).
     pub(in crate::ui) fn fake_nitro_outgoing(&self, content: &str) -> (String, bool) {
+        self.fake_nitro_rewrite(content, rules::Listener::Send)
+    }
+
+    /// `preEdit`: as [`Root::fake_nitro_outgoing`], but an animated emoji keeps its `.webp` link.
+    pub(in crate::ui) fn fake_nitro_outgoing_edit(&self, content: &str) -> (String, bool) {
+        self.fake_nitro_rewrite(content, rules::Listener::Edit)
+    }
+
+    fn fake_nitro_rewrite(&self, content: &str, listener: rules::Listener) -> (String, bool) {
         outgoing_with(
             self.emoji_send_settings().as_ref(),
+            listener,
             self.account_premium_wire(),
             content,
             &self.stores.guilds,
@@ -446,8 +489,8 @@ impl Root {
         !disabled && !self.fake_nitro_allows(dc_state::permissions::EMBED_LINKS)
     }
 
-    /// Whether the staged sticker will go out as a link: every sticker the account may not send does, an APNG as
-    /// its still `.png`.
+    /// Whether the staged sticker will go out as a link: every sticker the account may not send does, but an APNG,
+    /// which goes out as a GIF upload.
     pub(in crate::ui) fn fake_nitro_sticker_would_fake(&self) -> bool {
         let Some(id) = self.sticker_ui.staged() else {
             return false;
@@ -455,16 +498,144 @@ impl Root {
         if self.sticker_send_settings().is_none() {
             return false;
         }
-        self.stores
-            .stickers
-            .sticker(id)
-            .is_some_and(|sticker| self.fake_nitro_sticker_needs_link(sticker))
+        // An APNG goes out as a GIF upload, not a link, so it does not ask about embeds (`hasBypass` stays false).
+        self.stores.stickers.sticker(id).is_some_and(|sticker| {
+            self.fake_nitro_sticker_needs_link(sticker) && !self.fake_nitro_converts(sticker)
+        })
+    }
+
+    /// Whether a sticker the account may not send goes out as a GIF upload (`makeAnimatedStickerFile`): an APNG,
+    /// while the sticker bypass is on.
+    fn fake_nitro_converts(&self, sticker: &Sticker) -> bool {
+        matches!(sticker.format(), Some(Format::Apng))
+    }
+
+    /// The APNG sticker `id` will be converted to a GIF and uploaded when it is sent.
+    pub(in crate::ui) fn fake_nitro_apng(&self, id: Id) -> bool {
+        self.sticker_send_settings().is_some()
+            && self.stores.stickers.sticker(id).is_some_and(|sticker| {
+                self.fake_nitro_converts(sticker) && self.fake_nitro_sticker_needs_link(sticker)
+            })
+    }
+
+    /// `hasAttachmentPerms(channelId)` for the APNG upload: true in a DM, else the channel's `ATTACH_FILES`.
+    pub(in crate::ui) fn fake_nitro_can_attach(&self) -> bool {
+        self.fake_nitro_allows(dc_state::permissions::ATTACH_FILES)
+    }
+
+    /// `preSend` for an APNG sticker: the sticker leaves the message, its frames are fetched at `stickerSize`, and the
+    /// message goes out once the GIF (named `{id}.gif`) joins its files. Nothing is sent before that.
+    pub(in crate::ui) fn fake_nitro_send_apng(
+        &mut self,
+        channel: Id,
+        sticker: Id,
+        content: String,
+        files: Vec<crate::net::Upload>,
+        reply: Option<(Option<Id>, Id, bool)>,
+    ) {
+        let size = self
+            .sticker_send_settings()
+            .map_or(DEFAULT_STICKER_SIZE as u32, |settings| settings.size);
+        let key = format!(
+            "{APNG_KEY_PREFIX}{sticker}:{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        PENDING_APNG.with(|pending| {
+            pending.borrow_mut().insert(
+                key.clone(),
+                ApngSend {
+                    channel,
+                    sticker,
+                    size,
+                    content,
+                    files,
+                    reply,
+                },
+            );
+        });
+        let _ = self.requests.send(crate::net::Request::PluginFetchBytes {
+            key,
+            url: rules::sticker_fetch_link(sticker, size),
+        });
+    }
+
+    /// The APNG's bytes arrived: the GIF is made off the UI thread and the held message goes out with it. When the
+    /// fetch or the conversion fails the message is not sent (the original cancels it); its text goes back to the
+    /// composer of its channel when that composer is empty.
+    pub(in crate::ui) fn fake_nitro_fetched(
+        &mut self,
+        key: &str,
+        body: &serde_json::Value,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        if !key.starts_with(APNG_KEY_PREFIX) {
+            return false;
+        }
+        let Some(send) = PENDING_APNG.with(|pending| pending.borrow_mut().remove(key)) else {
+            return true;
+        };
+        use base64::Engine as _;
+        let bytes = (body["ok"] == true)
+            .then(|| body["b64"].as_str())
+            .flatten()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+        let Some(bytes) = bytes else {
+            tracing::warn!("FakeNitro: the animated sticker could not be fetched");
+            self.fake_nitro_restore(send, cx);
+            return true;
+        };
+        let size = send.size;
+        let sticker = send.sticker;
+        let convert = cx.background_executor().spawn(async move {
+            let gif = rules::apng_to_gif(&bytes, size)?;
+            write_sticker_gif(sticker, &gif)
+        });
+        cx.spawn(async move |this, cx| {
+            let path = convert.await;
+            let _ = this.update(cx, |this, cx| {
+                match path {
+                    Some(path) => {
+                        let mut files = send.files;
+                        files.push(crate::net::Upload {
+                            path,
+                            name: format!("{}.gif", send.sticker),
+                            description: None,
+                            is_clip: false,
+                            clip: None,
+                        });
+                        this.start_local_send(
+                            send.channel,
+                            send.content,
+                            files,
+                            send.reply,
+                            Vec::new(),
+                        );
+                    }
+                    None => {
+                        tracing::warn!("FakeNitro: the animated sticker could not be converted");
+                        this.fake_nitro_restore(send, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// The held text of a cancelled APNG send goes back to the composer of its channel, if that is open and empty.
+    fn fake_nitro_restore(&mut self, send: ApngSend, cx: &mut gpui::Context<Self>) {
+        if self.channel == Some(send.channel) && !send.content.is_empty() {
+            self.composer.update(cx, |editor, _| {
+                if editor.text().is_empty() {
+                    editor.set_text(&send.content);
+                }
+            });
+        }
+        cx.notify();
     }
 
     /// `stickerBypass` in `preSend`: a pack sticker is free and stays; any other the account may not send is faked.
-    ///
-    /// An APNG sticker goes out as its still `.png` link: the original turns it into a GIF upload, which is not built
-    /// yet.
     fn fake_nitro_sticker_needs_link(&self, sticker: &dc_state::stickers::Sticker) -> bool {
         sticker_needs_link(self.account_premium_wire(), sticker, self.guild, || {
             self.fake_nitro_allows(dc_state::stickers::USE_EXTERNAL_STICKERS)
@@ -507,10 +678,21 @@ impl Root {
     /// upsells are drawn for, the composer text the emoji goes out as, the picker lock, and whether the sticker goes
     /// out as a link or as a sticker.
     ///
+    /// `fakenitro composer` logs the composer's text and what `preSend` would make of it.
+    ///
     /// `fakenitro seed-sticker` first puts one PNG guild sticker into the stores (memory only) for the first other
     /// server, for recordings whose servers have none.
-    pub(crate) fn script_fake_nitro(&mut self, words: &[&str]) -> String {
+    pub(crate) fn script_fake_nitro(
+        &mut self,
+        words: &[&str],
+        cx: &mut gpui::Context<Self>,
+    ) -> String {
         let here = self.guild;
+        if words == ["composer"] {
+            let text = self.composer.read(cx).text().to_owned();
+            let (sent, faked) = self.fake_nitro_outgoing(&text);
+            return format!("fakenitro: composer={text:?} faked={faked} sent={sent:?}");
+        }
         if words == ["seed-sticker"] {
             let Some(guild) = self
                 .stores
@@ -535,31 +717,39 @@ impl Root {
             return format!("fakenitro: seeded a sticker in {guild}");
         }
         if words != ["probe"] {
-            return "fakenitro: probe | seed-sticker".to_owned();
+            return "fakenitro: probe | composer | seed-sticker".to_owned();
         }
         let mut line = format!(
             "fakenitro: here={here:?} account={:?} upsell={:?}",
             self.account_premium_wire(),
             self.premium_wire()
         );
-        let emoji = self
-            .stores
-            .guilds
-            .iter()
-            .filter(|guild| Some(guild.id) != here)
-            .flat_map(|guild| guild.emojis.iter())
-            .find(|emoji| emoji.available && !emoji.animated);
-        match emoji {
-            Some(emoji) => {
-                let markup = format!("<:{}:{}>", emoji.name, emoji.id);
-                let (sent, faked) = self.fake_nitro_outgoing(&markup);
-                let locked = self.custom_emoji_locked(emoji.id, false);
-                line.push_str(&format!(
-                    " | emoji {} faked={faked} picker_locked={locked} sent={sent}",
-                    emoji.id
-                ));
+        for animated in [false, true] {
+            let emoji = self
+                .stores
+                .guilds
+                .iter()
+                .filter(|guild| Some(guild.id) != here)
+                .flat_map(|guild| guild.emojis.iter())
+                .find(|emoji| emoji.available && emoji.animated == animated);
+            match emoji {
+                Some(emoji) => {
+                    let markup = format!(
+                        "<{}:{}:{}>",
+                        if animated { "a" } else { "" },
+                        emoji.name,
+                        emoji.id
+                    );
+                    let (sent, faked) = self.fake_nitro_outgoing(&markup);
+                    // The composer picker's lock (the target is the composer while no picker is open).
+                    let locked = self.picker_item_locked(emoji.id, emoji.animated);
+                    line.push_str(&format!(
+                        " | emoji {} animated={animated} faked={faked} picker_locked={locked} sent={sent}",
+                        emoji.id
+                    ));
+                }
+                None => line.push_str(&format!(" | emoji animated={animated} none")),
             }
-            None => line.push_str(" | emoji none"),
         }
         let sticker = self
             .stores
@@ -592,6 +782,7 @@ impl Root {
 /// use becomes its CDN link. No settings (the plugin or its emoji switch off) leaves the content as it is.
 fn outgoing_with(
     settings: Option<&EmojiSend>,
+    listener: rules::Listener,
     premium_type: Option<u64>,
     content: &str,
     guilds: &[dc_state::Guild],
@@ -606,6 +797,7 @@ fn outgoing_with(
         settings.hyperlinks,
         &settings.text,
         settings.size,
+        listener,
         |id| emoji_info(premium_type, guilds, here, id, &external_allowed),
     );
     (rewrite.content, rewrite.faked)
@@ -673,8 +865,8 @@ fn sticker_needs_link(
     !usable
 }
 
-/// The link a sticker goes out as: a GIF sticker keeps its moving picture; every other format is a still `.png` (an
-/// APNG's first frame), optionally masked by `hyperLinkText`.
+/// The link a sticker goes out as: a GIF sticker keeps its moving picture; every other format is a still `.png`,
+/// optionally masked by `hyperLinkText`. An APNG only takes this link when it cannot be uploaded as a GIF.
 fn sticker_link_with(settings: &StickerSend, sticker: &dc_state::stickers::Sticker) -> String {
     let gif = matches!(sticker.format(), Some(Format::Gif));
     let url = rules::sticker_link(sticker.id, gif, settings.size, &sticker.name);
@@ -686,10 +878,28 @@ fn sticker_link_with(settings: &StickerSend, sticker: &dc_state::stickers::Stick
     }
 }
 
-/// `Sendability` when the sticker bypass is on: the picker shows guild stickers as sendable, and `preSend` fakes the
-/// ones the account may not really use.
-pub(in crate::ui) fn unlocked_sendability(signed_in: bool) -> Option<Sendability> {
-    (signed_in && sticker_bypass()).then_some(Sendability::Sendable)
+/// `W$` (module 361670) under `enableStickerBypass`: `canUseCustomStickersEverywhere` answers yes and the
+/// `"SENDABLE"` patch reads `e.available?` as `true?`, so another server's sticker and one of a server that lost its
+/// Boost level are sendable. A sticker of a server the account left, or one in a channel without
+/// `USE_EXTERNAL_STICKERS`, stays as the pinned client has it. `preSend` then fakes the ones the account may not really
+/// send. Off, `W$` reads the account as it is.
+pub(in crate::ui) fn sticker_sendability(
+    bypass: bool,
+    mut context: SendContext,
+    sticker: &Sticker,
+    member_of: impl Fn(Id) -> bool,
+    pack_known: impl Fn(Id) -> bool,
+) -> Sendability {
+    if !bypass {
+        return context.sendability(sticker, member_of, pack_known);
+    }
+    context.everywhere = true;
+    if sticker.available {
+        return context.sendability(sticker, member_of, pack_known);
+    }
+    let mut available = sticker.clone();
+    available.available = true;
+    context.sendability(&available, member_of, pack_known)
 }
 
 #[cfg(test)]
@@ -808,6 +1018,7 @@ mod tests {
     fn send_emoji(state: &State, premium_type: Option<u64>, content: &str) -> (String, bool) {
         outgoing_with(
             emoji_send_in(state).as_ref(),
+            rules::Listener::Send,
             premium_type,
             content,
             &two_guilds(),
@@ -886,6 +1097,188 @@ mod tests {
         // The spoofed tier would have sent the sticker as a sticker, which Discord refuses.
         let both = plugins(true, true);
         assert_eq!(send_sticker(&both, upsell_tier(&both, None)), None);
+    }
+
+    /// Guild 10 holds the channel in view; guild 20 holds `:far:` (7, still) and `:party:` (9, animated).
+    fn guilds_with_animated() -> Vec<dc_state::Guild> {
+        let mut guilds = two_guilds();
+        guilds[1].emojis.push(dc_state::GuildEmoji {
+            id: 9,
+            name: "party".to_owned(),
+            animated: true,
+            available: true,
+        });
+        guilds
+    }
+
+    fn rewrite(
+        state: &State,
+        listener: rules::Listener,
+        premium_type: Option<u64>,
+        content: &str,
+    ) -> (String, bool) {
+        outgoing_with(
+            emoji_send_in(state).as_ref(),
+            listener,
+            premium_type,
+            content,
+            &guilds_with_animated(),
+            Some(10),
+            || true,
+        )
+    }
+
+    /// The exact text `preSend` and `preEdit` put in place of another server's emoji for a free account, with the
+    /// original's defaults (48px, hyperlinks on, `{{NAME}}`) and with hyperlinks off. With the plugin off, or with
+    /// Nitro, the text goes out as typed.
+    #[test]
+    fn another_server_s_emoji_goes_out_as_the_link_vencord_writes() {
+        let mut state = with_on(ID);
+        assert_eq!(
+            rewrite(&state, rules::Listener::Send, None, "hi <:far:7>!"),
+            (
+                "hi [far](https://cdn.discordapp.com/emojis/7.webp?size=48&name=far&lossless=true) !".to_owned(),
+                true
+            )
+        );
+        assert_eq!(
+            rewrite(&state, rules::Listener::Send, None, "<a:party:9>").0,
+            "[party](https://cdn.discordapp.com/emojis/9.gif?size=48&animated=true&name=party&lossless=true)"
+        );
+        // `preEdit` does not swap the animated emoji's `.webp`.
+        assert_eq!(
+            rewrite(&state, rules::Listener::Edit, None, "<a:party:9>").0,
+            "[party](https://cdn.discordapp.com/emojis/9.webp?size=48&animated=true&name=party&lossless=true)"
+        );
+        state.set_value(ID, "useEmojiHyperLinks", &Value::Bool(false));
+        state.set_value(ID, "emojiSize", &Value::from(96));
+        assert_eq!(
+            rewrite(&state, rules::Listener::Send, None, "<:far:7>").0,
+            "https://cdn.discordapp.com/emojis/7.webp?size=96&name=far&lossless=true"
+        );
+        // A still emoji of the channel's own server needs no link; an animated one does without Nitro.
+        assert_eq!(
+            rewrite(&state, rules::Listener::Send, None, "<:near:6>"),
+            ("<:near:6>".to_owned(), false)
+        );
+        // Nitro, Nitro Classic and Nitro Basic may use another server's emoji: nothing changes.
+        for tier in [Some(1), Some(2), Some(3)] {
+            assert_eq!(
+                rewrite(&state, rules::Listener::Send, tier, "<:far:7> <a:party:9>"),
+                ("<:far:7> <a:party:9>".to_owned(), false),
+                "{tier:?}"
+            );
+        }
+        state.set_enabled(ID, false);
+        assert_eq!(
+            rewrite(&state, rules::Listener::Send, None, "<:far:7>"),
+            ("<:far:7>".to_owned(), false)
+        );
+    }
+
+    /// The exact link a sticker of another server goes out as: `.png` for PNG, APNG and Lottie, `.gif` for GIF, at
+    /// `stickerSize` (160 by default), masked by `hyperLinkText` unless `useStickerHyperLinks` is off.
+    #[test]
+    fn another_server_s_sticker_goes_out_as_the_link_vencord_writes() {
+        let mut state = with_on(ID);
+        let sticker = |format: u64, name: &str| {
+            dc_state::stickers::Sticker::from_value(&serde_json::json!({
+                "id": "8",
+                "name": name,
+                "type": 2,
+                "format_type": format,
+                "guild_id": "20",
+                "available": true
+            }))
+            .expect("a guild sticker")
+        };
+        let settings = sticker_send_in(&state).expect("on");
+        assert_eq!(
+            sticker_link_with(&settings, &sticker(1, "cat wave")),
+            "[cat wave](https://media.discordapp.net/stickers/8.png?size=160&name=cat+wave&lossless=true)"
+        );
+        assert_eq!(
+            sticker_link_with(&settings, &sticker(4, "dance")),
+            "[dance](https://media.discordapp.net/stickers/8.gif?size=160&name=dance&lossless=true)"
+        );
+        for format in [2, 3] {
+            assert!(
+                sticker_link_with(&settings, &sticker(format, "s"))
+                    .contains("/stickers/8.png?size=160&name=s&lossless=true"),
+                "{format}"
+            );
+        }
+        state.set_value(ID, "useStickerHyperLinks", &Value::Bool(false));
+        state.set_value(ID, "stickerSize", &Value::from(256));
+        let settings = sticker_send_in(&state).expect("on");
+        assert_eq!(
+            sticker_link_with(&settings, &sticker(1, "cat")),
+            "https://media.discordapp.net/stickers/8.png?size=256&name=cat&lossless=true"
+        );
+    }
+
+    /// The sticker picker's `W$` with the bypass off and on, for a free account and for Nitro, in a channel of guild
+    /// 10 that allows external stickers, and in one that does not.
+    #[test]
+    fn the_sticker_bypass_opens_other_servers_stickers_in_the_picker() {
+        let member_of = |guild: Id| guild == 10 || guild == 20;
+        let context = |everywhere: bool, external: bool| SendContext {
+            signed_in: true,
+            everywhere,
+            channel_guild: Some(10),
+            external,
+        };
+        let mut far = far_sticker();
+        for (fake_nitro, wire) in [
+            (false, None),
+            (true, None),
+            (false, Some(2)),
+            (true, Some(2)),
+        ] {
+            let mut state = State::default();
+            state.set_enabled(ID, fake_nitro);
+            let bypass = sticker_bypass_in(&state);
+            let everywhere = dc_state::premium::PremiumType::from_wire(wire)
+                .has(dc_state::premium::Feature::StickersEverywhere);
+            let got =
+                sticker_sendability(bypass, context(everywhere, true), &far, member_of, |_| {
+                    false
+                });
+            let expected = if fake_nitro || everywhere {
+                Sendability::Sendable
+            } else {
+                Sendability::SendableWithPremium
+            };
+            assert_eq!(got, expected, "{fake_nitro} {wire:?}");
+            // Without `USE_EXTERNAL_STICKERS` the pinned client's answer stays, with the plugin too.
+            assert_eq!(
+                sticker_sendability(bypass, context(everywhere, false), &far, member_of, |_| {
+                    false
+                }),
+                Sendability::Nonsendable
+            );
+        }
+        // A sticker of a server that lost its Boost level: the patched `available?` sends it as a link.
+        far.available = false;
+        assert_eq!(
+            sticker_sendability(false, context(false, true), &far, member_of, |_| false),
+            Sendability::SendableWithBoostedGuild
+        );
+        assert_eq!(
+            sticker_sendability(true, context(false, true), &far, member_of, |_| false),
+            Sendability::Sendable
+        );
+        // A server the account left stays unsendable.
+        assert_eq!(
+            sticker_sendability(
+                true,
+                context(false, true),
+                &far,
+                |guild| guild == 10,
+                |_| false
+            ),
+            Sendability::Nonsendable
+        );
     }
 
     #[test]

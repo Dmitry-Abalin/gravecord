@@ -159,9 +159,11 @@ impl Root {
             }
             // A custom emoji the user can use here by its name (`getDisambiguatedEmojiContext`).
             RawKind::Emoji(name) => {
+                // FakeNitro's emoji bypass: another server's emoji is taken too, and `preSend` links it.
                 let premium = self
                     .account_premium()
-                    .has(dc_state::premium::Feature::EmojisEverywhere);
+                    .has(dc_state::premium::Feature::EmojisEverywhere)
+                    || super::plugin_hooks::fake_nitro::emoji_bypass();
                 self.stores
                     .guilds
                     .iter()
