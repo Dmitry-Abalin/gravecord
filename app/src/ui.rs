@@ -8016,6 +8016,15 @@ impl Root {
             .find(|known| known.id == channel)
     }
 
+    fn selection_scroll_list(&self) -> gpui::ListState {
+        if self.selection.borrow().in_side_panel()
+            && let Some(side) = &self.thread_side
+        {
+            return side.list.clone();
+        }
+        self.file_viewer_scroll().unwrap_or_else(|| self.list.clone())
+    }
+
     fn current_channel(&self) -> Option<&Channel> {
         let channel = self.channel?;
         self.current_guild()?
@@ -8069,9 +8078,7 @@ impl Root {
             selection.drag_to_point(point)
         };
         // A drag that started in the whole-file dialog scrolls the dialog's lines, not the chat under it.
-        let scrolled = self
-            .file_viewer_scroll()
-            .unwrap_or_else(|| self.list.clone());
+        let scrolled = self.selection_scroll_list();
         if !self.selection_scroll_running
             && chat_selection_scroll_delta(scrolled.viewport_bounds(), point) != px(0.)
         {
@@ -8084,9 +8091,7 @@ impl Root {
                     let keep_going = this
                         .update(cx, |this, cx| {
                             let point = this.selection.borrow().drag_pointer;
-                            let scrolled = this
-                                .file_viewer_scroll()
-                                .unwrap_or_else(|| this.list.clone());
+                            let scrolled = this.selection_scroll_list();
                             if let Some(point) = point {
                                 let delta =
                                     chat_selection_scroll_delta(scrolled.viewport_bounds(), point);
@@ -8122,7 +8127,7 @@ impl Root {
             return stamp;
         }
         if let Some((start, _)) = selection.range()
-            && block_scope(start.key.1) != 0
+            && (block_scope(start.key.1) != 0 || selection.in_side_panel())
         {
             return selection.selected_blocks_text();
         }
@@ -18702,6 +18707,8 @@ impl Render for Root {
         smooth_scroll::begin_frame();
         self.regions.ensure(&cx.entity(), cx);
         regions::begin_frame(window.window_handle().window_id().as_u64());
+        let side_messages = self.thread_side.as_ref().and_then(|side| self.stores.messages.get(&side.channel));
+        self.selection.borrow_mut().set_side_messages(side_messages.into_iter().flatten().map(|m| m.id));
         if !regions::is_reused(regions::Kind::Messages) {
             self.selection.borrow_mut().begin_frame();
         }

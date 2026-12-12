@@ -258,6 +258,7 @@ pub struct Selection {
     blocks: BTreeMap<(u64, u32), SelectableBlock>,
     epoch: u64,
     header_labels: BTreeMap<(u64, u32), Rc<String>>,
+    side_messages: std::collections::HashSet<u64>,
 }
 
 impl std::fmt::Debug for Selection {
@@ -350,6 +351,28 @@ impl Selection {
         Some(snap_to_atoms(range, &self.block_atoms(key)))
     }
 
+    pub fn set_side_messages(&mut self, ids: impl Iterator<Item = u64>) {
+        if self.side_messages.is_empty() && ids.size_hint().1 == Some(0) {
+            return;
+        }
+        let old = self.in_side_panel();
+        self.side_messages.clear();
+        self.side_messages.extend(ids);
+        if old != self.in_side_panel() {
+            self.clear();
+        }
+    }
+
+    pub fn in_side_panel(&self) -> bool {
+        self.anchor.is_some_and(|a| block_scope(a.key.1) == 0 && self.side_messages.contains(&a.key.0))
+    }
+
+    fn shares_surface(&self, anchor: (u64, u32), key: (u64, u32)) -> bool {
+        same_document(anchor, key)
+            && (block_scope(anchor.1) != 0
+                || self.side_messages.contains(&anchor.0) == self.side_messages.contains(&key.0))
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.dragging
     }
@@ -409,7 +432,7 @@ impl Selection {
     }
 
     pub fn extend(&mut self, to: Position) {
-        if !self.dragging {
+        if !self.dragging || self.anchor.is_some_and(|a| !self.shares_surface(a.key, to.key)) {
             return;
         }
         if let Some((start, end)) = self.word_anchor {
@@ -480,7 +503,7 @@ impl Selection {
             .iter()
             .filter(|(key, block)| {
                 (!has_current || block.epoch == self.epoch)
-                    && anchor.is_none_or(|anchor| same_document(anchor, **key))
+                    && anchor.is_none_or(|anchor| self.shares_surface(anchor, **key))
             })
             .map(|(key, block)| (*key, block))
             .collect();
@@ -592,7 +615,9 @@ impl Selection {
     pub fn range_in(&self, key: (u64, u32), length: usize) -> Option<(usize, usize)> {
         let (start, end) = self.range()?;
         let scope = block_scope(key.1);
-        if scope != block_scope(start.key.1) || scope != block_scope(end.key.1) {
+        if scope != block_scope(start.key.1) || scope != block_scope(end.key.1)
+            || !self.shares_surface(start.key, key) || !self.shares_surface(end.key, key)
+        {
             return None;
         }
         if document_key(key) < document_key(start.key) || document_key(key) > document_key(end.key)
@@ -2861,6 +2886,23 @@ mod tests {
         spread_ligatures, visible_width, words,
     };
     use gpui::px;
+
+    #[test]
+    fn a_thread_drag_skips_interleaved_parent_messages_in_both_directions() {
+        let mut selection = Selection::default();
+        selection.set_side_messages([10, 30].into_iter());
+        let point = |id| Position { key: (id, 0), offset: 0 };
+        selection.begin(point(10));
+        selection.extend(point(20));
+        assert!(selection.range().is_none());
+        selection.extend(point(30));
+        assert!(selection.in_side_panel());
+        assert_eq!(selection.range_in((20, 0), 5), None);
+        selection.begin(point(9));
+        selection.extend(point(31));
+        assert_eq!(selection.range_in((10, 0), 5), None);
+        assert_eq!(selection.range_in((20, 0), 5), Some((0, 5)));
+    }
 
     /// Text file lines sit in their own surfaces, apart from search cards and the timeline's own blocks, and a drag
     /// that starts in one file never reaches another file or the other surface of the same file.
