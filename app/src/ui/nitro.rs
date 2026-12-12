@@ -2640,8 +2640,7 @@ impl Root {
                 .is_none_or(|ch| {
                     self.can_in_channel(ch, dc_state::permissions::USE_EXTERNAL_EMOJIS)
                 });
-        (!own && (!tier.has(premium::Feature::EmojisEverywhere) || !channel_allows_external))
-            || (animated && !tier.has(premium::Feature::AnimatedEmojis))
+        custom_lock(tier, own, channel_allows_external, animated)
     }
 
     /// Capture helper for Phase 3ah visual surfaces (`trial-upsell`, `affinity`, `guide-bar`).
@@ -3053,6 +3052,18 @@ pub(super) fn nitro_card_affinity_copy(usernames: &[String]) -> Option<String> {
     ))
 }
 
+/// The lock of [`Root::custom_emoji_locked`] from its inputs: another server's emoji needs `EmojisEverywhere` and
+/// `USE_EXTERNAL_EMOJIS` in the channel, an animated one `AnimatedEmojis`.
+pub(super) fn custom_lock(
+    tier: PremiumType,
+    own: bool,
+    channel_allows_external: bool,
+    animated: bool,
+) -> bool {
+    (!own && (!tier.has(premium::Feature::EmojisEverywhere) || !channel_allows_external))
+        || (animated && !tier.has(premium::Feature::AnimatedEmojis))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3284,3 +3295,4 @@ mod tests {
         assert_eq!(codes, ["b", "c"]);
     }
 }
+

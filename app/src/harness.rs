@@ -1414,10 +1414,11 @@ pub async fn run(
                 let _ = writeln!(output, "ch: {line}");
             }
             // Capture only: `fakenitro probe` logs what FakeNitro would send for another server's emoji and sticker in
-            // the open channel; nothing is sent (`ui/plugin_hooks/fake_nitro.rs`).
+            // the open channel, and `fakenitro composer` what the composer's text would go out as; nothing is sent
+            // (`ui/plugin_hooks/fake_nitro.rs`).
             #[cfg(feature = "capture")]
             ["fakenitro", rest @ ..] => {
-                let line = root.update(cx, |root, _| root.script_fake_nitro(rest));
+                let line = root.update(cx, |root, cx| root.script_fake_nitro(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
             // Capture only: the call, stream and report surveys (`ui::feedback`).

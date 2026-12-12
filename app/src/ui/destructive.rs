@@ -79,6 +79,9 @@ const FAVORITED: u64 = 2048;
 /// The subtitle of `CannotEmbedNoticeModal` of the original, word for word.
 const FAKE_NITRO_EMBED_NOTICE: &str = "You are trying to send/edit a message that contains a FakeNitro emoji or sticker, however you do not have permissions to embed links in the current channel. Are you sure you want to send this message? Your FakeNitro items will appear as a link only.";
 
+/// The notice of the original's animated sticker check, word for word.
+const FAKE_NITRO_ATTACH_NOTICE: &str = "You cannot send this message because it contains an animated FakeNitro sticker, and you do not have permissions to attach files in the current channel. Please remove the sticker to proceed.";
+
 impl Pending {
     /// Module 933752, opened when a pinned channel is dragged (`canDrag` of module 616740, reason `pinned-channel` of
     /// 79843): "Trying to reorder a pinned channel?", `K82phZ`, Cancel and "Unpin Channel" in the brand colour.
@@ -179,6 +182,23 @@ impl Pending {
                 reply,
             }),
             ..Self::fake_nitro_embed(channel, String::new())
+        }
+    }
+
+    /// Not in the pinned client: FakeNitro's notice for an animated sticker in a channel without `ATTACH_FILES`. The
+    /// original's `ConfirmModal` has only "OK", and the message is not sent.
+    pub(super) fn fake_nitro_no_attach() -> Self {
+        Self {
+            id: "fake-nitro-attach-modal",
+            // Plugin text, not a Discord string: the test that every adopted literal is an en-US message skips it.
+            title: "Hold on!".to_owned(),
+            before: FAKE_NITRO_ATTACH_NOTICE.to_owned(),
+            name: String::new(),
+            after: String::new(),
+            confirm: dc_intl::tr("OK").to_owned(),
+            critical: false,
+            check: false,
+            then: None,
         }
     }
 

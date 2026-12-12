@@ -536,9 +536,12 @@ impl Root {
                 .autocomplete_channel()
                 .as_ref()
                 .is_none_or(|ch| self.can_in_channel(ch, permissions::USE_EXTERNAL_EMOJIS));
-        let can_external =
-            tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external;
-        let can_animated = tier.has(dc_state::premium::Feature::AnimatedEmojis);
+        // FakeNitro's emoji bypass lets the `CHAT` intention past the external, premium and animated checks of
+        // `getEmojiUnavailableReason`; `preSend` then sends the ones the account may not use as links.
+        let fake_nitro = super::plugin_hooks::fake_nitro::emoji_bypass();
+        let can_external = fake_nitro
+            || (tier.has(dc_state::premium::Feature::EmojisEverywhere) && channel_allows_external);
+        let can_animated = fake_nitro || tier.has(dc_state::premium::Feature::AnimatedEmojis);
         for guild in &self.stores.guilds {
             if Some(guild.id) != self.guild && !can_external {
                 continue;
