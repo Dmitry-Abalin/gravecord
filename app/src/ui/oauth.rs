@@ -595,6 +595,19 @@ pub(super) fn granted_permissions(requested: u64, denied: u64) -> u64 {
     requested & !denied
 }
 
+/// `s(!1, E.pb(n, o))` with `o = E.B8(guild.permissions)` in `ek` of 610056: the requested bits the account does not
+/// hold on the server, which join the denied set as the permissions step mounts.
+pub(super) fn ungrantable(requested: u64, held: u64) -> u64 {
+    requested & !held
+}
+
+/// What the POST grants: the requested bits minus those unchecked, and never one the account lacks on the chosen
+/// server (`held`, `None` without one).
+pub(super) fn posted_permissions(requested: u64, denied: u64, held: Option<u64>) -> u64 {
+    let lacking = held.map_or(0, |held| ungrantable(requested, held));
+    granted_permissions(requested, denied | lacking)
+}
+
 /// The asked-for permissions in the consent modal's order (`ek` of module 610056): those the account can grant on
 /// the server, which it holds there itself, and those it cannot. There is no administrator shortcut: each is compared
 /// with its own permissions on that server.
@@ -1080,6 +1093,18 @@ impl Flow {
         }
     }
 
+    /// The account's permissions on the server a guild install goes to, when one is chosen and listed.
+    fn chosen_guild_permissions(&self) -> Option<u64> {
+        if self.integration.unwrap_or(GUILD_INSTALL) != GUILD_INSTALL {
+            return None;
+        }
+        let id = self.args.guild_id.as_deref()?;
+        pickable_guilds(self.get.as_ref()?)
+            .into_iter()
+            .find(|guild| guild.id == id)
+            .map(|guild| guild.permissions)
+    }
+
     pub(super) fn consent_open(&self) -> bool {
         matches!(
             self.view,
@@ -1186,7 +1211,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let nonce = format!("{CALLER}{caller}");
-        tracing::info!(caller, "a grant asked for by the client: the application's install type first");
+        tracing::info!(
+            caller,
+            "a grant asked for by the client: the application's install type first"
+        );
         let args = Args {
             client_id: client_id.clone(),
             response_type: "code".to_owned(),
@@ -1393,6 +1421,7 @@ impl Root {
         };
         let integration = flow.integration.unwrap_or(GUILD_INSTALL);
         let guild = flow.args.guild_id.clone();
+        let held = flow.chosen_guild_permissions();
         let _ = self.requests.send(Request::Rest {
             key: Some(format!("activity:oauth-post:{}", flow.nonce)),
             method: reqwest::Method::POST,
@@ -1400,8 +1429,9 @@ impl Root {
             body: Some(post_body(
                 authorize,
                 integration,
-                // The requested permissions minus those unchecked on a bot install's permissions step (`E.TF`).
-                granted_permissions(flow.args.permissions, flow.denied),
+                // The requested permissions minus those unchecked on a bot install's permissions step (`E.TF`) and
+                // those the account does not hold on the chosen server (`E.pb` of `ek`).
+                posted_permissions(flow.args.permissions, flow.denied, held),
                 guild.as_deref(),
                 &location,
             )),
@@ -1723,9 +1753,13 @@ impl Root {
         cx.notify();
     }
 
-    /// Continue: the permissions step, every asked-for permission checked until the person unchecks it.
+    /// Continue: the permissions step, every asked-for permission the account holds checked until the person
+    /// unchecks it; those it lacks join the denied set as the step mounts (`ek`'s effect).
     fn oauth_to_permissions(&mut self, cx: &mut Context<Self>) {
         if let Some(flow) = self.activities.oauth.as_mut() {
+            if let Some(held) = flow.chosen_guild_permissions() {
+                flow.denied |= ungrantable(flow.args.permissions, held);
+            }
             flow.on_permissions = true;
             flow.scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
@@ -3061,6 +3095,35 @@ mod tests {
             VIEW_CHANNEL | SEND_MESSAGES | MANAGE_ROLES | unlisted
         );
         assert_eq!(granted_permissions(asked, 0), asked);
+    }
+
+    #[test]
+    fn permissions_the_account_lacks_on_the_server_are_never_posted() {
+        let asked = VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS | MANAGE_ROLES;
+        let held = VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS;
+        // `E.pb(n, E.B8(guild.permissions))`: what was asked and is not held.
+        assert_eq!(ungrantable(asked, held), MANAGE_ROLES);
+        assert_eq!(ungrantable(asked, asked), 0);
+        // Administrator is compared bit by bit, as the step lists it.
+        assert_eq!(ungrantable(asked, ADMINISTRATOR), asked);
+        // The POST drops them even when the step was never opened.
+        assert_eq!(posted_permissions(asked, 0, Some(held)), held);
+        assert_eq!(
+            posted_permissions(asked, EMBED_LINKS, Some(held)),
+            VIEW_CHANNEL | SEND_MESSAGES
+        );
+        // A held bit outside the listed flags still goes; an unheld one does not.
+        let unlisted = 1 << 60;
+        assert_eq!(
+            posted_permissions(asked | unlisted, 0, Some(held | unlisted)),
+            held | unlisted
+        );
+        assert_eq!(posted_permissions(unlisted, 0, Some(held)), 0);
+        // No server chosen (a user install): only the unchecked ones are taken out.
+        assert_eq!(
+            posted_permissions(asked, EMBED_LINKS, None),
+            asked & !EMBED_LINKS
+        );
     }
 
     #[test]
