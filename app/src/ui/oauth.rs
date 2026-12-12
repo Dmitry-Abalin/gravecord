@@ -351,11 +351,10 @@ pub(super) fn after_post(location: &str, canceled: bool) -> After {
 
 /// What the close button, Escape and a dismissed error tell the SDK (`onCloseCallback` in `Dm`).
 pub(super) fn cancel_reply() -> Result<Value, (u32, String)> {
-    Err((sdk::code::OAUTH2_ERROR, cancel_message()))
-}
-
-fn cancel_message() -> String {
-    "User cancelled authorization".to_owned()
+    Err((
+        sdk::code::OAUTH2_ERROR,
+        "User cancelled authorization".to_owned(),
+    ))
 }
 
 /// Whether an activity's `AUTHORIZE` may use `nonce`: never the prefix of a flow the client opens itself (a link's
@@ -1523,6 +1522,20 @@ impl Root {
 
     /// Ends the flow with the SDK's answer, or transitions a standalone grant to the Authorized Success page (595244).
     fn oauth_finish(&mut self, result: Result<Value, (u32, String)>, cx: &mut Context<Self>) {
+        self.oauth_end(result, false, cx);
+    }
+
+    /// Ends the flow as the user cancelled it: the close button, Escape, a dismissed error, a capture build's Cancel.
+    fn oauth_cancelled(&mut self, cx: &mut Context<Self>) {
+        self.oauth_end(cancel_reply(), true, cx);
+    }
+
+    fn oauth_end(
+        &mut self,
+        result: Result<Value, (u32, String)>,
+        canceled: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut flow) = self.activities.oauth.take() else {
             return;
         };
@@ -1532,7 +1545,7 @@ impl Root {
         // modal's own error.
         if flow.standalone {
             if let Err((_, message)) = &result
-                && *message != cancel_message()
+                && !canceled
             {
                 flow.view = View::Failed(message.clone());
                 self.activities.oauth = Some(flow);
@@ -1626,7 +1639,7 @@ impl Root {
     /// The close button, the scrim and Escape.
     pub(super) fn oauth_close(&mut self, cx: &mut Context<Self>) {
         if self.activities.oauth.is_some() {
-            self.oauth_finish(cancel_reply(), cx);
+            self.oauth_cancelled(cx);
         }
     }
 
@@ -1649,7 +1662,7 @@ impl Root {
     pub(super) fn oauth_cancel(&mut self, cx: &mut Context<Self>) {
         if !grants_allowed() {
             tracing::info!("cancel: the deny is not posted from a capture build");
-            self.oauth_finish(cancel_reply(), cx);
+            self.oauth_cancelled(cx);
             return;
         }
         if let Some(flow) = self.activities.oauth.as_mut() {
