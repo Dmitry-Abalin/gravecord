@@ -40,6 +40,8 @@ const BOT: &str = "bot";
 const WEBHOOK: &str = "webhook.incoming";
 /// Application flag bit 33, `PARENT`: the application's terms apply to all its games (`G.t`).
 const PARENT_FLAG: u64 = 1 << 33;
+/// Application flag bit 30, `PARTNER`: the install type step labels the application Partner (`b7` of 735991).
+const PARTNER_FLAG: u64 = 1 << 30;
 /// The sentinel at the end of the content counts as seen this close to the end of the scroll (measured: the sentinel
 /// sits 701px into the content of the golden's 739px, whose viewport is 445px; 294 - 256 = 38, one pixel is the
 /// sentinel's own height).
@@ -454,17 +456,25 @@ pub(super) fn is_default_install(args: &Args) -> bool {
     args.scopes.is_empty() && args.integration_type.is_none() && args.redirect_uri.is_none()
 }
 
-/// `tl` of 610056: the install types the application configures install params for, in key order.
+/// `tl` of 610056: the install types the application configures install params for, in the order module 991054
+/// lists them: the user install first, then the server install.
 pub(super) fn install_types(public: &Value) -> Vec<u64> {
-    let mut types: Vec<u64> = public["integration_types_config"]
-        .as_object()
+    [USER_INSTALL, GUILD_INSTALL]
         .into_iter()
-        .flatten()
-        .filter(|(_, config)| config["oauth2_install_params"].is_object())
-        .filter_map(|(kind, _)| kind.parse().ok())
-        .collect();
-    types.sort_unstable();
-    types
+        .filter(|kind| {
+            public["integration_types_config"][kind.to_string()]["oauth2_install_params"]
+                .is_object()
+        })
+        .collect()
+}
+
+/// The title and subtitle strings and the icon of an install type's row (`h` of module 991054).
+pub(super) fn install_type_row(integration: u64) -> (&'static str, &'static str, &'static str) {
+    if integration == USER_INSTALL {
+        ("aCg60P", "YeiIUZ", "user_plus")
+    } else {
+        ("E64YCz", "bbtoKm", "plugin_server")
+    }
 }
 
 /// The scopes and permissions the default install link asks for: only the application's
@@ -1073,6 +1083,10 @@ pub(crate) struct Flow {
     on_permissions: bool,
     /// `ew`: the asked-for permissions unchecked on that step.
     denied: u64,
+    /// The install type step's description is expanded (Show More), and whether its collapsed text was cut at three
+    /// lines (module 991054's `lineCount > 3`).
+    description_expanded: bool,
+    description_cut: Rc<Cell<bool>>,
 }
 
 impl Flow {
@@ -1098,6 +1112,8 @@ impl Flow {
             fake,
             on_permissions: false,
             denied: 0,
+            description_expanded: false,
+            description_cut: Rc::new(Cell::new(false)),
         }
     }
 
@@ -1320,6 +1336,17 @@ impl Root {
                     // `tl`: more than one install type asks which first (`SELECT_INSTALL_TYPE`); one is taken as it
                     // is; none is a server install.
                     let types = install_types(&body["body"]);
+                    // The install type step shows the application's icon before any authorize GET.
+                    if let (Some(id), Some(hash)) =
+                        (body["body"]["id"].as_str(), body["body"]["icon"].as_str())
+                    {
+                        self.request_image(
+                            format!("shelf-icon:{id}"),
+                            format!(
+                                "https://cdn.discordapp.com/app-icons/{id}/{hash}.png?size=128"
+                            ),
+                        );
+                    }
                     let Some(flow) = self.activities.oauth.as_mut() else {
                         return;
                     };
@@ -2295,79 +2322,288 @@ impl Root {
 }
 
 impl Root {
-    /// `SELECT_INSTALL_TYPE` of 610056 for a default install link: the application's install types, each picked into
-    /// its scopes step. Module 991054, which draws it, is not in the pinned bundle: one row per type under the
-    /// application's name, labelled with the client's own "Add to Server" and "Add to My Apps".
+    /// `SELECT_INSTALL_TYPE` of 610056 for a default install link: module 991054 (`container_PVs2Ok`) in the consent
+    /// modal with no header, no application details and no actions, its content box without padding or background.
+    /// The header has the application's 80px icon, its name (with the Partner label) and its description; under it
+    /// one row per install type, the user install first, each picked into its scopes step.
     fn oauth_install_types(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (name, types) = self
-            .activities
-            .oauth
-            .as_ref()
-            .map(|flow| {
-                let name = flow
-                    .public
-                    .as_ref()
-                    .and_then(|public| public["name"].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                (name, flow.install_types.clone())
-            })
-            .unwrap_or_default();
+        let Some(flow) = self.activities.oauth.as_ref() else {
+            return div().into_any_element();
+        };
+        let public = flow.public.clone().unwrap_or(Value::Null);
+        let types = flow.install_types.clone();
+        let (expanded, cut) = (flow.description_expanded, flow.description_cut.clone());
+        let name = public["name"].as_str().unwrap_or_default().to_owned();
+        let description = public["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let partner = flags_of(&public) & PARTNER_FLAG != 0;
+        let app_icon = public["id"]
+            .as_str()
+            .and_then(|id| self.images.get(&format!("shelf-icon:{id}")).cloned());
+
+        // `appIcon_PVs2Ok`: 80px, `--radius-xl` (24px).
+        let app_icon = div()
+            .size(px(80.))
+            .flex_none()
+            .rounded(px(24.))
+            .overflow_hidden()
+            .bg(color("--background-mod-subtle"))
+            .children(app_icon.map(|picture| img(picture).size(px(80.)).rounded(px(24.))));
+        // `titleContainer_PVs2Ok`: the name in `heading-xl/semibold` on one line, then the Partner label
+        // (`partnerLabelContainer_PVs2Ok`, `body-xs/medium` `text-default`).
+        let title = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .line_height(px(32.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(color("--text-strong"))
+                    .line_clamp(1)
+                    .child(name),
+            )
+            .when(partner, |title| {
+                title.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(16.))
+                        .bg(color("--interactive-background-active"))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-default"))
+                        .child(dc_intl::t("LO4f0P")),
+                )
+            });
+        // `E`: `detailsContainer_PVs2Ok` > `overviewContainerNoVideo_PVs2Ok` > `descriptionContainer_PVs2Ok`, the
+        // description's markup in `body-sm/medium` clamped to three lines, Show More / Show Less once it is longer.
+        let details = (!description.is_empty()).then(|| {
+            let shows_toggle = expanded || cut.get();
+            div().flex().flex_col().gap(px(12.)).child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(div().overflow_hidden().child(self.oauth_description(
+                                &description,
+                                (!expanded).then_some(3),
+                                cut.clone(),
+                                cx,
+                            )))
+                            .when(shows_toggle, |container| {
+                                container.child(
+                                    div()
+                                        .id("oauth-install-description-toggle")
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .cursor_pointer()
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight(600.))
+                                        .text_color(color("--text-brand"))
+                                        .child(if expanded {
+                                            dc_intl::t("u4YJ8g")
+                                        } else {
+                                            dc_intl::t("N/tajD")
+                                        })
+                                        .child(icon("chevron_down", 18., "--text-brand").when(
+                                            expanded,
+                                            |chevron| {
+                                                chevron.with_transformation(
+                                                    gpui::Transformation::rotate(gpui::percentage(
+                                                        0.5,
+                                                    )),
+                                                )
+                                            },
+                                        ))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            if let Some(flow) = this.activities.oauth.as_mut() {
+                                                flow.description_expanded =
+                                                    !flow.description_expanded;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+        });
+        // `header_PVs2Ok`: a centred column, 16 apart.
+        let header = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(16.))
+            .child(app_icon)
+            .child(title)
+            .children(details);
+        let last = types.len().saturating_sub(1);
         let rows: Vec<AnyElement> = types
             .into_iter()
-            .map(|integration| {
-                let label = if integration == USER_INSTALL {
-                    dc_intl::t("aCg60P")
-                } else {
-                    dc_intl::t("E64YCz")
-                };
+            .enumerate()
+            .map(|(at, integration)| {
+                let (title, subtitle, glyph) = install_type_row(integration);
+                // `row_PVs2Ok`: 16 before the icon, 12 between it and `rowInner_PVs2Ok`, the outer corners rounded.
                 div()
                     .id(("oauth-install-type", integration as usize))
-                    .h(px(48.))
-                    .px(px(16.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color("--border-subtle"))
-                    .bg(color("--background-mod-subtle"))
-                    .hover(|style| style.bg(color("--background-mod-normal")))
-                    .cursor_pointer()
                     .flex()
                     .items_center()
-                    .text_size(px(16.))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--text-strong"))
-                    .child(label)
+                    .gap(px(12.))
+                    .pl(px(16.))
+                    .bg(color("--background-surface-higher"))
+                    .hover(|style| style.bg(color("--background-surface-high")))
+                    .cursor_pointer()
+                    .when(at == 0, |row| row.rounded_t(px(8.)))
+                    .when(at == last, |row| row.rounded_b(px(8.)))
+                    .child(
+                        div()
+                            .p(px(4.))
+                            .child(icon(glyph, 24., "--interactive-text-default")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(8.))
+                            .pr(px(16.))
+                            .when(at != last, |inner| {
+                                inner.border_b_1().border_color(color("--border-subtle"))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .line_height(px(20.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--interactive-text-active"))
+                                            .child(dc_intl::t(title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight(500.))
+                                            .text_color(color("--text-muted"))
+                                            .child(dc_intl::t(subtitle)),
+                                    ),
+                            )
+                            .child(icon(
+                                "bot_chevron_small_right",
+                                24.,
+                                "--interactive-text-default",
+                            )),
+                    )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.oauth_choose_install(integration, cx);
                     }))
                     .into_any_element()
             })
             .collect();
-        super::modal::render(
-            super::modal::Spec {
-                id: "oauth-install-type",
-                title: name.into(),
-                subtitle: None,
-                body: Some(
-                    div()
-                        .parity("oauth-install-types")
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .children(rows)
-                        .into_any_element(),
-                ),
-                buttons: vec![super::modal::button(
-                    "oauth-install-cancel",
-                    plain(spec::CANCEL, &[]),
-                    super::modal::Tone::Secondary,
-                    |this, _, cx| this.oauth_close(cx),
-                )],
-                close: Box::new(|this, _, cx| this.oauth_close(cx)),
-            },
-            cx,
-        )
+        // `rows_PVs2Ok`: one bordered list, `--radius-sm`.
+        let rows = div()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .rounded(px(8.))
+            .children(rows);
+        // `authorize_2Zx6d1` centres `container_PVs2Ok` (a column, `--space-24` apart, at most 400 wide).
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .parity("oauth-install-types")
+                    .w_full()
+                    .max_w(px(400.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(24.))
+                    .child(header)
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
+    /// The application's description as `parseBioReact` draws it, in `body-sm/medium` (`markup_ku1OHH`), at most
+    /// `lines` lines when clamped; `cut` is set when lines were left out.
+    fn oauth_description(
+        &self,
+        description: &str,
+        lines: Option<usize>,
+        cut: Rc<Cell<bool>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let text: gpui::Hsla = color("--text-default").into();
+        let blocks = dc_markdown::parse(description);
+        let mut pieces: Vec<crate::inline::Piece> = Vec::new();
+        let mut links = Vec::new();
+        for (at, block) in blocks.iter().enumerate() {
+            let spans = super::block_spans(block).to_vec();
+            let block_pieces: Vec<crate::inline::Piece> = spans
+                .iter()
+                .map(|span| self.piece(span, text, 14., 500., 18.))
+                .collect();
+            // Each paragraph after the first starts on its own line.
+            if at > 0
+                && let Some(first) = block_pieces
+                    .iter()
+                    .chain(pieces.iter())
+                    .find(|piece| piece.image.is_none())
+            {
+                let mut gap = first.clone();
+                gap.text = "\n".to_owned();
+                gap.boxed = None;
+                gap.hover = None;
+                gap.hover_underline = false;
+                gap.underline = false;
+                gap.strike = false;
+                gap.gradient = None;
+                pieces.push(gap);
+                links.push(None);
+            }
+            links.extend(super::link_runs(&spans));
+            pieces.extend(block_pieces);
+        }
+        let root = cx.weak_entity();
+        let text = crate::inline::inline(pieces, px(18.));
+        let text = match lines {
+            Some(lines) => text.line_clamp(lines, cut),
+            None => text,
+        };
+        text.on_piece_click(move |piece, _, cx| {
+            if let Some(Some((url, _))) = links.get(piece).cloned() {
+                let _ = root.update(cx, |this, cx| this.follow_untrusted_link(&url, cx));
+            }
+        })
+        .into_any_element()
     }
 
     /// Opens the OAuth2 Authorized Success page (module 595244 `dR` / `Sm` / `xb`).
@@ -2712,7 +2948,31 @@ impl Root {
             ));
         }
         if flow.view == View::SelectInstall {
-            return Some(self.oauth_install_types(cx));
+            // No actions on this step: the modal has no footer (`H` of 696208 draws nothing without actions).
+            let content = self.oauth_install_types(cx);
+            let scroll = flow_scroll(self);
+            let body = div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .child(
+                    div()
+                        .id("oauth-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .child(
+                            div()
+                                .w(px(462.))
+                                .pl(px(24.))
+                                .pt(px(12.))
+                                .pb(px(12.))
+                                .child(div().w(px(430.)).child(content)),
+                        ),
+                )
+                .child(super::settings::auto_scrollbar(scroll))
+                .into_any_element();
+            return Some(self.oauth_modal(body, None, window, cx));
         }
         if flow.view != View::Consent {
             return None;
@@ -2897,6 +3157,29 @@ impl Root {
                 |this, cx| this.oauth_cancel(cx),
             )
         };
+        let footer = div()
+            .h(px(64.))
+            .flex_none()
+            .pt(px(16.))
+            .px(px(24.))
+            .pb(px(8.))
+            .flex()
+            .gap(px(8.))
+            .child(cancel)
+            .child(primary)
+            .into_any_element();
+        Some(self.oauth_modal(body.into_any_element(), Some(footer), window, cx))
+    }
+
+    /// The consent modal's frame (321987 `f`): the close button over `body`, then the action bar when there are
+    /// actions, on the dimmed layer.
+    fn oauth_modal(
+        &mut self,
+        body: AnyElement,
+        footer: Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let height = (f32::from(window.viewport_size().height) - 112.).max(300.);
         let modal = div()
             .parity_with_border("oauth-modal", 1.)
@@ -2942,41 +3225,37 @@ impl Root {
             )
             .child(div().h(px(16.)).flex_none())
             .child(body)
-            .child(div().h(px(9.)).flex_none())
-            .child(
-                div()
-                    .h(px(64.))
-                    .flex_none()
-                    .pt(px(16.))
-                    .px(px(24.))
-                    .pb(px(8.))
-                    .flex()
-                    .gap(px(8.))
-                    .child(cancel)
-                    .child(primary),
-            );
+            .when_some(footer, |modal, footer| {
+                modal.child(div().h(px(9.)).flex_none()).child(footer)
+            });
         let pose = crate::ui::motion::modal_pose("oauth");
-        Some(
-            deferred(
-                div()
-                    .id("oauth-layer")
-                    .occlude()
-                    .absolute()
-                    .inset_0()
-                    .bg(pose.dim(rgba(0x000000b8)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.oauth_close(cx);
-                        cx.notify();
-                    }))
-                    .child(modal.posed(pose)),
-            )
-            .with_priority(1)
-            .into_any_element(),
+        deferred(
+            div()
+                .id("oauth-layer")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(pose.dim(rgba(0x000000b8)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.oauth_close(cx);
+                    cx.notify();
+                }))
+                .child(modal.posed(pose)),
         )
+        .with_priority(1)
+        .into_any_element()
     }
+}
+
+/// The scroll handle of the open flow.
+fn flow_scroll(root: &Root) -> ScrollHandle {
+    root.activities
+        .oauth
+        .as_ref()
+        .map_or_else(ScrollHandle::new, |flow| flow.scroll.clone())
 }
 
 #[cfg(test)]
@@ -3084,8 +3363,18 @@ mod tests {
             "1": {"oauth2_install_params": {"scopes": ["applications.commands"], "permissions": "0"}},
             "0": {"oauth2_install_params": {"scopes": ["bot"], "permissions": "0"}}
         }});
-        assert_eq!(install_types(&both), vec![GUILD_INSTALL, USER_INSTALL]);
+        // Module 991054's order: the user install first, whatever the key order.
+        assert_eq!(install_types(&both), vec![USER_INSTALL, GUILD_INSTALL]);
         assert!(install_types(&json!({})).is_empty());
+        assert_eq!(
+            install_type_row(USER_INSTALL),
+            ("aCg60P", "YeiIUZ", "user_plus")
+        );
+        assert_eq!(
+            install_type_row(GUILD_INSTALL),
+            ("E64YCz", "bbtoKm", "plugin_server")
+        );
+        assert_eq!(dc_intl::t("YeiIUZ"), "Use this app everywhere!");
     }
 
     #[test]
