@@ -628,6 +628,30 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_friend_add(user, &text, cx));
                 let _ = writeln!(output, "friend-add: {line}");
             }
+            // Capture only: `group-dm-picker <ids,>` opens New Message with those people picked.
+            ["group-dm-picker", picked] => {
+                let result = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| {
+                            root.script_group_dm_picker(picked, window, cx)
+                        })
+                    })
+                });
+                let _ = writeln!(output, "group-dm-picker: {result:?}");
+            }
+            // Capture only: `group-dm-create <picked ids,> <channel id|-> <answer json>...` runs the group DM picker's
+            // Create with those people and answers each request it makes with the next answer. Nothing is sent.
+            ["group-dm-create", picked, channel, json @ ..] => {
+                let text = json.join(" ");
+                let answers: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&text)
+                    .into_iter::<serde_json::Value>()
+                    .filter_map(Result::ok)
+                    .collect();
+                let line = root.update(cx, |root, cx| {
+                    root.script_group_dm_create(picked, channel, &answers, cx)
+                });
+                let _ = writeln!(output, "group-dm-create: {line}");
+            }
             // `limited-access`: a request refused for limited access, as `net` reports it (module 218642).
             ["limited-access"] => {
                 cx.update(|cx| {
