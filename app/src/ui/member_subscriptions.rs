@@ -298,7 +298,12 @@ impl Root {
             f32::from(scroll.offset().y),
             f32::from(scroll.bounds().size.height),
         );
-        if self.member_window.seen == Some(seen) {
+        // A channel whose ranges were dropped (by the trim while another route was open) asks again even when the
+        // view is where it was.
+        if self.member_window.seen == Some(seen)
+            && (self.member_window.due.is_some()
+                || self.guild_subscriptions.ranges(guild, channel).is_some())
+        {
             return;
         }
         self.member_window.seen = Some(seen);
@@ -324,11 +329,11 @@ impl Root {
         }
     }
 
-    /// Drops cached `MemberList` entries for inactive guilds and for the open guild's other lists, keeping the
-    /// active guild's active list and the list of any guild shown in `SidebarChat`. The gateway range subscriptions
-    /// go with their lists: a channel stays subscribed exactly when the list it reads is kept, so a channel that
-    /// reads the shown list (any channel @everyone sees, beside the open one) keeps its ranges and no `INVALIDATE`
-    /// reaches the shown rows, and a channel whose list was dropped is subscribed from the start when selected again.
+    /// The memory trim of the member lists (`dc_state::guild_subscriptions::trim_member_lists`): the open guild
+    /// keeps its open channel's list and the guild of any channel shown in `SidebarChat` keeps the list it shows. A
+    /// channel stays subscribed exactly when the list it reads is kept, so a channel that reads the shown list (any
+    /// channel @everyone sees, beside the open one) keeps its ranges and no `INVALIDATE` reaches the shown rows. The
+    /// other lists stay while they hold rows, until the gateway invalidates them.
     pub(super) fn prune_inactive_member_lists(&mut self) {
         let mut keep_lists = std::collections::HashMap::new();
         if let Some((guild_id, list_id)) = self.open_list_id() {
@@ -341,11 +346,11 @@ impl Root {
                     .or_insert_with(|| self.stores.member_lists.shown_id(guild.id).to_owned());
             }
         }
-        self.stores.member_lists.retain_active(&keep_lists);
         #[cfg(feature = "capture")]
         if crate::perf::legacy("member_prune") {
-            // The earlier trim, for before-and-after captures: the open guild keeps the open channel's ranges alone,
-            // whatever list its other channels read.
+            // The earlier trim, for before-and-after captures: every list but the kept ones goes, rows and all, and
+            // the open guild keeps the open channel's ranges alone, whatever list its other channels read.
+            self.stores.member_lists.retain_active(&keep_lists);
             let active = self.guild.zip(self.channel.and_then(|channel| {
                 let guild = self.stores.guild(self.guild?)?;
                 list_channel(guild, channel).map(|list| list.id)
@@ -361,13 +366,15 @@ impl Root {
             }
             return;
         }
-        let stores = &self.stores;
-        if self
-            .guild_subscriptions
-            .retain_member_list_channels(|guild, channel| {
-                keeps_list_channel(stores, &keep_lists, guild, channel)
-            })
-        {
+        let stores = &mut self.stores;
+        let guilds = &stores.guilds;
+        let changed = guild_subscriptions::trim_member_lists(
+            &mut stores.member_lists,
+            &mut self.guild_subscriptions,
+            &keep_lists,
+            |guild, channel| subscribed_list(guilds, guild, channel),
+        );
+        if changed {
             self.flush_guild_subscriptions();
         }
     }
@@ -427,25 +434,12 @@ impl Root {
     }
 }
 
-/// Whether the member list subscription of `channel` (a channel a member list is subscribed for, so never a thread)
-/// stays: the list it reads is the one kept for its guild.
-fn keeps_list_channel(
-    stores: &dc_state::Stores,
-    keep_lists: &std::collections::HashMap<Id, String>,
-    guild: Id,
-    channel: Id,
-) -> bool {
-    let Some(kept) = keep_lists.get(&guild) else {
-        return false;
-    };
-    let Some(known) = stores.guild(guild) else {
-        return false;
-    };
-    known
-        .channels
-        .iter()
-        .find(|known| known.id == channel)
-        .is_some_and(|channel| member_list::list_id(known, channel, None) == *kept)
+/// The member list `channel` reads, for a channel a member list is subscribed for (so never a thread); none when
+/// the guild or the channel is not known.
+fn subscribed_list(guilds: &[dc_state::Guild], guild: Id, channel: Id) -> Option<String> {
+    let known = guilds.iter().find(|known| known.id == guild)?;
+    let channel = known.channels.iter().find(|known| known.id == channel)?;
+    Some(member_list::list_id(known, channel, None))
 }
 
 #[cfg(test)]
@@ -479,28 +473,30 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_stays_subscribed_while_the_list_it_reads_is_kept() {
+    fn a_subscribed_channel_reads_the_list_its_overwrites_name() {
         let stores = stores();
-        let keep = std::collections::HashMap::from([(100, member_list::EVERYONE.to_owned())]);
-        // Beside the open channel, another channel @everyone sees reads the same list: dropping it would
-        // invalidate the shown rows.
-        assert!(keeps_list_channel(&stores, &keep, 100, 101));
-        assert!(keeps_list_channel(&stores, &keep, 100, 102));
-        // The staff channel reads its own list, which the trim drops: its subscription goes with it.
-        assert!(!keeps_list_channel(&stores, &keep, 100, 103));
-        // Its list kept, the staff channel stays and the @everyone channels go.
+        let guilds = &stores.guilds;
+        // Beside the open channel, another channel @everyone sees reads the same list: the trim keeps both.
+        assert_eq!(
+            subscribed_list(guilds, 100, 101).as_deref(),
+            Some(member_list::EVERYONE)
+        );
+        assert_eq!(
+            subscribed_list(guilds, 100, 102).as_deref(),
+            Some(member_list::EVERYONE)
+        );
+        // The staff channel reads its own list.
         let guild = stores.guild(100).unwrap();
         let staff = guild
             .channels
             .iter()
             .find(|channel| channel.id == 103)
             .unwrap();
-        let keep =
-            std::collections::HashMap::from([(100, member_list::list_id(guild, staff, None))]);
-        assert!(keeps_list_channel(&stores, &keep, 100, 103));
-        assert!(!keeps_list_channel(&stores, &keep, 100, 101));
-        // A server with no kept list, and a channel the server does not have, keep nothing.
-        assert!(!keeps_list_channel(&stores, &keep, 200, 201));
-        assert!(!keeps_list_channel(&stores, &keep, 100, 999));
+        let staff_list = member_list::list_id(guild, staff, None);
+        assert_ne!(staff_list, member_list::EVERYONE);
+        assert_eq!(subscribed_list(guilds, 100, 103), Some(staff_list));
+        // A server, or a channel, that is not known reads no list.
+        assert!(subscribed_list(guilds, 200, 201).is_none());
+        assert!(subscribed_list(guilds, 100, 999).is_none());
     }
 }
