@@ -281,9 +281,21 @@ fn a_stream_whose_uplink_goes_deaf_comes_back_on_a_fresh_socket() {
     // Transport-wide feedback flows before the path breaks.
     std::thread::sleep(Duration::from_secs(2));
 
+    // The real server sends REMB besides transport-wide feedback; the freeze kept the one and lost the other.
+    sim.set_feedback(Feedback {
+        remb: true,
+        ..Feedback::default()
+    });
+    std::thread::sleep(Duration::from_secs(1));
     let deaf = sim.stream_deafen_uplink("a");
     assert!(deaf.starts_with("1 "), "{deaf}");
-    std::thread::sleep(Duration::from_millis(1500));
+    // As in the freezes this reproduces: the server's REMB still reaches the stream, its transport-wide feedback stops.
+    std::thread::sleep(Duration::from_millis(500));
+    let before = sim.conn_report("a", true).unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    let during = sim.conn_report("a", true).unwrap();
+    assert!(during.rembs_to > before.rembs_to, "REMB stopped");
+    assert_eq!(during.transport_feedback_to, before.transport_feedback_to);
     let frozen = sim
         .peer_summary("b", "a", "stream", Duration::from_secs(1))
         .unwrap();
@@ -427,7 +439,7 @@ fn long_stream_soak() {
             .map_or(0, |report| report.series.video_in.iter().rev().take(10).sum());
         let feedback = report.as_ref().map_or(0, |report| report.transport_feedback_to);
         println!(
-            "[{:>5} s] watcher: {:>4} pictures, {:>5.1} fps, longest gap {:>5} ms | server heard {:>6} video packets, sent {:>4} feedback reports",
+            "[{:>5} s] watcher: {:>4} pictures, {:>5.1} fps, longest gap {:>5} ms | server heard {:>8} video bytes, sent {:>4} feedback reports",
             at.as_secs(),
             summary.pictures,
             summary.fps,
