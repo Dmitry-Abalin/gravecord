@@ -401,6 +401,7 @@ pub(in crate::ui) struct State {
     /// The server before the current one, for `TOGGLE_PREVIOUS_GUILD`.
     pub(super) previous_guild: Option<Id>,
     pub(super) current_guild: Option<Id>,
+    switch_recovery: Option<gpui::Subscription>,
     pub(super) last_step: Option<std::time::Instant>,
     /// The Keyboard Shortcuts help, while it is open.
     pub(super) help: Option<super::help::Help>,
@@ -943,16 +944,14 @@ impl Root {
             self.layer_count(),
         ) {
             // One redraw for a channel switch that draws the new chat a frame later. Redrawing again each frame
-            // would never stop while the composer stays out of the tree; it keeps focus and the next frame that
-            // draws for another reason checks again.
+            // would never stop while the composer stays out of the tree.
             if redraw_undrawn_composer(self.keys.undrawn_composer_redrawn.as_ref(), &focused) {
                 crate::latency::mark("focus.undrawn_composer.redraw");
                 self.keys.undrawn_composer_redrawn = Some(focused);
                 window.refresh();
-            } else {
-                crate::latency::mark("focus.undrawn_composer.kept");
+                return;
             }
-            return;
+            // Still absent after a redraw: give the keys to the root until the composer returns.
         }
         crate::latency::mark("focus.undrawn_field.moved");
         self.keys.undrawn_composer_redrawn = None;
@@ -1107,6 +1106,40 @@ impl Root {
         true
     }
 
+    /// The dispatch path is already built when the key arrives. If the focused field
+    /// disappeared, the window listener would miss the first shortcut before focus repair.
+    pub(in crate::ui) fn watch_server_shortcuts(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        let weak = cx.weak_entity();
+        self.keys.switch_recovery = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            let key = &event.keystroke;
+            if window.window_handle().window_id() != id || !key.modifiers.control
+                || key.modifiers.alt || key.modifiers.platform
+                || !(key.key == "tab" || matches!(key.key.as_bytes(), [b'1'..=b'9']))
+            {
+                return;
+            }
+            let Some(root) = weak.upgrade() else { return };
+            if root.read(cx).focus.contains_focused(window, cx) {
+                return;
+            }
+            root.update(cx, |this, cx| {
+                if this.modal_open() > 0 || this.is_recording_shortcut() {
+                    return;
+                }
+                window.focus(&this.focus, cx);
+                let down = KeyDownEvent {
+                    keystroke: key.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                if this.recent_dm_key_down(key, cx) || this.keyboard_key(&down, window, cx) {
+                    cx.stop_propagation();
+                }
+            });
+        }));
+    }
+
     /// The root's key handler calls this first for every key. True when the key was used.
     pub(in crate::ui) fn keyboard_key(
         &mut self,
@@ -1181,7 +1214,7 @@ impl Root {
                 if hit.bind == "esc" {
                     return false;
                 }
-                self.run_shortcut(hit, window, cx)
+                self.run_shortcut(hit, event.is_held, window, cx)
             }
             Route::Swallow => true,
             Route::Typing if !event.is_held => {

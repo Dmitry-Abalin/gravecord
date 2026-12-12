@@ -166,6 +166,7 @@ impl Root {
     pub(super) fn run_shortcut(
         &mut self,
         hit: Hit,
+        held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -176,8 +177,8 @@ impl Root {
             "shortcut"
         );
         match hit.entry.action {
-            Action::ServerNext => self.step_server(1, cx),
-            Action::ServerPrev => self.step_server(-1, cx),
+            Action::ServerNext => self.step_server(1, held, cx),
+            Action::ServerPrev => self.step_server(-1, held, cx),
             Action::ChannelNext => self.step_channel(1, cx),
             Action::ChannelPrev => self.step_channel(-1, cx),
             Action::NavigateBack => self.go_back(cx),
@@ -395,11 +396,10 @@ impl Root {
         cx.notify();
     }
 
-    fn step_server(&mut self, delta: i32, cx: &mut Context<Self>) {
+    fn step_server(&mut self, delta: i32, held: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if self
-            .keys
-            .last_step
+        // Distinct presses can arrive together after a busy frame. Only throttle auto-repeat.
+        if held && self.keys.last_step
             .is_some_and(|last| now.duration_since(last) < SERVER_STEP_GAP)
         {
             return;
@@ -1108,7 +1108,8 @@ mod switch_focus_tests {
         let (requests, _queue) = request_channel();
         let (updates, _) = tokio::sync::mpsc::unbounded_channel();
         let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
-        root.update(cx, |root, cx| {
+        root.update_in(cx, |root, window, cx| {
+            root.watch_server_shortcuts(window, cx);
             root.stores.dispatch(
                 "READY",
                 &json!({
@@ -1128,8 +1129,6 @@ mod switch_focus_tests {
     /// A key pressed, then the frame after it: the test platform draws but runs no next-frame callback, so the focus
     /// check of that frame (`settle_undrawn_focus`) runs here.
     fn press(root: &Entity<Root>, cx: &mut VisualTestContext, keys: &str) {
-        // Past the 50ms throttle of the server step (`SERVER_STEP_GAP`), as presses of a hand are.
-        std::thread::sleep(super::SERVER_STEP_GAP + std::time::Duration::from_millis(10));
         cx.simulate_keystrokes(keys);
         cx.run_until_parked();
         root.update_in(cx, |root, window, cx| {
@@ -1170,6 +1169,23 @@ mod switch_focus_tests {
         cx.run_until_parked();
         assert_eq!(open(&root, cx), (Some(WRITABLE), false));
 
+        root.update(cx, |root, cx| {
+            root.notification_focused = true;
+            root.update(crate::net::Update::Dispatch {
+                name: "MESSAGE_CREATE".into(),
+                data: json!({
+                    "id": "1400000000000000000", "guild_id": "100", "channel_id": "101",
+                    "author": {"id": "2", "username": "other"}, "content": "hello",
+                    "timestamp": "2026-11-01T12:00:00Z", "type": 0
+                }),
+            }, cx);
+            assert_eq!(root.stores.read_states.acked(101, 0), 1400000000000000000);
+        });
+        let _gone = cx.update(|window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            handle
+        });
         press(&root, cx, "ctrl-tab");
         assert_eq!(open(&root, cx), (Some(READ_ONLY), true));
 
