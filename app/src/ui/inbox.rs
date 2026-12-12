@@ -201,8 +201,9 @@ fn opening_tab(account: Option<u64>, chosen: Option<InboxTab>, keywords_on: bool
 
 /// One saved message from the saved-messages answer: the message and its reminder time, if any.
 pub(super) fn saved_entries(body: &Value) -> Vec<(Message, Option<String>)> {
-    body["results"]
+    body["reminders"]
         .as_array()
+        .or_else(|| body["results"].as_array())
         .into_iter()
         .flatten()
         .filter_map(|entry| {
@@ -399,7 +400,13 @@ impl Root {
             InboxTab::Mentions => self.fetch_mentions(None),
             // The Scheduled list is read when its tab opens (`sy` in module 713024).
             InboxTab::Scheduled => self.fetch_scheduled_messages(),
-            InboxTab::Bookmarks | InboxTab::Reminders | InboxTab::Keywords => {}
+            InboxTab::Bookmarks => {
+                let _ = self.requests.send(crate::net::Request::Fetch {
+                    key: "inbox-bookmarks".to_owned(),
+                    route: crate::net::BOOKMARKS_ROUTE.to_owned(),
+                });
+            }
+            InboxTab::Reminders | InboxTab::Keywords => {}
         }
     }
 
@@ -749,14 +756,16 @@ impl Root {
     /// Saved messages still listed by the store (a removed one disappears at once), reminders or bookmarks.
     fn inbox_saved(&self, reminders: bool) -> Vec<(Message, Option<String>)> {
         self.fetched
-            .get(super::saved::SAVED_KEY)
+            .get(if reminders {
+                super::saved::SAVED_KEY
+            } else {
+                "inbox-bookmarks"
+            })
             .map(saved_entries)
             .unwrap_or_default()
             .into_iter()
             .filter(|(message, _)| {
-                self.stores
-                    .saved
-                    .get(&(message.channel_id, message.id))
+                self.saved_state(message.channel_id, message.id)
                     .is_some_and(|due| due.is_some() == reminders)
             })
             .collect()
@@ -2813,6 +2822,12 @@ mod tests {
                 "author": {"id": "3", "username": "a"}}
         }]});
         let entries = saved_entries(&body);
+        assert_eq!(
+            saved_entries(&json!({"reminders": body["results"]}))[0]
+                .0
+                .id,
+            2
+        );
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.as_deref(), Some("2026-11-08T03:00:00+00:00"));
     }

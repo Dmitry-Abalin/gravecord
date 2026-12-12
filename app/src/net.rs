@@ -2710,6 +2710,16 @@ pub(crate) fn reaction_request(
     }
 }
 
+pub(crate) const BOOKMARKS_ROUTE: &str = "/users/@me/saved-messages/bookmarks?limit=25";
+
+fn bookmark_cursor(page: &Value) -> Option<String> {
+    if page["has_more"] != true {
+        return None;
+    }
+    let last = page["results"].as_array()?.last()?;
+    Some(percent_encode(last["save_data"]["saved_at"].as_str()?))
+}
+
 fn percent_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -4625,7 +4635,28 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 tokio::spawn(async move {
                     let _flight = flight;
                     match client.get(&route).await {
-                        Ok(body) => {
+                        Ok(mut body) => {
+                            if route == BOOKMARKS_ROUTE {
+                                let mut seen = std::collections::HashSet::new();
+                                let mut next = bookmark_cursor(&body);
+                                while let Some(before) = next {
+                                    if !seen.insert(before.clone()) {
+                                        break;
+                                    }
+                                    let Ok(page) = client
+                                        .get(&format!("{BOOKMARKS_ROUTE}&before={before}"))
+                                        .await
+                                    else {
+                                        break;
+                                    };
+                                    next = bookmark_cursor(&page);
+                                    if let (Some(rows), Some(more)) =
+                                        (body["results"].as_array_mut(), page["results"].as_array())
+                                    {
+                                        rows.extend_from_slice(more);
+                                    }
+                                }
+                            }
                             let mut keys = fetch_guard.finish();
                             let last = keys.pop();
                             for waiter_key in keys {

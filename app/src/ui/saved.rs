@@ -131,7 +131,11 @@ impl Root {
 
     /// The saved state of a message: `None` unsaved, `Some(None)` bookmarked, `Some(Some(due))` a reminder.
     pub(super) fn saved_state(&self, channel: Id, message: Id) -> Option<Option<String>> {
-        self.stores.saved.get(&(channel, message)).cloned()
+        self.stores
+            .saved
+            .get(&(channel, message))
+            .cloned()
+            .or_else(|| self.stores.bookmark_ids.contains(&message).then_some(None))
     }
 
     pub(super) fn show_toast(
@@ -447,6 +451,7 @@ impl Root {
     pub(super) fn toggle_bookmark(&mut self, channel: Id, message: Id, cx: &mut Context<Self>) {
         let bookmarked = self.saved_state(channel, message).is_some();
         if bookmarked {
+            self.stores.bookmark_ids.remove(&message);
             self.stores.saved.remove(&(channel, message));
         } else {
             self.stores.saved.insert((channel, message), None);
@@ -479,6 +484,7 @@ impl Root {
             .with_timezone(&chrono::Utc)
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
+        self.stores.bookmark_ids.remove(&message);
         self.stores
             .saved
             .insert((channel, message), Some(due_at.clone()));

@@ -4941,8 +4941,9 @@ impl Root {
                 if key.starts_with("inbox-") || key == saved::SAVED_KEY {
                     let body = &self.fetched[&key];
                     let list = body.as_array().cloned().unwrap_or_else(|| {
-                        body["results"]
+                        body["reminders"]
                             .as_array()
+                            .or_else(|| body["results"].as_array())
                             .into_iter()
                             .flatten()
                             .map(|entry| entry["message"].clone())
