@@ -260,14 +260,27 @@ mod tests {
     #[test]
     #[ignore = "hardware: plays a quiet 2 s tone on the default output"]
     fn a_window_share_hears_a_tone_from_the_window_s_process_tree() {
+        match std::env::var(ROLE).as_deref() {
+            Ok("window") => helper::window(),
+            Ok("tone") => helper::tone(),
+            _ => hears_the_tone(false),
+        }
+    }
+
+    /// The same share through the audioses export alone, the activation used when the virtual process loopback
+    /// device refuses the window's process.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "hardware: plays a quiet 2 s tone on the default output"]
+    fn a_window_share_through_audioses_hears_the_tone_too() {
+        hears_the_tone(true);
+    }
+
+    #[cfg(windows)]
+    fn hears_the_tone(through_audioses: bool) {
         use std::io::{BufRead, Write};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
-        match std::env::var(ROLE).as_deref() {
-            Ok("window") => return helper::window(),
-            Ok("tone") => return helper::tone(),
-            _ => {}
-        }
         let mut owner = helper::spawn("window", true);
         let mut lines = std::io::BufReader::new(owner.stdout.take().unwrap()).lines();
         let hwnd = lines
@@ -287,15 +300,21 @@ mod tests {
         assert_eq!(access(owner.id()), Access::Normal);
         let heard = Arc::new(Mutex::new(Vec::<(Instant, Vec<f32>)>::new()));
         let sink = heard.clone();
-        // The share's own start: the window's process tree, no pump for gravecord's media, no fallback.
-        let audio =
-            super::super::worker::start_audio(super::super::SourceId::Window(hwnd), move |chunk| {
-                sink.lock().unwrap().push((Instant::now(), chunk.samples))
-            });
-        assert!(audio.pump.is_none() && !audio.failed);
-        let capture = audio
-            .capture
-            .expect("process loopback of the window's process");
+        let hear = move |chunk: super::super::audio::AudioChunk| {
+            sink.lock().unwrap().push((Instant::now(), chunk.samples))
+        };
+        let capture = if through_audioses {
+            super::super::audio::AudioCapture::start_process_through_audioses(owner.id(), hear)
+                .expect("the audioses export captures the window's process")
+        } else {
+            // The share's own start: the window's process tree, no pump for gravecord's media, no fallback.
+            let audio =
+                super::super::worker::start_audio(super::super::SourceId::Window(hwnd), hear);
+            assert!(audio.pump.is_none() && !audio.failed);
+            audio
+                .capture
+                .expect("process loopback of the window's process")
+        };
         let quiet_from = Instant::now();
         std::thread::sleep(Duration::from_millis(500));
         let quiet_packets = heard.lock().unwrap().len();
