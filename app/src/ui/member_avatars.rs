@@ -799,19 +799,18 @@ impl Root {
         avatar_source_for(user, member, side)
     }
 
-    fn live_image_in(
+    /// The animated file of `user`'s avatar in `guild` (their server avatar first) at file side `side`, as a cache key
+    /// and URL; `None` when the avatar does not move.
+    pub(super) fn live_source_in(
         &self,
         user: &User,
         guild: Option<Id>,
-        drawn: f32,
-        hovered: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<(String, Arc<Image>)> {
-        let side = super::avatar_play::file_side(drawn, self.ui_scale.get());
+        side: u32,
+    ) -> Option<(String, String)> {
         // Not in the pinned client: UserPFP's moving avatar, or none over a custom one (`plugin_hooks/userpfp.rs`).
-        let (key, url) = match super::plugin_hooks::userpfp_live_avatar(user) {
-            Some(Some(source)) => source,
-            Some(None) => return None,
+        match super::plugin_hooks::userpfp_live_avatar(user) {
+            Some(Some(source)) => Some(source),
+            Some(None) => None,
             None => {
                 let guild_hash = guild.and_then(|guild| {
                     self.stores
@@ -837,14 +836,26 @@ impl Root {
                         )
                     }
                 };
-                if !super::avatar_play::is_animated(&hash) {
-                    return None;
-                }
-                let key = format!("avatar-live:{base}:{side}");
-                let url = super::avatar_play::animated_url(&base, side);
-                (key, url)
+                super::avatar_play::is_animated(&hash).then(|| {
+                    (
+                        format!("avatar-live:{base}:{side}"),
+                        super::avatar_play::animated_url(&base, side),
+                    )
+                })
             }
-        };
+        }
+    }
+
+    fn live_image_in(
+        &self,
+        user: &User,
+        guild: Option<Id>,
+        drawn: f32,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Arc<Image>)> {
+        let side = super::avatar_play::file_side(drawn, self.ui_scale.get());
+        let (key, url) = self.live_source_in(user, guild, side)?;
         // Not in the pinned client: AlwaysAnimate's `icons` (`plugin_hooks/always_animate.rs`).
         let always = super::plugin_hooks::always_animate(super::plugin_hooks::AnimatePart::Icons);
         let focused = super::motion::effective_focus(
@@ -1350,11 +1361,37 @@ impl Root {
         hover_group: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        self.decorated_avatar_gated(user, opts, hover_group, None, cx)
+    }
+
+    /// The avatar and decoration of a call tile (module 83982): the moving avatar plays while `plays` holds
+    /// (`avatar_play::user_tile_plays`) instead of under the pointer; the decoration follows `opts` as everywhere.
+    pub(super) fn call_tile_avatar(
+        &self,
+        user: &User,
+        opts: AvatarOptions<'_>,
+        plays: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        self.decorated_avatar_gated(user, opts, None, Some(plays), cx)
+    }
+
+    /// `plays`: `None` plays the moving avatar under the pointer (`opts.hovered`), `Some` while it holds.
+    fn decorated_avatar_gated(
+        &self,
+        user: &User,
+        opts: AvatarOptions<'_>,
+        hover_group: Option<&'static str>,
+        plays: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let geometry = opts.size.geometry();
         let guild = opts.guild;
         let hovered = opts.hovered;
         let live = if opts.avatar_override.is_some() {
             None
+        } else if let Some(plays) = plays {
+            self.speaking_live_image(user, guild, geometry.base, plays, cx)
         } else if guild == self.guild {
             self.live_image(user, geometry.base, hovered, cx)
         } else {

@@ -2910,7 +2910,7 @@ impl Root {
                 ))
             })
             .when(!person.hidden && !person.ended, |this| {
-                this.child(self.tile_media(media, person, layout))
+                this.child(self.tile_media(media, person, layout, cx))
             })
             .when(person.hidden, |this| {
                 // `selected` is the strip's copy of the focused participant (module 163432); the focused tile
@@ -3106,7 +3106,13 @@ impl Root {
     }
 
     /// The tile's picture.
-    fn tile_media(&self, media: TileMedia, person: &Participant, layout: GridLayout) -> AnyElement {
+    fn tile_media(
+        &self,
+        media: TileMedia,
+        person: &Participant,
+        layout: GridLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match media {
             TileMedia::None => div().into_any_element(),
             TileMedia::Avatar => {
@@ -3123,23 +3129,68 @@ impl Root {
                 ) {
                     return full;
                 }
-                let (key, url) = super::avatar_source(&person.user);
-                let picture = self.images.get(&key).cloned();
-                if picture.is_none() {
-                    self.images.want(key, url);
-                }
-                let inner = match picture {
-                    Some(picture) => img(picture).size(px(80.)).rounded_full().into_any_element(),
-                    None => div()
-                        .size(px(80.))
-                        .rounded_full()
-                        .bg(color("--background-mod-strong"))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon("sb_discord", 40., "--text-muted"))
-                        .into_any_element(),
-                };
+                // Module 83982: the avatar (in the call's server, `guildId: channel.guild_id`) and its decoration,
+                // SIZE_40 in a tile narrower than 124px; both play while the person speaks
+                // (`avatar_play::user_tile_plays`, `user_tile_decoration_on_hover`). The popped-out window's focus does
+                // not change either result.
+                let focused = super::motion::window_active();
+                let size = super::avatar_play::user_tile_avatar_size(layout.tile_width);
+                let plays = super::avatar_play::user_tile_plays(
+                    person.speaking,
+                    focused,
+                    false,
+                    super::motion::reduced(),
+                    self.pref_on("animate_gifs", true),
+                );
+                let side = super::cdn::side_for(size, self.ui_scale.get());
+                let (still_key, _) = self.guild_avatar_source_at(&person.user, guild, side);
+                let (row_key, _) = self.guild_avatar_source_in(&person.user, guild);
+                let loading =
+                    self.images.get(&still_key).is_none() && self.images.get(&row_key).is_none();
+                let avatar = self.call_tile_avatar(
+                    &person.user,
+                    super::member_avatars::AvatarOptions {
+                        guild,
+                        status: super::member_avatars::HIDDEN_STATUS,
+                        size: if size < 80. {
+                            super::member_avatars::Size::Chat
+                        } else {
+                            super::member_avatars::Size::Profile
+                        },
+                        probe: false,
+                        hovered: false,
+                        only_animate_decoration_on_hover:
+                            super::avatar_play::user_tile_decoration_on_hover(
+                                person.speaking,
+                                focused,
+                                false,
+                            ),
+                        typing: false,
+                        avatar_override: None,
+                        decoration_override: None,
+                        speaking_ring: None,
+                        tile_scope: "call-tile",
+                    },
+                    plays,
+                    cx,
+                );
+                let inner = div()
+                    .relative()
+                    .size(px(size))
+                    .when(loading, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_full()
+                                .bg(color("--background-mod-strong"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("sb_discord", size / 2., "--text-muted")),
+                        )
+                    })
+                    .child(avatar);
                 div()
                     .absolute()
                     .inset_0()

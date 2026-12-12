@@ -684,7 +684,16 @@ impl Root {
                     .unwrap_or_default();
                 let (key, url) = avatar_source(&user);
                 self.request_image(key, url);
-                let face = self.call_avatar(&user, &person, size);
+                // Module 493387: someone in the call (not one leaving) plays their avatar while they speak.
+                let plays = super::avatar_play::call_participant_plays(
+                    present.as_ref().is_some_and(|person| person.speaking),
+                    super::motion::window_active(),
+                );
+                let live = present
+                    .is_some()
+                    .then(|| self.speaking_avatar(&user, None, size, plays, cx))
+                    .flatten();
+                let face = self.call_avatar(&user, &person, size, live);
                 // `transition__P3YRS` (relative, the animated width) holds the scaled avatar and, while leaving,
                 // `spriteWrapper__P3YRS` (inset 0, the sprite centred).
                 let content = div()
@@ -765,26 +774,30 @@ impl Root {
             .into_any_element()
     }
 
-    /// `CallAvatar` (module 85448).
-    fn call_avatar(&self, user: &User, person: &Person, size: f32) -> AnyElement {
-        // The avatars sit on the call area's black (`root_rTsZa_`).
-        self.call_avatar_kind(user, person, size, RingKind::Outgoing, "--black")
-    }
-
-    /// `backdrop`: the colour behind the avatar, which the hole around a mute or deafen badge shows.
-    pub(super) fn call_avatar_kind(
+    /// `CallAvatar` (module 85448), with `live` (the moving avatar) drawn in place of the still one when given.
+    fn call_avatar(
         &self,
         user: &User,
         person: &Person,
         size: f32,
-        kind: RingKind,
-        backdrop: &'static str,
+        live: Option<AnyElement>,
     ) -> AnyElement {
-        self.call_avatar_picture(&avatar_source(user).0, person, size, kind, backdrop, 0.)
+        // The avatars sit on the call area's black (`root_rTsZa_`).
+        let picture = self.images.get(&avatar_source(user).0).cloned();
+        self.call_avatar_face(
+            picture,
+            live,
+            person,
+            size,
+            RingKind::Outgoing,
+            "--black",
+            0.,
+        )
     }
 
     /// `CallAvatar` with the picture stored under `picture` (a user's avatar or a group's icon). The ring's pulse
-    /// counts from `ring_since` on the motion clock.
+    /// counts from `ring_since` on the motion clock; `backdrop` is the colour behind the avatar, which the hole around a
+    /// mute or deafen badge shows.
     pub(super) fn call_avatar_picture(
         &self,
         picture: &str,
@@ -795,6 +808,20 @@ impl Root {
         ring_since: f64,
     ) -> AnyElement {
         let picture = self.images.get(picture).cloned();
+        self.call_avatar_face(picture, None, person, size, kind, backdrop, ring_since)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_avatar_face(
+        &self,
+        picture: Option<std::sync::Arc<gpui::Image>>,
+        live: Option<AnyElement>,
+        person: &Person,
+        size: f32,
+        kind: RingKind,
+        backdrop: &'static str,
+        ring_since: f64,
+    ) -> AnyElement {
         let ringing = person.ringing;
         // `.voiceAvatar.ringingOutgoing {opacity: .3}`.
         let face = div()
@@ -805,7 +832,14 @@ impl Root {
             .when(ringing && kind == RingKind::Outgoing, |this| {
                 this.opacity(0.3)
             })
-            .children(picture.map(|picture| img(picture).size(px(size)).rounded_full()));
+            .children(live.or_else(|| {
+                picture.map(|picture| {
+                    img(picture)
+                        .size(px(size))
+                        .rounded_full()
+                        .into_any_element()
+                })
+            }));
         // `getAvatarSizeInfo`: SIZE_80 {status 16, offset 4}, SIZE_40 {status 12, offset 0}.
         let (status, offset) = super::voice_marks::call_status_size(size);
         let mark = person.marks.call_avatar();
