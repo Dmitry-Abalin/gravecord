@@ -325,13 +325,19 @@ mod native {
             match result.recv_timeout(ACTIVATION_WAIT + Duration::from_secs(3)) {
                 Ok(Ok(())) => Ok(running),
                 // The system's answer, such as access denied for a process it will not let be captured.
-                Ok(Err(error)) => Err(Error::unavailable(format!(
-                    "Process loopback refused: {} ({:#010x})",
-                    error.message(),
-                    error.code().0
-                ))),
+                Ok(Err(error)) => {
+                    let message = error.message();
+                    Err(Error::unavailable(if message.contains("0x") {
+                        format!("Process loopback refused: {message}")
+                    } else {
+                        format!(
+                            "Process loopback refused: {message} ({:#010x})",
+                            error.code().0
+                        )
+                    }))
+                }
                 Err(_) => Err(Error::unavailable(
-                    "System audio capture did not answer in time; Windows build 20348 or newer is required",
+                    "System audio capture did not answer in time",
                 )),
             }
         }
@@ -532,7 +538,12 @@ mod native {
 
     /// Prefixes an error with the step that returned it, keeping its code.
     fn at(step: &'static str) -> impl FnOnce(windows::core::Error) -> windows::core::Error {
-        move |error| windows::core::Error::new(error.code(), format!("{step}: {}", error.message()))
+        move |error| refusal(error.code(), format!("{step}: {}", error.message()))
+    }
+
+    /// An error whose text ends with its code, since the system's text is localized and empty for some codes.
+    fn refusal(code: HRESULT, text: impl std::fmt::Display) -> windows::core::Error {
+        windows::core::Error::new(code, format!("{text} ({:#010x})", code.0))
     }
 
     /// How long the asynchronous activation may take before it counts as refused.
@@ -548,6 +559,8 @@ mod native {
         activation: Activation,
         format: Format,
         frames: u32,
+        /// The refusals before this opening, `; `-separated; empty when the first one ran.
+        refused: String,
     }
 
     /// Tries `activations` in order, each with every format on its own fresh activation, and a second round after
@@ -569,7 +582,7 @@ mod native {
             'activations: for &activation in activations {
                 for format in FORMATS {
                     if stop.load(Ordering::Acquire) {
-                        return Err(windows::core::Error::new(E_ABORT, "stopped"));
+                        return Err(refusal(E_ABORT, "stopped"));
                     }
                     let client = match activate(activation) {
                         Ok(client) => client,
@@ -585,6 +598,7 @@ mod native {
                                 activation,
                                 format,
                                 frames,
+                                refused: distinct(&refusals),
                             });
                         }
                         Err(error) => refusals.push(error),
@@ -596,14 +610,19 @@ mod native {
             }
         }
         let code = refusals.first().map_or(E_FAIL, windows::core::Error::code);
+        Err(windows::core::Error::new(code, distinct(&refusals)))
+    }
+
+    /// Each distinct refusal's text, in order, `; `-separated.
+    fn distinct(refusals: &[windows::core::Error]) -> String {
         let mut seen: Vec<String> = Vec::new();
-        for refusal in &refusals {
+        for refusal in refusals {
             let message = refusal.message();
             if !seen.contains(&message) {
                 seen.push(message);
             }
         }
-        Err(windows::core::Error::new(code, seen.join("; ")))
+        seen.join("; ")
     }
 
     fn activate(
@@ -614,7 +633,7 @@ mod native {
         match (activation, mode) {
             (Activation::Virtual, _) => activate_virtual(stop, mode),
             (Activation::Audioses, Mode::OnlyProcessTree(pid)) => activate_audioses(pid),
-            (Activation::Audioses, Mode::ExcludeOwnTree) => Err(windows::core::Error::new(
+            (Activation::Audioses, Mode::ExcludeOwnTree) => Err(refusal(
                 E_INVALIDARG,
                 "ActivateApplicationLoopbackFromPid: only a process tree can be included",
             )),
@@ -658,10 +677,10 @@ mod native {
         let deadline = Instant::now() + ACTIVATION_WAIT;
         loop {
             if stop.load(Ordering::Acquire) {
-                return Err(windows::core::Error::new(E_ABORT, "stopped"));
+                return Err(refusal(E_ABORT, "stopped"));
             }
             if Instant::now() >= deadline {
-                return Err(windows::core::Error::new(
+                return Err(refusal(
                     HRESULT::from_win32(ERROR_TIMEOUT.0),
                     "ActivateAudioInterfaceAsync: no completion within 3 s",
                 ));
@@ -677,12 +696,7 @@ mod native {
             .map_err(at("GetActivateResult"))?;
         status.ok().map_err(at("process loopback activation"))?;
         activated
-            .ok_or_else(|| {
-                windows::core::Error::new(
-                    E_NOINTERFACE,
-                    "process loopback activation: no interface",
-                )
-            })?
+            .ok_or_else(|| refusal(E_NOINTERFACE, "process loopback activation: no interface"))?
             .cast()
             .map_err(at("IAudioClient query"))
     }
@@ -692,7 +706,7 @@ mod native {
     fn activate_audioses(pid: u32) -> windows::core::Result<IAudioClient> {
         type FromPid = unsafe extern "system" fn(u32, *mut *mut std::ffi::c_void) -> HRESULT;
         let missing = |what: &str| {
-            windows::core::Error::new(
+            refusal(
                 E_NOTIMPL,
                 format!("ActivateApplicationLoopbackFromPid: {what}"),
             )
@@ -750,13 +764,14 @@ mod native {
         broken: &AtomicU32,
     ) -> windows::core::Result<()> {
         if stop.load(Ordering::Acquire) {
-            return Err(windows::core::Error::new(E_ABORT, "stopped"));
+            return Err(refusal(E_ABORT, "stopped"));
         }
         let Opened {
             client,
             activation,
             format,
             frames,
+            refused,
         } = first_opening(
             stop,
             activations,
@@ -781,13 +796,24 @@ mod native {
         };
         // SAFETY: Start/Stop bracket the packet loop on this thread.
         unsafe { client.Start() }.map_err(at("IAudioClient::Start"))?;
-        tracing::info!(
-            ?activation,
-            ?format,
-            frames,
-            ?mode,
-            "system audio capture opened"
-        );
+        if refused.is_empty() {
+            tracing::info!(
+                ?activation,
+                ?format,
+                frames,
+                ?mode,
+                "system audio capture opened"
+            );
+        } else {
+            tracing::warn!(
+                ?activation,
+                ?format,
+                frames,
+                ?mode,
+                %refused,
+                "system audio capture opened after refusals"
+            );
+        }
         if let Some(started) = started.take() {
             let _ = started.try_send(Ok(()));
         }
@@ -850,10 +876,7 @@ mod native {
                 WAIT_TIMEOUT => continue,
                 WAIT_OBJECT_0 => {}
                 _ => {
-                    return Err(windows::core::Error::new(
-                        E_FAIL,
-                        "capture event wait failed",
-                    ));
+                    return Err(refusal(E_FAIL, "capture event wait failed"));
                 }
             }
             // Bound work per wakeup as well as the bytes in each packet.
@@ -882,7 +905,7 @@ mod native {
                     };
                     capture.ReleaseBuffer(frames)?;
                     if !valid {
-                        return Err(windows::core::Error::new(
+                        return Err(refusal(
                             E_FAIL,
                             format!("capture packet out of bounds ({frames} frames)"),
                         ));
@@ -1005,6 +1028,7 @@ mod native {
                 (opened.activation, opened.format, opened.frames),
                 (Activation::Virtual, Format::Float, 480)
             );
+            assert_eq!(opened.refused, "initialize pcm");
 
             let mut initialized = Vec::new();
             let opened = first_opening(
@@ -1055,6 +1079,25 @@ mod native {
                 message,
                 "IAudioClient::Initialize (16-bit PCM, 10 ms); IAudioClient::Initialize (32-bit float); \
                  audioses export"
+            );
+        }
+
+        /// A capture that is refused answers its starter with each refused step and its code, across the capture
+        /// thread.
+        #[test]
+        fn a_refused_start_names_the_step_and_its_code() {
+            let error = Running::start(
+                Box::new(|_| {}),
+                Mode::ExcludeOwnTree,
+                &[Activation::Audioses],
+            )
+            .err()
+            .expect("the audioses export never takes the whole machine")
+            .to_string();
+            assert!(
+                error.contains("ActivateApplicationLoopbackFromPid: only a process tree")
+                    && error.contains("(0x80070057)"),
+                "{error}"
             );
         }
 
