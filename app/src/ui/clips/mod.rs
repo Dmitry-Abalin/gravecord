@@ -12,6 +12,7 @@ mod player;
 mod reminder;
 mod strip;
 mod strip_cache;
+mod system_shell;
 mod waveform;
 mod widgets;
 
@@ -45,6 +46,8 @@ pub(in crate::ui) struct State {
     pub last_write: String,
     /// What the last export or Show in Folder did, for the harness.
     pub last_export: String,
+    /// Who opens the save dialog and Explorer for Export and Show in Folder (a recorder in tests and capture runs).
+    pub shell: system_shell::SystemShell,
     /// The clip a Delete dialog asks about.
     pub confirm_delete: Option<String>,
     /// The editor's More menu.
@@ -321,6 +324,51 @@ impl Root {
                 self.clips.engine.ui.last_write,
                 self.clips.engine.ui.last_export
             )),
+            // The save dialog and Explorer calls the menus made (`clips calls`), and what the next save dialog
+            // answers: `clips answer cancel`, `clips answer path <file>`, `clips answer fail <text>`.
+            ["calls"] => Some(match self.clips.engine.ui.shell.recorder() {
+                Some(recorder) => format!(
+                    "{} | last export: {}",
+                    recorder.borrow().report(),
+                    self.clips.engine.ui.last_export
+                ),
+                None => "calls: not recorded".to_owned(),
+            }),
+            // Where the editor's More button was drawn, for a script to click it and the menu under it.
+            ["more-at"] => Some(match self.tip_anchors.borrow().get("clips-more") {
+                Some(bounds) => format!(
+                    "more at {} {} {}x{} menu {}",
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                    if self.clips.engine.ui.menu.open {
+                        "open"
+                    } else {
+                        "closed"
+                    }
+                ),
+                None => "more: not drawn".to_owned(),
+            }),
+            ["answer", rest @ ..] => {
+                let answer = match rest {
+                    ["cancel"] => Some(system_shell::Answer::Cancel),
+                    ["path", path @ ..] if !path.is_empty() => {
+                        Some(system_shell::Answer::Path(path.join(" ").into()))
+                    }
+                    ["fail", text @ ..] => Some(system_shell::Answer::Fail(text.join(" "))),
+                    _ => None,
+                };
+                Some(match (answer, self.clips.engine.ui.shell.recorder()) {
+                    (Some(answer), Some(recorder)) => {
+                        let line = format!("answer {answer:?}");
+                        recorder.borrow_mut().answer = answer;
+                        line
+                    }
+                    (None, _) => "usage: clips answer cancel|path <file>|fail <text>".to_owned(),
+                    (_, None) => "calls: not recorded".to_owned(),
+                })
+            }
             ["gallery", rest @ ..] => {
                 let facet = match rest.first() {
                     None | Some(&"all") => Facet::All,

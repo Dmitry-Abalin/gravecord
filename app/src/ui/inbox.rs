@@ -201,8 +201,9 @@ fn opening_tab(account: Option<u64>, chosen: Option<InboxTab>, keywords_on: bool
 
 /// One saved message from the saved-messages answer: the message and its reminder time, if any.
 pub(super) fn saved_entries(body: &Value) -> Vec<(Message, Option<String>)> {
-    body["results"]
+    body["reminders"]
         .as_array()
+        .or_else(|| body["results"].as_array())
         .into_iter()
         .flatten()
         .filter_map(|entry| {
@@ -399,7 +400,13 @@ impl Root {
             InboxTab::Mentions => self.fetch_mentions(None),
             // The Scheduled list is read when its tab opens (`sy` in module 713024).
             InboxTab::Scheduled => self.fetch_scheduled_messages(),
-            InboxTab::Bookmarks | InboxTab::Reminders | InboxTab::Keywords => {}
+            InboxTab::Bookmarks => {
+                let _ = self.requests.send(crate::net::Request::Fetch {
+                    key: "inbox-bookmarks".to_owned(),
+                    route: crate::net::BOOKMARKS_ROUTE.to_owned(),
+                });
+            }
+            InboxTab::Reminders | InboxTab::Keywords => {}
         }
     }
 
@@ -749,14 +756,16 @@ impl Root {
     /// Saved messages still listed by the store (a removed one disappears at once), reminders or bookmarks.
     fn inbox_saved(&self, reminders: bool) -> Vec<(Message, Option<String>)> {
         self.fetched
-            .get(super::saved::SAVED_KEY)
+            .get(if reminders {
+                super::saved::SAVED_KEY
+            } else {
+                "inbox-bookmarks"
+            })
             .map(saved_entries)
             .unwrap_or_default()
             .into_iter()
             .filter(|(message, _)| {
-                self.stores
-                    .saved
-                    .get(&(message.channel_id, message.id))
+                self.saved_state(message.channel_id, message.id)
                     .is_some_and(|due| due.is_some() == reminders)
             })
             .collect()
@@ -920,7 +929,32 @@ impl Root {
 
     /// `singleMessage_0JZW4Z`: the message as the list draws a group's first line, 72px in, 12px above and below.
     fn inbox_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
-        let content = self.content(message);
+        // Inbox cards can belong to another server. Use the card's channel while resolving roles.
+        let channel = self.inbox_message_channel.replace(Some(message.channel_id));
+        let width = self.media_width_override.replace(Some(308.));
+        let offset = self.block_offset_override.replace(crate::inline::PINNED_BLOCK_OFFSET);
+        let preview = match self.reply_reference(message) {
+            Some(super::Reference::Loaded(target)) if self.client_side_block_reply_display(
+                target.author.id, self.mention_guild().map(|guild| guild.id),
+            ).is_some() => None,
+            Some(super::Reference::Loaded(target)) => {
+                let mention = message.mention_user_ids.contains(&target.author.id);
+                Some(self.reply_preview(message.id, &target, mention, false, None).into_any_element())
+            }
+            Some(super::Reference::Deleted) => Some(self.reply_missing(message.id, true, false)),
+            Some(super::Reference::NotLoaded { .. }) => Some(self.reply_missing(message.id, false, false)),
+            None => None,
+        };
+        let body = (!message.content.is_empty() && !self.hides_inline_media_content(message))
+            .then(|| self.content_in(message, cx));
+        let content = div()
+            .children(preview)
+            .children(body)
+            .children(self.forwarded_block(message, cx))
+            .children(self.accessories(message, cx));
+        self.block_offset_override.set(offset);
+        self.media_width_override.set(width);
+        self.inbox_message_channel.set(channel);
         self.inbox_message_with(message, content, cx)
     }
 
@@ -932,6 +966,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let jump = message.clone();
+        let guild = self.stores.guild_of_channel(message.channel_id).map(|g| g.id);
         let avatar = self.images.get(&avatar_source(&message.author).0).cloned();
         let time = super::settings::prefs::clock(&message.local_time());
         div()
@@ -964,8 +999,8 @@ impl Root {
                     .child(
                         div()
                             .font_weight(FontWeight(500.))
-                            .text_color(color("--text-strong"))
-                            .child(message.author.display_name().to_owned()),
+                            .text_color(self.guild_author_color_for(guild, message.author.id, "--text-strong"))
+                            .child(self.guild_display_name_in(guild, &message.author)),
                     )
                     .child(
                         div()
@@ -2813,8 +2848,27 @@ mod tests {
                 "author": {"id": "3", "username": "a"}}
         }]});
         let entries = saved_entries(&body);
+        assert_eq!(
+            saved_entries(&json!({"reminders": body["results"]}))[0]
+                .0
+                .id,
+            2
+        );
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.as_deref(), Some("2026-11-08T03:00:00+00:00"));
+    }
+
+    #[test]
+    fn inbox_saves_keep_stickers_and_reply_targets_without_message_text() {
+        let entries = saved_entries(&json!({"results": [{"message": {
+            "id":"3", "channel_id":"1", "type":19, "content":"",
+            "timestamp":"2026-11-08T01:00:00+00:00", "author":{"id":"4","username":"a"},
+            "sticker_items":[{"id":"5","name":"wave","format_type":1}],
+            "referenced_message":{"id":"2","channel_id":"1","content":"hello",
+                "timestamp":"2026-11-08T00:00:00+00:00","author":{"id":"6","username":"b"}}
+        }}]}));
+        assert_eq!(entries[0].0.sticker_items.len(), 1);
+        assert_eq!(entries[0].0.referenced.as_ref().unwrap().id, 2);
     }
 
     #[test]

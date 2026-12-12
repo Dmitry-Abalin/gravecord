@@ -232,6 +232,14 @@ impl Runtime {
             call_buttons,
         }
     }
+    pub fn foreground(&self, fallback: bool) -> bool {
+        #[cfg(windows)]
+        if let Some(binding) = &self.binding {
+            return binding.foreground();
+        }
+        fallback
+    }
+
     pub fn attach(&mut self, window: &gpui::Window) {
         if self.capture {
             return;

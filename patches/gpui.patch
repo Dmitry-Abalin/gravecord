@@ -9378,10 +9378,18 @@ index 622c1cb..5e58981 100644
 +    }
  }
 diff --git a/crates/gpui_windows/src/directx_devices.rs b/crates/gpui_windows/src/directx_devices.rs
-index 8e65e6e..aa6c6ae 100644
+index 8e65e6e..c087949 100644
 --- a/crates/gpui_windows/src/directx_devices.rs
 +++ b/crates/gpui_windows/src/directx_devices.rs
-@@ -35,6 +35,12 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
+@@ -10,6 +10,7 @@ use windows::Win32::{
+         },
+         Direct3D11::{
+             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
++            D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+             D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
+             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+         },
+@@ -35,6 +36,12 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
          .context("DirectXRenderer failed to recover from lost device after multiple attempts")
  }
  
@@ -9394,6 +9402,24 @@ index 8e65e6e..aa6c6ae 100644
  #[derive(Clone)]
  pub(crate) struct DirectXDevices {
      pub(crate) adapter: IDXGIAdapter1,
+@@ -147,11 +154,16 @@ fn get_device(
+     debug_layer_available: bool,
+ ) -> Result<ID3D11Device> {
+     let mut device: Option<ID3D11Device> = None;
+-    let device_flags = if debug_layer_available {
++    let mut device_flags = if debug_layer_available {
+         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
+     } else {
+         D3D11_CREATE_DEVICE_BGRA_SUPPORT
+     };
++    // The driver starts no worker threads of its own for this device: the window is drawn from one thread, and
++    // some drivers start more than a dozen. `GRAVECORD_D3D_DRIVER_THREADS` leaves the driver its own choice.
++    if std::env::var_os("GRAVECORD_D3D_DRIVER_THREADS").is_none() {
++        device_flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
++    }
+     unsafe {
+         D3D11CreateDevice(
+             adapter,
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
 index 4cce3e0..b8b90cd 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs

@@ -117,7 +117,7 @@ pub enum Update {
     /// An event of the voice connection with this number (`Request::VoiceConnect`): a connection that was replaced
     /// still reports its end, and that must not reach the call that replaced it.
     Voice(u64, dc_voice::Event),
-    /// The system-wide push to talk keybind went down or up.
+    /// The system-wide push to talk keybind went down or up (the held state is already set).
     PushToTalk(bool),
     /// A global raw mouse button transition observed for active keybind recording.
     RawMouseButton {
@@ -2719,6 +2719,16 @@ pub(crate) fn reaction_request(
     }
 }
 
+pub(crate) const BOOKMARKS_ROUTE: &str = "/users/@me/saved-messages/bookmarks?limit=25";
+
+fn bookmark_cursor(page: &Value) -> Option<String> {
+    if page["has_more"] != true {
+        return None;
+    }
+    let last = page["results"].as_array()?.last()?;
+    Some(percent_encode(last["save_data"]["saved_at"].as_str()?))
+}
+
 fn percent_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -2844,6 +2854,42 @@ async fn schedule_message(
 }
 
 /// The name a voice message's file goes by. The desktop client's native recorder names its file; the name is not in
+/// The type of a voice message's file: the desktop recorder's `.ogg` file is made a `File` of `audio/ogg`
+/// (module 198620).
+pub(crate) const VOICE_CONTENT_TYPE: &str = "audio/ogg";
+
+/// `POST /channels/{id}/attachments` of a voice message: `getUploadPayload` (module 122924) for the recording, a
+/// `File` named [`VOICE_FILENAME`] of type [`VOICE_CONTENT_TYPE`], no clip.
+pub(crate) fn voice_upload_request(file_size: usize) -> Value {
+    json!({"files": [{
+        "filename": VOICE_FILENAME,
+        "file_size": file_size,
+        "id": "1",
+        "is_clip": false,
+        "original_content_type": VOICE_CONTENT_TYPE,
+    }]})
+}
+
+/// The message of a voice message once its file is uploaded: `em` in module 841817 (`content: ""`,
+/// `flags: IS_VOICE_MESSAGE`) with the attachment entry of `OW` in module 292348, `duration_secs` and `waveform`
+/// included.
+pub(crate) fn voice_message_body(
+    channel: u64,
+    uploaded: &str,
+    duration_secs: f64,
+    waveform: &str,
+    reply: Option<(Option<u64>, u64, bool)>,
+    extra_flags: u64,
+) -> Value {
+    let mut entry = attachment_entry(0, VOICE_FILENAME, uploaded, None);
+    entry["duration_secs"] = json!(duration_secs);
+    entry["waveform"] = json!(waveform);
+    let mut body = send_body(channel, "", reply);
+    body["flags"] = json!(dc_state::VOICE_MESSAGE_FLAG | extra_flags);
+    body["attachments"] = json!([entry]);
+    body
+}
+
 /// the snapshot, this is the name the message list shows for the file.
 pub(crate) const VOICE_FILENAME: &str = "voice-message.ogg";
 
@@ -2859,12 +2905,7 @@ async fn send_voice(
     reply: Option<(Option<u64>, u64, bool)>,
     extra_flags: u64,
 ) -> Value {
-    let request = json!({"files": [{
-        "filename": VOICE_FILENAME,
-        "file_size": file.len(),
-        "id": "1",
-        "is_clip": false,
-    }]});
+    let request = voice_upload_request(file.len());
     let granted = match client
         .post(&format!("/channels/{channel}/attachments"), &request)
         .await
@@ -2886,12 +2927,14 @@ async fn send_voice(
         warn!("voice upload failed: {error}");
         return json!({"ok": false, "status": 0, "body": {"message": error.to_string()}});
     }
-    let mut entry = attachment_entry(0, VOICE_FILENAME, uploaded, None);
-    entry["duration_secs"] = json!(duration_secs);
-    entry["waveform"] = json!(waveform);
-    let mut body = send_body(channel, "", reply);
-    body["flags"] = json!(dc_state::VOICE_MESSAGE_FLAG | extra_flags);
-    body["attachments"] = json!([entry]);
+    let body = voice_message_body(
+        channel,
+        uploaded,
+        duration_secs,
+        waveform,
+        reply,
+        extra_flags,
+    );
     match client
         .post(&format!("/channels/{channel}/messages"), &body)
         .await
@@ -4601,7 +4644,28 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                 tokio::spawn(async move {
                     let _flight = flight;
                     match client.get(&route).await {
-                        Ok(body) => {
+                        Ok(mut body) => {
+                            if route == BOOKMARKS_ROUTE {
+                                let mut seen = std::collections::HashSet::new();
+                                let mut next = bookmark_cursor(&body);
+                                while let Some(before) = next {
+                                    if !seen.insert(before.clone()) {
+                                        break;
+                                    }
+                                    let Ok(page) = client
+                                        .get(&format!("{BOOKMARKS_ROUTE}&before={before}"))
+                                        .await
+                                    else {
+                                        break;
+                                    };
+                                    next = bookmark_cursor(&page);
+                                    if let (Some(rows), Some(more)) =
+                                        (body["results"].as_array_mut(), page["results"].as_array())
+                                    {
+                                        rows.extend_from_slice(more);
+                                    }
+                                }
+                            }
                             let mut keys = fetch_guard.finish();
                             let last = keys.pop();
                             for waiter_key in keys {
@@ -7432,6 +7496,41 @@ mod reaction_request_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A voice message goes out in the official shape: the upload request of `getUploadPayload` (module 122924) and
+    /// the message of `em` (module 841817) with the attachment entry of `OW` (module 292348).
+    #[test]
+    fn a_voice_message_is_uploaded_and_sent_in_the_official_shape() {
+        let request = super::voice_upload_request(12_345);
+        assert_eq!(
+            request,
+            serde_json::json!({"files": [{
+                "filename": "voice-message.ogg",
+                "file_size": 12_345,
+                "id": "1",
+                "is_clip": false,
+                "original_content_type": "audio/ogg",
+            }]})
+        );
+        let body = super::voice_message_body(7, "abc/voice-message.ogg", 27.5, "AAEC", None, 0);
+        assert_eq!(body["content"], "");
+        assert_eq!(body["flags"], 8192);
+        assert_eq!(
+            body["attachments"],
+            serde_json::json!([{
+                "id": "0",
+                "filename": "voice-message.ogg",
+                "uploaded_filename": "abc/voice-message.ogg",
+                "duration_secs": 27.5,
+                "waveform": "AAEC",
+            }])
+        );
+        assert!(body.get("message_reference").is_none());
+        // SilentMessageToggle's flag is added to the voice flag; a reply names its message.
+        let body = super::voice_message_body(7, "u", 1., "", Some((Some(3), 9, false)), 4096);
+        assert_eq!(body["flags"], 8192 | 4096);
+        assert_eq!(body["message_reference"]["message_id"], "9");
+    }
+
     /// A picture host that misbehaves the way a very bad connection does, then recovers: by `phase`, it announces the
     /// whole picture and drops the connection half-way, twice sends part of it as a body that ends with the connection
     /// (no length announced, so only the picture's own segments tell), drops the connection before answering, answers
@@ -9097,7 +9196,7 @@ mod sheet_tests {
 
 #[cfg(test)]
 pub(crate) mod warm_page_replay_tests {
-    use super::{SharedWarm, Update, claim_ahead, warm_ahead, warm_pages};
+    use super::{SharedWarm, Update, claim_ahead, newest_page, warm_ahead, warm_pages};
     use dc_http::Client;
     use dc_proto::identity::Identity;
     use dc_proto::secrets::Token;
@@ -9224,7 +9323,7 @@ pub(crate) mod warm_page_replay_tests {
     }
 
     #[tokio::test]
-    async fn an_edit_while_held_draws_the_page_and_asks_again() {
+    async fn a_page_held_through_an_edit_is_not_drawn_and_the_open_asks_the_server() {
         let page = json!([{"id": "7", "channel_id": "30"}]);
         let (origin, count, _) = serve_page(page, Duration::from_millis(10)).await;
         let client = client(&origin);
@@ -9233,14 +9332,12 @@ pub(crate) mod warm_page_replay_tests {
         warm_ahead(&warm, client.clone(), 30, updates.clone());
         tokio::time::sleep(Duration::from_millis(300)).await;
         warm.lock().unwrap().stale(30);
-        assert!(claim_ahead(&warm, &client, 30, &updates));
-        for _ in 0..2 {
-            let update = tokio::time::timeout(Duration::from_secs(5), received.recv())
-                .await
-                .expect("two pages land")
-                .unwrap();
-            assert!(matches!(update, Update::Messages { channel: 30, .. }));
-        }
+        // The open's own request goes out (`LoadMessages`), and the held page is never delivered.
+        assert!(!claim_ahead(&warm, &client, 30, &updates));
+        assert!(received.try_recv().is_err());
+        let (page, _) = newest_page(&client, 30).await.expect("the open's page");
+        assert_eq!(page, json!([{"id": "7", "channel_id": "30"}]));
+        assert!(received.try_recv().is_err());
         assert_eq!(count.load(Ordering::SeqCst), 2);
         assert!(warm_pages::makes_page_stale("MESSAGE_UPDATE"));
     }

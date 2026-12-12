@@ -304,7 +304,7 @@ impl Root {
         SendContext {
             signed_in: self.stores.me().is_some(),
             everywhere: self
-                .premium()
+                .account_premium()
                 .has(dc_state::premium::Feature::StickersEverywhere),
             channel_guild: self.guild,
             external,
@@ -317,14 +317,11 @@ impl Root {
     }
 
     fn sticker_sendability(&self, sticker: &Sticker) -> Sendability {
-        // FakeNitro's sticker bypass: the picker stops locking stickers, and `preSend` fakes the ones the account may
-        // not really send (`plugin_hooks/fake_nitro.rs`).
-        if let Some(sendable) =
-            super::plugin_hooks::fake_nitro::unlocked_sendability(self.stores.me().is_some())
-        {
-            return sendable;
-        }
-        self.sticker_context().sendability(
+        // FakeNitro's sticker bypass: the picker stops locking other servers' stickers, and `preSend` fakes the ones
+        // the account may not really send (`plugin_hooks/fake_nitro.rs`).
+        super::plugin_hooks::fake_nitro::sticker_sendability(
+            super::plugin_hooks::fake_nitro::sticker_bypass(),
+            self.sticker_context(),
             sticker,
             |guild| {
                 self.stores
@@ -784,6 +781,15 @@ impl Root {
             // FakeNitro's `preSend`: a sticker the account may not send goes out as its CDN link
             // (`plugin_hooks/fake_nitro.rs`), which this click would otherwise skip.
             match self.fake_nitro_sticker_link(id) {
+                // An animated (APNG) sticker goes out as a GIF upload, which needs `ATTACH_FILES`.
+                Some(_) if self.fake_nitro_apng(id) => {
+                    if self.fake_nitro_can_attach() {
+                        self.fake_nitro_send_apng(channel, id, String::new(), Vec::new(), reply);
+                    } else {
+                        self.destructive =
+                            Some(super::destructive::Pending::fake_nitro_no_attach());
+                    }
+                }
                 Some(link) if self.fake_nitro_embed_blocked() => {
                     self.destructive = Some(super::destructive::Pending::fake_nitro_sticker(
                         channel, link, reply,

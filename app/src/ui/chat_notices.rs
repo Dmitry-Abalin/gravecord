@@ -155,6 +155,8 @@ pub(super) enum Then {
     AcceptInvite {
         code: String,
         guild: Id,
+        /// The card's accept context (`guild_join.rs`).
+        context: Value,
     },
 }
 
@@ -579,6 +581,11 @@ pub(super) struct State {
     pub back_to_login: bool,
     /// Friend requests and accepts sent whose answer has not come yet, by request key (`relationship_write.rs`).
     pub relationship_writes: HashMap<String, super::relationship_write::PendingWrite>,
+    /// Invite accepts and server joins sent whose answer has not come yet, by request key (`guild_join.rs`).
+    pub guild_joins: HashMap<String, super::guild_join::PendingJoin>,
+    /// `getInviteError` of `InviteStore` (module 299091): why the last accept of an invite failed, by invite key. Its
+    /// cards show it (`dg` of module 679636).
+    pub invite_accept_errors: HashMap<String, super::invite_embed::InviteAcceptError>,
 }
 
 /// A thread action of the context menu.
@@ -1058,11 +1065,15 @@ impl Root {
             Then::DeauthorizeApp { application, token } => {
                 self.deauthorize_app(&application, &token, cx);
             }
-            Then::AcceptInvite { code, guild } => {
+            Then::AcceptInvite {
+                code,
+                guild,
+                context,
+            } => {
                 if self.at_guild_cap() {
                     self.open_guild_cap_upsell(cx);
                 } else {
-                    self.accept_invite_code(&code, guild);
+                    self.accept_invite_code(&code, guild, context);
                 }
             }
         }

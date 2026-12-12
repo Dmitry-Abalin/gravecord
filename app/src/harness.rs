@@ -628,6 +628,30 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_friend_add(user, &text, cx));
                 let _ = writeln!(output, "friend-add: {line}");
             }
+            // Capture only: `group-dm-picker <ids,>` opens New Message with those people picked.
+            ["group-dm-picker", picked] => {
+                let result = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        root.update(cx, |root, cx| {
+                            root.script_group_dm_picker(picked, window, cx)
+                        })
+                    })
+                });
+                let _ = writeln!(output, "group-dm-picker: {result:?}");
+            }
+            // Capture only: `group-dm-create <picked ids,> <channel id|-> <answer json>...` runs the group DM picker's
+            // Create with those people and answers each request it makes with the next answer. Nothing is sent.
+            ["group-dm-create", picked, channel, json @ ..] => {
+                let text = json.join(" ");
+                let answers: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&text)
+                    .into_iter::<serde_json::Value>()
+                    .filter_map(Result::ok)
+                    .collect();
+                let line = root.update(cx, |root, cx| {
+                    root.script_group_dm_create(picked, channel, &answers, cx)
+                });
+                let _ = writeln!(output, "group-dm-create: {line}");
+            }
             // `limited-access`: a request refused for limited access, as `net` reports it (module 218642).
             ["limited-access"] => {
                 cx.update(|cx| {
@@ -716,6 +740,12 @@ pub async fn run(
             ["frames-announcement"] => {
                 root.update(cx, |root, cx| root.script_frames_announcement(cx));
                 let _ = writeln!(output, "frames-announcement: shown");
+            }
+            // Capture only: `invite-join <card|dialog|join-guild|lurker|lurk> <code|guild id> <answer json>`: that place's
+            // join answered locally with the answer (a captcha opens the captcha modal). The join is never sent.
+            ["invite-join", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_invite_join(rest, cx));
+                let _ = writeln!(output, "invite-join: {line}");
             }
             ["invite-error", code] => {
                 let line = root.update(cx, |root, cx| root.script_invite_error(code, cx));
@@ -1293,6 +1323,11 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_overlay(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // The Voice & Video camera preview: `camera-test synthetic|stop|state`.
+            ["camera-test", arg] => {
+                let line = root.update(cx, |root, cx| root.script_camera_test(arg, cx));
+                let _ = writeln!(output, "camera-test: {line}");
+            }
             // Opens a settings page by its label in lower case with dashes, as the captures are named.
             ["settings", page] => {
                 let page = (*page).to_owned();
@@ -1401,6 +1436,14 @@ pub async fn run(
                     line
                 });
                 let _ = writeln!(output, "ch: {line}");
+            }
+            // Capture only: `fakenitro probe` logs what FakeNitro would send for another server's emoji and sticker in
+            // the open channel, and `fakenitro composer` what the composer's text would go out as; nothing is sent
+            // (`ui/plugin_hooks/fake_nitro.rs`).
+            #[cfg(feature = "capture")]
+            ["fakenitro", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_fake_nitro(rest, cx));
+                let _ = writeln!(output, "{line}");
             }
             // Capture only: the call, stream and report surveys (`ui::feedback`).
             #[cfg(feature = "capture")]
@@ -2759,6 +2802,15 @@ pub async fn run(
             }
             ["content", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_content(rest, cx));
+                let _ = writeln!(output, "{line}");
+            }
+            // Capture only: `members sim <guild id> <member count>` (see `ui/member_subscriptions.rs`).
+            ["members", rest @ ..] => {
+                let line = root.update(cx, |root, cx| {
+                    let line = root.script_members(rest);
+                    cx.notify();
+                    line
+                });
                 let _ = writeln!(output, "{line}");
             }
             // Capture only: `jump <message id>`, `jump reply` (the first reply whose original is not loaded),

@@ -57,6 +57,9 @@ pub struct ResolvedInvite {
     pub(super) roles: Vec<super::invite_embed::InviteRole>,
     /// Module 999527 (`InviteExpiringSoon`): ISO-8601 `expires_at` from `GET /invites/{code}?with_expiration=true`.
     pub expires_at: Option<String>,
+    /// What module 972387 accepts the invite with: `getInviteContext("Desktop Invite Modal", invite)` and the
+    /// invite's event (`guild_join.rs`).
+    pub accept_context: Value,
 }
 
 /// Student Hubs guild ID excluded by module 999527 (`330936.TA`).
@@ -119,12 +122,9 @@ pub(super) struct AcceptInviteModal {
 }
 
 /// Maps Discord invite accept error codes (`4274.s`) to localized copy.
-pub fn accept_error_message(code: Option<u64>, max_guilds: u64) -> String {
+pub fn accept_error_message(code: Option<u64>) -> String {
     match code {
-        Some(30001) => {
-            let limit = dc_intl::format("ttJ/hj", &[("quantity", Arg::Num(max_guilds as f64))]);
-            format!("{} {}", dc_intl::t("iLyuDO"), limit)
-        }
+        Some(30001) => dc_intl::t("iLyuDO").to_owned(),
         Some(30019) => dc_intl::t("M6unNJ").to_owned(),
         Some(50095) => dc_intl::t("sRJGR1").to_owned(),
         Some(50096) => dc_intl::t("mY2R+F").to_owned(),
@@ -137,8 +137,6 @@ pub fn accept_error_message(code: Option<u64>, max_guilds: u64) -> String {
         ),
         Some(20024) => dc_intl::t("vRw5lm").to_owned(),
         Some(20086) => dc_intl::t("8Ow7Xi").to_owned(),
-        Some(400002) => format!("{} {}", dc_intl::t("kJwpBW"), dc_intl::t("ZUEGFn")),
-        Some(700000) => format!("{} — {}", dc_intl::t("u/xsK9"), dc_intl::t("SxY4IW")),
         _ => dc_intl::t("dDZRdy").to_owned(),
     }
 }
@@ -184,6 +182,13 @@ pub fn parse_resolved_invite(code: &str, body: &Value) -> Option<ResolvedInvite>
         is_stream: body["target_type"].as_u64() == Some(1),
         roles: super::invite_embed::invite_roles(body),
         expires_at: body["expires_at"].as_str().map(str::to_owned),
+        accept_context: super::guild_join::with_event(
+            super::guild_join::invite_context(
+                super::guild_join::location::DESKTOP_INVITE_MODAL,
+                body,
+            ),
+            super::guild_join::invite_event(code, Some(body)),
+        ),
     })
 }
 
@@ -297,18 +302,10 @@ impl Root {
             }
             let (ok, payload) = unwrap_rest_envelope(body);
             if !ok {
-                let err_code = payload["code"].as_u64();
-                let cap = if self.stores.account.premium_type == Some(2) {
-                    200
-                } else {
-                    100
-                };
-                if let Some(modal) = self.accept_invite_modal.as_mut() {
-                    modal.busy = false;
-                    modal.error = Some(accept_error_message(err_code, cap));
-                }
+                self.accept_invite_failed(key, payload);
             } else {
                 if let Some(code) = key.strip_prefix(ACCEPT_KEY_PREFIX) {
+                    self.chat_extra.invite_accept_errors.remove(code);
                     self.onboarding_invite_accepted(code, payload);
                 }
                 let joined_guild = payload["guild"]["id"]
@@ -346,6 +343,31 @@ impl Root {
                 }
             }
             cx.notify();
+        }
+    }
+
+    /// Module 972387's accept of `code` with `context`.
+    fn send_modal_accept(&mut self, code: &str, context: Value) {
+        let session = self.stores.session_id.clone();
+        let pending = super::guild_join::accept_write(code, context, session.as_deref());
+        self.send_guild_join(format!("{ACCEPT_KEY_PREFIX}{code}"), pending);
+    }
+
+    /// A failed accept of the dialog (`payload`, the answer's body; nothing for a captcha closed unsolved):
+    /// `INVITE_MODAL_ERROR` with `s` of module 4274, and `INVITE_ACCEPT_FAILURE`'s error for the invite's cards.
+    pub(super) fn accept_invite_failed(&mut self, key: &str, payload: &Value) {
+        let error = super::invite_embed::InviteAcceptError {
+            code: payload["code"].as_u64(),
+            message: payload["message"].as_str().map(str::to_owned),
+        };
+        if let Some(modal) = self.accept_invite_modal.as_mut() {
+            modal.busy = false;
+            modal.error = Some(accept_error_message(error.code));
+        }
+        if let Some(code) = key.strip_prefix(ACCEPT_KEY_PREFIX) {
+            self.chat_extra
+                .invite_accept_errors
+                .insert(code.to_owned(), error);
         }
     }
 
@@ -476,6 +498,7 @@ impl Root {
                     .get(&format!("invite-icon:{}", inv.code))
                     .cloned();
                 let code_for_post = inv.code.clone();
+                let accept_context = inv.accept_context.clone();
                 let is_busy = modal.busy;
                 let at_limit = modal.at_server_limit;
                 let settings_open = modal.settings_open;
@@ -885,14 +908,10 @@ impl Root {
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--white"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = this.requests.send(Request::Rest {
-                                                    key: Some(format!(
-                                                        "{ACCEPT_KEY_PREFIX}{code_for_post}"
-                                                    )),
-                                                    method: reqwest::Method::POST,
-                                                    route: format!("/invites/{code_for_post}"),
-                                                    body: Some(json!({})),
-                                                });
+                                                this.send_modal_accept(
+                                                    &code_for_post,
+                                                    accept_context.clone(),
+                                                );
                                                 cx.notify();
                                             }))
                                             .child(dc_intl::t("RscU7I")),
@@ -929,14 +948,10 @@ impl Root {
                                             m.busy = true;
                                             m.error = None;
                                         }
-                                        let _ = this.requests.send(Request::Rest {
-                                            key: Some(format!(
-                                                "{ACCEPT_KEY_PREFIX}{code_for_post}"
-                                            )),
-                                            method: reqwest::Method::POST,
-                                            route: format!("/invites/{code_for_post}"),
-                                            body: Some(json!({})),
-                                        });
+                                        this.send_modal_accept(
+                                            &code_for_post,
+                                            accept_context.clone(),
+                                        );
                                         cx.notify();
                                     }))
                                     .child(SharedString::from(label))
@@ -1054,6 +1069,10 @@ impl Root {
                 },
             ],
             expires_at: Some((chrono::Utc::now() + chrono::Duration::hours(5)).to_rfc3339()),
+            accept_context: super::guild_join::invite_context(
+                super::guild_join::location::DESKTOP_INVITE_MODAL,
+                &Value::Null,
+            ),
         };
         match mode.trim() {
             "loading" => {
@@ -1099,7 +1118,7 @@ impl Root {
                     show_activity: true,
                     at_server_limit: true,
                     busy: false,
-                    error: Some(accept_error_message(Some(30001), 100)),
+                    error: Some(accept_error_message(Some(30001))),
                 });
                 cx.notify();
                 "accept-invite: limit".into()
@@ -1151,10 +1170,30 @@ mod tests {
 
     #[test]
     fn maps_invite_accept_error_codes() {
-        assert!(accept_error_message(Some(30001), 100).contains("100"));
-        assert_eq!(accept_error_message(Some(30019), 100), dc_intl::t("M6unNJ"));
-        assert_eq!(accept_error_message(Some(50096), 100), dc_intl::t("mY2R+F"));
-        assert_eq!(accept_error_message(None, 100), dc_intl::t("dDZRdy"));
+        // `s` of module 4274: the server limit says to leave one, and everything unknown (a captcha closed unsolved
+        // too) is "Unable to accept invite".
+        assert_eq!(accept_error_message(Some(30001)), dc_intl::t("iLyuDO"));
+        assert_eq!(accept_error_message(Some(30019)), dc_intl::t("M6unNJ"));
+        assert_eq!(accept_error_message(Some(50096)), dc_intl::t("mY2R+F"));
+        assert_eq!(accept_error_message(Some(20086)), dc_intl::t("8Ow7Xi"));
+        assert_eq!(accept_error_message(Some(10006)), dc_intl::t("dDZRdy"));
+        assert_eq!(accept_error_message(Some(400002)), dc_intl::t("dDZRdy"));
+        assert_eq!(accept_error_message(None), dc_intl::t("dDZRdy"));
+    }
+
+    #[test]
+    fn a_resolved_invite_carries_the_dialogs_accept_context() {
+        let body = json!({
+            "code": "abc",
+            "guild": {"id": "5", "name": "Server"},
+            "channel": {"id": "7", "type": 0, "name": "general"},
+            "guild_scheduled_event": {"id": "11"},
+        });
+        let invite = parse_resolved_invite("abc", &body).unwrap();
+        assert_eq!(
+            serde_json::to_string(&invite.accept_context).unwrap(),
+            r#"{"location":"Desktop Invite Modal","location_guild_id":"5","location_channel_id":"7","location_channel_type":0,"invite_guild_scheduled_event_id":"11"}"#
+        );
     }
 
     #[test]

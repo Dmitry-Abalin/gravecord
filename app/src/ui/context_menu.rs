@@ -5601,7 +5601,7 @@ impl Root {
                 )
             }
             Target::BadgeCustomization { badge_id } => {
-                let can_reorder = self.premium() != dc_state::premium::PremiumType::None
+                let can_reorder = self.account_premium() != dc_state::premium::PremiumType::None
                     || cfg!(feature = "capture");
                 let order: &[u64] = self
                     .profile_editor
@@ -9529,7 +9529,7 @@ impl Root {
                 Target::Guild(guild) => self
                     .server_settings_submenu_pages(guild)
                     .into_iter()
-                    .map(|(_, label)| plain(dc_intl::tr(label), false))
+                    .map(|(_, label)| plain(label, false))
                     .collect(),
                 _ => Vec::new(),
             },
@@ -9943,14 +9943,9 @@ impl Root {
                         .nth(index)
                 {
                     match page {
+                        // `transitionToGlobalDiscovery({tab: APPS})` (module 871638).
                         super::server_settings::Page::AppDirectory => {
-                            cx.open_url(&format!(
-                                "https://discord.com/application-directory?guild_id={guild}"
-                            ));
-                        }
-                        super::server_settings::Page::Members => {
-                            self.guild = Some(guild);
-                            self.open_member_view(guild, cx);
+                            self.open_discover(super::discover::Place::Apps, cx);
                         }
                         _ => self.open_server_settings_at(guild, page, cx),
                     }

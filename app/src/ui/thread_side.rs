@@ -954,7 +954,8 @@ impl Root {
             .bg(color("--background-base-lower"))
             .when(float, |this| {
                 // `floating_FrbQJp`: with `0 8px 40px --opacity-black-52`; the wrapper puts it over the chat at the page's end.
-                this.shadow(vec![gpui::BoxShadow {
+                // Keep clicks and wheel events inside the panel when it covers the chat.
+                this.occlude().shadow(vec![gpui::BoxShadow {
                     color: color("--opacity-black-52").into(),
                     offset: gpui::point(px(0.), px(8.)),
                     blur_radius: px(40.),
@@ -1126,6 +1127,10 @@ mod tests {
         assert!(!floating(905., 480.));
         assert!(floating(565., 480.));
         assert!(floating(905., 600.));
+        use super::{CHAT_MIN, HANDLE, WIDTH};
+        let boundary = CHAT_MIN + HANDLE + WIDTH;
+        assert!(!floating(boundary, WIDTH));
+        assert!(floating(boundary - 1., WIDTH));
     }
 
     #[test]

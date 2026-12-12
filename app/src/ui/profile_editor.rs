@@ -1042,7 +1042,7 @@ impl Root {
 
     /// `true` when the editor opened a premium-gated choice without Nitro (the official shows its upsell).
     pub(super) fn profile_editor_premium(&self) -> bool {
-        self.premium() == dc_state::premium::PremiumType::Nitro
+        self.account_premium() == dc_state::premium::PremiumType::Nitro
     }
 
     /// Sends every request the pending changes need (`USER_PROFILE_SETTINGS_SUBMIT`). A change that needs Nitro

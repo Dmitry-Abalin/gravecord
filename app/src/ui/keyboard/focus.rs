@@ -236,16 +236,21 @@ pub(super) fn redraw_undrawn_composer<T: PartialEq>(redrawn: Option<&T>, focused
 
 /// Whether the composer is still focused on an undrawn frame during a transient channel switch and
 /// should refresh for one frame rather than losing focus or overriding a deliberate focus change.
+/// A read-only composer (`canFocus: false`) never comes back: its text area is drawn as a placeholder without the
+/// field, so the focus it kept from the channel before would hold every key until a click. It falls back like any
+/// other undrawn field, and the window takes the keys.
 pub(super) fn keep_undrawn_composer_focus(
     still_focused: bool,
     drawn_in_window: bool,
     is_composer: bool,
     composer_reachable: bool,
+    composer_disabled: bool,
     layer_count: usize,
 ) -> bool {
     field_is_undrawn(still_focused, drawn_in_window)
         && is_composer
         && composer_reachable
+        && !composer_disabled
         && layer_count == 0
 }
 
@@ -396,6 +401,7 @@ pub(in crate::ui) struct State {
     /// The server before the current one, for `TOGGLE_PREVIOUS_GUILD`.
     pub(super) previous_guild: Option<Id>,
     pub(super) current_guild: Option<Id>,
+    switch_recovery: Option<gpui::Subscription>,
     pub(super) last_step: Option<std::time::Instant>,
     /// The Keyboard Shortcuts help, while it is open.
     pub(super) help: Option<super::help::Help>,
@@ -404,6 +410,8 @@ pub(in crate::ui) struct State {
     pub(in crate::ui) stops: super::Stops,
     /// Set when switching into a channel/DM so the composer receives focus on sync even for fast A -> B -> A switches.
     pub(in crate::ui) pending_composer_focus: bool,
+    /// The channel whose editor still has to appear in the painted focus tree.
+    opening_editor: Option<Id>,
     /// The last text field that took focus, with what had focus before it: where focus goes back when the field's
     /// popout or dialog closes without giving it back itself.
     field_return: Option<(FocusHandle, Anchor)>,
@@ -502,7 +510,6 @@ impl Root {
                 self.friend_nickname.is_some(),
                 self.favorite_nickname.is_some(),
                 self.reorder_hint.is_some(),
-                self.add_friend.is_some(),
                 self.profile_menu_can_render(),
                 self.remediation.is_some(),
                 self.file_menu.is_some(),
@@ -805,6 +812,12 @@ impl Root {
         };
         let before = self.keys.seen;
         let pending_composer = std::mem::take(&mut self.keys.pending_composer_focus);
+        if before.channel != now.channel || pending_composer {
+            self.keys.opening_editor = now.channel;
+        }
+        if now.modals > 0 || now.editing || now.layers > 0 {
+            self.keys.opening_editor = None;
+        }
         let anchor_before = self.keys.anchor.clone();
         let restore = self.keys.stack.observe(layers, &anchor_before);
         let mut target = restore;
@@ -872,6 +885,13 @@ impl Root {
             self.keys.field_return = Some((field.clone(), back));
         }
         self.watch_undrawn_focus(window, cx);
+        // Channel changes can render a placeholder first. Like FOCUS_CHANNEL_TEXT_AREA
+        // (699344), verify the channel again after the new editor has mounted.
+        if let Some(channel) = self.keys.opening_editor {
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.finish_opening_editor(channel, window, cx);
+            });
+        }
     }
 
     /// The popups of the call (its tile and bar menus, the soundboard tip, the invite suggestions) where no call is
@@ -913,51 +933,84 @@ impl Root {
         {
             return;
         }
-        cx.on_next_frame(window, move |this, window, cx| {
-            let still = window.focused(cx).as_ref() == Some(&focused);
-            let drawn = this.focus.contains_focused(window, cx);
-            if !field_is_undrawn(still, drawn) {
-                this.keys.undrawn_composer_redrawn = None;
+        cx.on_next_frame(window, move |this, window, cx| this.settle_undrawn_focus(focused, window, cx));
+    }
+
+    /// The frame after `focused` took focus: a field no longer drawn gives the keys back to the window (or, for the
+    /// composer during a channel switch, gets one more frame).
+    pub(in crate::ui) fn settle_undrawn_focus(
+        &mut self,
+        focused: gpui::FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let still = window.focused(cx).as_ref() == Some(&focused);
+        let drawn = self.focus.contains_focused(window, cx);
+        if !field_is_undrawn(still, drawn) {
+            self.keys.undrawn_composer_redrawn = None;
+            return;
+        }
+        if keep_undrawn_composer_focus(
+            still,
+            drawn,
+            focused == self.composer.read(cx).focus_handle(cx),
+            self.composer_drawn(),
+            self.composer_disabled(),
+            self.layer_count(),
+        ) {
+            // One redraw for a channel switch that draws the new chat a frame later. Redrawing again each frame
+            // would never stop while the composer stays out of the tree.
+            if redraw_undrawn_composer(self.keys.undrawn_composer_redrawn.as_ref(), &focused) {
+                crate::latency::mark("focus.undrawn_composer.redraw");
+                self.keys.undrawn_composer_redrawn = Some(focused);
+                window.refresh();
                 return;
             }
-            if keep_undrawn_composer_focus(
-                still,
-                drawn,
-                focused == this.composer.read(cx).focus_handle(cx),
-                this.composer_drawn(),
-                this.layer_count(),
-            ) {
-                // One redraw for a channel switch that draws the new chat a frame later. Redrawing again each frame
-                // would never stop while the composer stays out of the tree; it keeps focus and the next frame that
-                // draws for another reason checks again.
-                if redraw_undrawn_composer(this.keys.undrawn_composer_redrawn.as_ref(), &focused) {
-                    crate::latency::mark("focus.undrawn_composer.redraw");
-                    this.keys.undrawn_composer_redrawn = Some(focused);
-                    window.refresh();
-                } else {
-                    crate::latency::mark("focus.undrawn_composer.kept");
-                }
-                return;
-            }
-            crate::latency::mark("focus.undrawn_field.moved");
-            this.keys.undrawn_composer_redrawn = None;
-            let back = this
-                .keys
-                .field_return
-                .take()
-                .filter(|(field, _)| *field == focused)
-                .map(|(_, anchor)| anchor);
-            if let Some(anchor) = back {
-                this.restore_anchor(&anchor, window, cx);
-            }
-            // `isConnected`: what had focus must still be drawn, or the window takes it.
-            let gone = window.focused(cx).as_ref() == Some(&focused)
-                || !this.focus.contains_focused(window, cx);
-            if gone {
-                window.focus(&this.focus, cx);
-            }
+            // Still absent after a redraw: give the keys to the root until the composer returns.
+        }
+        crate::latency::mark("focus.undrawn_field.moved");
+        self.keys.undrawn_composer_redrawn = None;
+        let back = self
+            .keys
+            .field_return
+            .take()
+            .filter(|(field, _)| *field == focused)
+            .map(|(_, anchor)| anchor);
+        if let Some(anchor) = back {
+            self.restore_anchor(&anchor, window, cx);
+        }
+        // `isConnected`: what had focus must still be drawn, or the window takes it.
+        let gone = window.focused(cx).as_ref() == Some(&focused)
+            || !self.focus.contains_focused(window, cx);
+        if gone {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn finish_opening_editor(&mut self, channel: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keys.opening_editor != Some(channel) || self.channel != Some(channel) {
+            return;
+        }
+        let composer = self.composer.read(cx).focus_handle(cx);
+        if self.modal_open() > 0 || self.editing.is_some()
+            || window.focused(cx).is_some_and(|handle| {
+                handle != composer && handle != self.focus && self.focus.contains(&handle, window)
+            })
+        {
+            // A dialog or another live control took focus after navigation.
+            self.keys.opening_editor = None;
+            return;
+        }
+        if !self.focus.contains(&composer, window) || !self.composer_drawn() || self.composer_disabled() {
+            // A later render can supply the missing editor. Never spin a refresh loop.
+            return;
+        }
+        self.keys.opening_editor = None;
+        if !composer.is_focused(window) {
+            window.focus(&composer, cx);
             cx.notify();
-        });
+        }
     }
 
     /// Ends the inline edit without saving and gives the composer focus (Escape in the edit box, module 91624 and
@@ -1093,6 +1146,40 @@ impl Root {
         true
     }
 
+    /// The dispatch path is already built when the key arrives. If the focused field
+    /// disappeared, the window listener would miss the first shortcut before focus repair.
+    pub(in crate::ui) fn watch_server_shortcuts(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        let weak = cx.weak_entity();
+        self.keys.switch_recovery = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            let key = &event.keystroke;
+            if window.window_handle().window_id() != id || !key.modifiers.control
+                || key.modifiers.alt || key.modifiers.platform
+                || !(key.key == "tab" || matches!(key.key.as_bytes(), [b'1'..=b'9']))
+            {
+                return;
+            }
+            let Some(root) = weak.upgrade() else { return };
+            if root.read(cx).focus.contains_focused(window, cx) {
+                return;
+            }
+            root.update(cx, |this, cx| {
+                if this.modal_open() > 0 || this.is_recording_shortcut() {
+                    return;
+                }
+                window.focus(&this.focus, cx);
+                let down = KeyDownEvent {
+                    keystroke: key.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                if this.recent_dm_key_down(key, cx) || this.keyboard_key(&down, window, cx) {
+                    cx.stop_propagation();
+                }
+            });
+        }));
+    }
+
     /// The root's key handler calls this first for every key. True when the key was used.
     pub(in crate::ui) fn keyboard_key(
         &mut self,
@@ -1167,7 +1254,7 @@ impl Root {
                 if hit.bind == "esc" {
                     return false;
                 }
-                self.run_shortcut(hit, window, cx)
+                self.run_shortcut(hit, event.is_held, window, cx)
             }
             Route::Swallow => true,
             Route::Typing if !event.is_held => {
@@ -1226,6 +1313,7 @@ impl Root {
 /// The step that a mouse press ends keyboard modality (rings hide for pointer focus).
 impl State {
     pub(in crate::ui) fn pointer_used(&mut self) {
+        self.opening_editor = None;
         self.set_modality(false);
         self.outside_closed_this_press = false;
     }
@@ -1601,23 +1689,33 @@ mod tests {
     #[test]
     fn undrawn_composer_focus_does_not_steal_intentional_focus_or_loop_when_drawn() {
         // Focus moved deliberately to another control (e.g. top-right search bar): never steal back.
-        assert!(!keep_undrawn_composer_focus(false, false, true, true, 0));
+        assert!(!keep_undrawn_composer_focus(false, false, true, true, false, 0));
         assert!(!field_is_undrawn(false, false));
 
         // Composer is focused and drawn in the window: no refresh loop.
-        assert!(!keep_undrawn_composer_focus(true, true, true, true, 0));
+        assert!(!keep_undrawn_composer_focus(true, true, true, true, false, 0));
         assert!(!field_is_undrawn(true, true));
 
         // Composer is still focused across a transient channel-switch undrawn frame: keep it.
-        assert!(keep_undrawn_composer_focus(true, false, true, true, 0));
+        assert!(keep_undrawn_composer_focus(true, false, true, true, false, 0));
         // It is redrawn once for that focus, not on every frame after.
         assert!(redraw_undrawn_composer(None, &1));
         assert!(!redraw_undrawn_composer(Some(&1), &1));
         assert!(redraw_undrawn_composer(Some(&1), &2));
 
         // Overlay open or composer unreachable (e.g. forum view): let normal fallback run.
-        assert!(!keep_undrawn_composer_focus(true, false, true, true, 1));
-        assert!(!keep_undrawn_composer_focus(true, false, true, false, 0));
+        assert!(!keep_undrawn_composer_focus(true, false, true, true, false, 1));
+        assert!(!keep_undrawn_composer_focus(true, false, true, false, false, 0));
+    }
+
+    /// A switch (Ctrl+1..9, Ctrl+Tab, a click) into a channel the account may not send in leaves the composer focused
+    /// from the channel before, but the read-only text area draws no field. Kept, that focus is on nothing drawn and
+    /// the next Ctrl switch, typing and every shortcut reach no handler until a click; it must fall back instead.
+    #[test]
+    fn a_read_only_composer_does_not_keep_the_focus_it_had_before_the_switch() {
+        assert!(!keep_undrawn_composer_focus(true, false, true, true, true, 0));
+        // Writable again on the next switch: the transient undrawn frame keeps it as before.
+        assert!(keep_undrawn_composer_focus(true, false, true, true, false, 0));
     }
 
     #[test]
@@ -1630,7 +1728,7 @@ mod tests {
         // While fullscreen makes composer_reachable() == false, focus blurs back to Root so Escape works
         // and watch_undrawn_focus does not spin window.refresh().
         assert!(blurs_composer(&Anchor::Composer, false, false));
-        assert!(!keep_undrawn_composer_focus(true, false, true, false, 0));
+        assert!(!keep_undrawn_composer_focus(true, false, true, false, false, 0));
     }
 
     #[test]
@@ -1836,5 +1934,243 @@ mod tests {
             false,
             false,
         ));
+    }
+}
+
+/// The whole window drawn: a channel or DM opened, a key typed with nothing focused, a paste then Enter.
+#[cfg(all(test, feature = "capture"))]
+mod root_tests {
+    use crate::net::{Request, RequestQueue, request_channel};
+    use crate::ui::Root;
+    use gpui::{ClipboardItem, Entity, Focusable, VisualTestContext};
+    use serde_json::json;
+
+    const ME: u64 = 1;
+    const OTHER: u64 = 14;
+    const DM: u64 = 501;
+    const GUILD: u64 = 100;
+    const CHAT: u64 = 32;
+    const OTHER_CHAT: u64 = 34;
+
+    fn root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, RequestQueue, &mut VisualTestContext) {
+        let (requests, queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update(cx, |root, cx| {
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": ME.to_string(), "username": "me"},
+                    "guilds": [{
+                        "id": GUILD.to_string(),
+                        "properties": {"name": "fixture", "owner_id": ME.to_string()},
+                        "roles": [{"id": GUILD.to_string(), "name": "@everyone", "permissions": "3072"}],
+                        "channels": [
+                            {"id": CHAT.to_string(), "type": 0, "name": "chat", "position": 0},
+                            {"id": OTHER_CHAT.to_string(), "type": 0, "name": "other", "position": 1},
+                        ],
+                    }],
+                    "private_channels": [{
+                        "id": DM.to_string(),
+                        "type": 1,
+                        "recipients": [{"id": OTHER.to_string(), "username": "other"}],
+                    }],
+                }),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (root, queue, cx)
+    }
+
+    fn composer_focused(root: &Entity<Root>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            root.read(cx)
+                .composer
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        })
+    }
+
+    fn state(root: &Entity<Root>, cx: &mut VisualTestContext) -> String {
+        root.update_in(cx, |root, window, cx| {
+            format!(
+                "{} channel={:?} guild={:?} reachable={} drawn={} disabled={} modals={} layers={} active={} pending={}",
+                root.focus_report(window, cx),
+                root.channel,
+                root.guild,
+                root.composer_reachable(),
+                root.composer_drawn(),
+                root.composer_disabled(),
+                root.modal_open(),
+                root.layer_count(),
+                window.is_window_active(),
+                root.keys.pending_composer_focus,
+            )
+        })
+    }
+
+    fn composer_text(root: &Entity<Root>, cx: &mut VisualTestContext) -> String {
+        cx.update(|_, cx| root.read(cx).composer.read(cx).text().to_owned())
+    }
+
+    /// The window's own handle has focus, as after a click on the message list or on the server list.
+    fn focus_window(root: &Entity<Root>, cx: &mut VisualTestContext) {
+        root.update_in(cx, |root, window, cx| {
+            window.focus(&root.focus, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!composer_focused(root, cx));
+    }
+
+    fn sent(queue: &mut RequestQueue) -> Vec<(u64, String)> {
+        std::iter::from_fn(|| queue.try_recv())
+            .filter_map(|request| match request {
+                Request::SendLocal {
+                    channel, content, ..
+                } => Some((channel, content)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Module 415173 dispatches `TEXTAREA_FOCUS` for every channel the chat opens, and the text area of module 699344
+    /// takes it: a channel, another channel of the server, a DM. The Friends page shown first opened its Add Friend
+    /// section (an account with no friend yet, or a click on its tab); that section is part of the page, not a dialog,
+    /// and keeps nothing from the message box once a chat is open.
+    fn opening_a_channel_or_a_dm_focuses_the_message_box_in(cx: &mut gpui::TestAppContext) {
+        let (root, _queue, cx) = root(cx);
+        assert!(root.read_with(cx, |root, _| root.add_friend.is_some()));
+        for open in [Some(CHAT), Some(OTHER_CHAT), None] {
+            focus_window(&root, cx);
+            root.update(cx, |root, cx| {
+                match open {
+                    Some(channel) => root.select(GUILD, Some(channel)),
+                    None => root.select_home(Some(DM)),
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(composer_focused(&root, cx), "{open:?} {}", state(&root, cx));
+        }
+    }
+
+    /// Module 82038: a printable key with nothing focused goes to the text area, and Enter sends what it holds.
+    fn typing_with_nothing_focused_types_in_the_message_box_in(cx: &mut gpui::TestAppContext) {
+        let (root, mut queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.select(GUILD, Some(CHAT));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        focus_window(&root, cx);
+        cx.simulate_keystrokes("h i");
+        assert!(composer_focused(&root, cx), "{}", state(&root, cx));
+        assert_eq!(composer_text(&root, cx), "hi");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(&mut queue), vec![(CHAT, "hi".to_owned())]);
+        assert_eq!(composer_text(&root, cx), "");
+    }
+
+    /// Ctrl+V puts the clipboard's text in the focused message box and Enter sends it.
+    fn paste_then_enter(
+        copied: &str,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Vec<(u64, String)>, String) {
+        let (root, mut queue, cx) = root(cx);
+        root.update(cx, |root, cx| {
+            root.select_home(Some(DM));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(composer_focused(&root, cx), "{}", state(&root, cx));
+        cx.write_to_clipboard(ClipboardItem::new_string(copied.to_owned()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert!(composer_focused(&root, cx), "{}", state(&root, cx));
+        assert_eq!(composer_text(&root, cx), copied);
+        cx.simulate_keystrokes("enter");
+        (sent(&mut queue), composer_text(&root, cx))
+    }
+
+    fn enter_sends_a_pasted_line_in(cx: &mut gpui::TestAppContext) {
+        let (sent, left) = paste_then_enter("a pasted line", cx);
+        assert_eq!(sent, vec![(DM, "a pasted line".to_owned())]);
+        assert_eq!(left, "");
+    }
+
+    /// Text copied on Windows ends its lines with CR LF.
+    fn enter_sends_pasted_lines_in(cx: &mut gpui::TestAppContext) {
+        let (sent, left) = paste_then_enter("first line\r\nsecond line", cx);
+        let lines: Vec<(u64, Vec<&str>)> = sent
+            .iter()
+            .map(|(channel, content)| (*channel, content.lines().collect()))
+            .collect();
+        assert_eq!(lines, vec![(DM, vec!["first line", "second line"])]);
+        assert_eq!(left, "");
+    }
+
+    /// Runs `test` with a test app on a thread whose stack holds a drawing of the whole window (a debug build's frames
+    /// are deeper than a test thread's default stack).
+    fn with_window(test: fn(&mut gpui::TestAppContext)) {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || {
+                let mut cx = gpui::TestAppContext::single();
+                test(&mut cx);
+                cx.run_until_parked();
+                cx.update(|cx| cx.quit());
+                cx.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn delayed_chat_focus_is_scoped_to_the_mounted_editor() {
+        with_window(|cx| {
+            let (root, _queue, cx) = root(cx);
+            root.update(cx, |root, cx| {
+                root.select_home(Some(DM));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            root.update_in(cx, |root, window, cx| {
+                window.focus(&root.focus, cx);
+                root.finish_opening_editor(CHAT, window, cx);
+                assert!(root.focus.is_focused(window), "ignore stale requests");
+                root.finish_opening_editor(DM, window, cx);
+                assert!(root.composer.read(cx).focus_handle(cx).is_focused(window));
+                window.focus(&root.focus, cx);
+                root.finish_opening_editor(DM, window, cx);
+                assert!(root.focus.is_focused(window), "one request only");
+                root.keys.opening_editor = Some(DM);
+                root.keys.pointer_used();
+                root.finish_opening_editor(DM, window, cx);
+                assert!(root.focus.is_focused(window), "respect a subsequent click");
+            });
+        });
+    }
+
+    #[test]
+    fn opening_a_channel_or_a_dm_focuses_the_message_box() {
+        with_window(opening_a_channel_or_a_dm_focuses_the_message_box_in);
+    }
+
+    #[test]
+    fn typing_with_nothing_focused_types_in_the_message_box() {
+        with_window(typing_with_nothing_focused_types_in_the_message_box_in);
+    }
+
+    #[test]
+    fn enter_sends_a_pasted_line() {
+        with_window(enter_sends_a_pasted_line_in);
+    }
+
+    #[test]
+    fn enter_sends_pasted_lines() {
+        with_window(enter_sends_pasted_lines_in);
     }
 }

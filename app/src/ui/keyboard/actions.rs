@@ -166,6 +166,7 @@ impl Root {
     pub(super) fn run_shortcut(
         &mut self,
         hit: Hit,
+        held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -176,8 +177,8 @@ impl Root {
             "shortcut"
         );
         match hit.entry.action {
-            Action::ServerNext => self.step_server(1, cx),
-            Action::ServerPrev => self.step_server(-1, cx),
+            Action::ServerNext => self.step_server(1, held, cx),
+            Action::ServerPrev => self.step_server(-1, held, cx),
             Action::ChannelNext => self.step_channel(1, cx),
             Action::ChannelPrev => self.step_channel(-1, cx),
             Action::NavigateBack => self.go_back(cx),
@@ -395,11 +396,10 @@ impl Root {
         cx.notify();
     }
 
-    fn step_server(&mut self, delta: i32, cx: &mut Context<Self>) {
+    fn step_server(&mut self, delta: i32, held: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if self
-            .keys
-            .last_step
+        // Distinct presses can arrive together after a busy frame. Only throttle auto-repeat.
+        if held && self.keys.last_step
             .is_some_and(|last| now.duration_since(last) < SERVER_STEP_GAP)
         {
             return;
@@ -1076,5 +1076,138 @@ mod tests {
             Some(ServerTarget::Guild(100))
         );
         assert_eq!(jump_digit_target(&guilds, true, 5), None);
+    }
+}
+
+/// The whole window drawn while switching servers from the keyboard.
+#[cfg(all(test, feature = "capture"))]
+mod switch_focus_tests {
+    use crate::net::request_channel;
+    use crate::ui::Root;
+    use gpui::{Entity, Focusable, VisualTestContext};
+    use serde_json::json;
+
+    const ME: u64 = 1;
+    const OWNER: u64 = 2;
+    const WRITABLE: u64 = 100;
+    const READ_ONLY: u64 = 200;
+    const OTHER: u64 = 300;
+
+    /// A server whose `@everyone` has `permissions` and one text channel, the channel's id being `guild + 1`.
+    fn guild(id: u64, permissions: &str) -> serde_json::Value {
+        json!({
+            "id": id.to_string(),
+            "properties": {"name": format!("server {id}"), "owner_id": OWNER.to_string()},
+            "roles": [{"id": id.to_string(), "name": "@everyone", "permissions": permissions}],
+            "channels": [{"id": (id + 1).to_string(), "type": 0, "name": "chat", "position": 0}],
+            "members": [{"user": {"id": ME.to_string(), "username": "me"}, "roles": []}],
+        })
+    }
+
+    fn root(cx: &mut gpui::TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+        let (requests, _queue) = request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let (root, cx) = cx.add_window_view(|_, cx| Root::new(requests, updates, cx));
+        root.update_in(cx, |root, window, cx| {
+            root.watch_server_shortcuts(window, cx);
+            root.stores.dispatch(
+                "READY",
+                &json!({
+                    "user": {"id": ME.to_string(), "username": "me"},
+                    // View Channel and Send Messages; View Channel alone for the read-only server.
+                    "guilds": [guild(WRITABLE, "3072"), guild(READ_ONLY, "1024"), guild(OTHER, "3072")],
+                    "private_channels": [],
+                }),
+            );
+            root.select(WRITABLE, Some(WRITABLE + 1));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    /// A key pressed, then the frame after it: the test platform draws but runs no next-frame callback, so the focus
+    /// check of that frame (`settle_undrawn_focus`) runs here.
+    fn press(root: &Entity<Root>, cx: &mut VisualTestContext, keys: &str) {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        root.update_in(cx, |root, window, cx| {
+            if let Some(focused) = window.focused(cx) {
+                root.settle_undrawn_focus(focused, window, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    fn open(root: &Entity<Root>, cx: &mut VisualTestContext) -> (Option<u64>, bool) {
+        cx.update(|_, cx| {
+            let root = root.read(cx);
+            (root.guild, root.composer_disabled())
+        })
+    }
+
+    /// Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+digit pressed one after another: a switch into a channel the account may
+    /// not send in must not leave the focus on the composer of the channel before, which the read-only text area does
+    /// not draw. Every following switch, and typing once back in a writable channel, still reach the window.
+    #[test]
+    fn every_ctrl_switch_after_a_read_only_channel_still_switches() {
+        // The root view is deeper than the default test thread's stack in a debug build.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                every_ctrl_switch_after_a_read_only_channel_still_switches_body(&mut gpui::TestAppContext::single())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn every_ctrl_switch_after_a_read_only_channel_still_switches_body(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = root(cx);
+        let composer = cx.update(|_, cx| root.read(cx).composer.read(cx).focus_handle(cx));
+        cx.update(|window, cx| window.focus(&composer, cx));
+        cx.run_until_parked();
+        assert_eq!(open(&root, cx), (Some(WRITABLE), false));
+
+        root.update(cx, |root, cx| {
+            root.notification_focused = true;
+            root.update(crate::net::Update::Dispatch {
+                name: "MESSAGE_CREATE".into(),
+                data: json!({
+                    "id": "1400000000000000000", "guild_id": "100", "channel_id": "101",
+                    "author": {"id": "2", "username": "other"}, "content": "hello",
+                    "timestamp": "2026-11-01T12:00:00Z", "type": 0
+                }),
+            }, cx);
+            assert_eq!(root.stores.read_states.acked(101, 0), 1400000000000000000);
+        });
+        let _gone = cx.update(|window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            handle
+        });
+        press(&root, cx, "ctrl-tab");
+        assert_eq!(open(&root, cx), (Some(READ_ONLY), true));
+
+        press(&root, cx, "ctrl-tab");
+        assert_eq!(open(&root, cx).0, Some(OTHER), "Ctrl+Tab out of the read-only channel");
+
+        press(&root, cx, "ctrl-shift-tab");
+        assert_eq!(open(&root, cx).0, Some(READ_ONLY));
+
+        press(&root, cx, "ctrl-2");
+        assert_eq!(open(&root, cx).0, Some(WRITABLE), "Ctrl+2 out of the read-only channel");
+
+        press(&root, cx, "ctrl-3");
+        press(&root, cx, "ctrl-4");
+        assert_eq!(open(&root, cx).0, Some(OTHER));
+        let typed = cx.update(|window, cx| {
+            window.focus(&composer, cx);
+            composer.is_focused(window)
+        });
+        assert!(typed, "the composer takes focus again in a writable channel");
+        cx.simulate_input("hi");
+        let text = cx.update(|_, cx| root.read(cx).composer.read(cx).text().to_owned());
+        assert_eq!(text, "hi");
     }
 }

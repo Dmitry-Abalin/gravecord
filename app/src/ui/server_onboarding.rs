@@ -9042,6 +9042,7 @@ mod tests {
             features: Vec::new(),
             premium_tier: 0,
             premium_subscription_count: 0,
+            additional_sound_slots: 0,
             max_stage_video_channel_users: 0,
             max_video_channel_users: 0,
             max_members: None,

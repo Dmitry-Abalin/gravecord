@@ -6,7 +6,9 @@
 //! stream can be shown, as soon as it is decoded.
 
 use super::Root;
-use super::video_tiles::{Cover, Key, ShownSizes, Slots, Spare, TileBounds, bgra_fitted};
+use super::video_tiles::{
+    Cover, Key, ShownSizes, Slots, Spare, TileBounds, bgra_fitted, mirror_rows, mirrored,
+};
 use crate::net::Request;
 use dc_proto::op::Op;
 use dc_voice::{
@@ -1351,13 +1353,23 @@ impl Root {
                 .borrow()
                 .fit(&key, picture.width, picture.height, now);
             let spare = self.video.spares.remove(&key).unwrap_or_default();
+            let mirror = mirrored(
+                key,
+                me,
+                super::plugin_hooks::equi_tweaks::no_mirrored_camera(),
+            );
             cx.spawn(async move |this, cx| {
                 let (pixels, spare) = cx
                     .background_executor()
                     .spawn(async move {
                         // A panic here must still free the tile for its next picture.
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            bgra_fitted(&picture, fit, colour, spare)
+                            let (mut pixels, spare) = bgra_fitted(&picture, fit, colour, spare);
+                            if mirror && let Some(pixels) = pixels.as_mut() {
+                                let width = pixels.width() as usize;
+                                mirror_rows(pixels, width);
+                            }
+                            (pixels, spare)
                         }))
                         .unwrap_or_else(|_| {
                             warn!("video tile: a picture conversion panicked");
@@ -1869,7 +1881,18 @@ impl Root {
         } else {
             let devices = dc_voice::camera_devices();
             let device = super::settings::voice_camera::chosen(&devices).unwrap_or_default();
-            controls.set_camera(Some(device));
+            match self.voice.camera.closing.take() {
+                // The test camera is still closing: the call opens the device once it is free.
+                Some(closing) => {
+                    let controls = controls.clone();
+                    cx.spawn(async move |_, _| {
+                        closing.await;
+                        controls.set_camera(Some(device));
+                    })
+                    .detach();
+                }
+                None => controls.set_camera(Some(device)),
+            }
         }
         cx.notify();
     }
@@ -2234,8 +2257,10 @@ impl Root {
                 format!("push-to-talk mode={}", self.kb_push_to_talk())
             }
             ["ptt-event", value @ ("on" | "off")] => {
-                dc_voice::prefs().processing.set_push_to_talk_held(*value == "on");
-                self.ptt_held_changed(*value == "on");
+                use crate::ui::settings::{Talk, set_push_to_talk_held};
+                // A report of the system-wide hook.
+                set_push_to_talk_held(Talk::Hook, *value == "on");
+                self.ptt_held_changed();
                 cx.notify();
                 format!(
                     "ptt={} engine={}",

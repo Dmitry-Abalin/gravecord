@@ -718,6 +718,48 @@ fn plan(
     }
 }
 
+/// What of a planned name is drawn when it overflows its box and ends in an ellipsis (`text-overflow: ellipsis`): the
+/// clusters that fit whole before the ellipsis, then as many characters of the next cluster as fit. A name the face
+/// does not fully cover is planned as one cluster, so cutting only between clusters would leave the ellipsis alone.
+#[derive(Debug, PartialEq)]
+struct Fit {
+    /// How many clusters are drawn whole.
+    whole: usize,
+    /// The drawn start of the cluster after them: its length in bytes and its width.
+    part: Option<(usize, Pixels)>,
+}
+
+/// Fits `planned` into `limit` with an ellipsis `ellipsis` wide after it. `width_of` shapes the start of a cluster.
+fn fit(
+    planned: &[Cluster],
+    spacing: Pixels,
+    ellipsis: Pixels,
+    limit: Pixels,
+    mut width_of: impl FnMut(&str) -> Pixels,
+) -> Fit {
+    for (whole, cluster) in planned.iter().enumerate() {
+        if cluster.x + cluster.advance - spacing + ellipsis <= limit {
+            continue;
+        }
+        let mut ends: Vec<usize> = Vec::new();
+        let mut end = 0;
+        for piece in clusters(&cluster.text) {
+            end += piece.len();
+            ends.push(end);
+        }
+        ends.pop();
+        let part = ends.into_iter().rev().find_map(|end| {
+            let width = width_of(&cluster.text[..end]);
+            (cluster.x + width + ellipsis <= limit).then_some((end, width))
+        });
+        return Fit { whole, part };
+    }
+    Fit {
+        whole: planned.len(),
+        part: None,
+    }
+}
+
 /// How far the text system's own baseline for `line` sits from the browser's for a line box of `line_height`. The
 /// text system rounds the ascent and descent of its own measurement and floors the half-leading (the browser's rule);
 /// the browser applies it to the face file's metrics, so the two differ only when the measurements differ.
@@ -1338,14 +1380,22 @@ impl Element for NameText {
         } else {
             px(0.)
         };
-        let mut visible: Vec<&Cluster> = Vec::new();
-        for cluster in &plan.clusters {
-            if overflow && cluster.x + cluster.advance - plan.spacing + ellipsis_width > limit {
-                break;
+        let fitted = if overflow {
+            fit(
+                &plan.clusters,
+                plan.spacing,
+                ellipsis_width,
+                limit,
+                |text| shape(text, &plan.font, plan.font_size, Hsla::black(), window).width,
+            )
+        } else {
+            Fit {
+                whole: plan.clusters.len(),
+                part: None,
             }
-            visible.push(cluster);
-        }
-        let truncated = overflow && visible.len() < plan.clusters.len();
+        };
+        let visible = &plan.clusters[..fitted.whole];
+        let truncated = overflow && fitted.whole < plan.clusters.len();
 
         // Plain text colour: the parent's, as opaque as `boldFontOpacity` says for the two bold fonts.
         let mut text_color = inherited.color;
@@ -1446,7 +1496,7 @@ impl Element for NameText {
         evict_idle(window, cx);
 
         // Plain text: the font's face, one cluster at a time so the letter-spacing applies.
-        for cluster in &visible {
+        for cluster in visible {
             let line = shape(
                 &cluster.text,
                 &plan.font,
@@ -1465,7 +1515,27 @@ impl Element for NameText {
             );
         }
         if truncated {
-            let x = visible.last().map_or(px(0.), |last| last.x + last.advance);
+            let mut x = visible.last().map_or(px(0.), |last| last.x + last.advance);
+            if let Some((len, width)) = fitted.part {
+                let cluster = &plan.clusters[fitted.whole];
+                let line = shape(
+                    &cluster.text[..len],
+                    &plan.font,
+                    plan.font_size,
+                    text_color,
+                    window,
+                );
+                let lift = baseline_shift(plan, &line, line_height);
+                let _ = line.paint(
+                    point(bounds.origin.x + cluster.x, bounds.origin.y + lift),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                x = cluster.x + width;
+            }
             let line = shape("\u{2026}", &plan.font, plan.font_size, text_color, window);
             let lift = baseline_shift(plan, &line, line_height);
             let _ = line.paint(
@@ -2080,5 +2150,140 @@ mod tests {
             true,
             false
         ));
+    }
+
+    /// One cluster holding the whole name, as `plan` makes it for a name the face does not fully cover.
+    fn one_cluster(text: &str, advance: f32) -> Vec<Cluster> {
+        vec![Cluster {
+            text: SharedString::from(text.to_owned()),
+            x: px(0.),
+            advance: px(advance),
+        }]
+    }
+
+    /// Every character 10px wide, emoji sequences counted once.
+    fn ten_per_character(text: &str) -> Pixels {
+        px(10. * clusters(text).len() as f32)
+    }
+
+    /// A name in a style font without letter-spacing (Pricedown) that has a character the font lacks (a letter of a
+    /// decorative Unicode alphabet, an emoji) is planned as one cluster. When it overflowed, the whole name was
+    /// dropped and only the ellipsis was drawn; characters are kept up to the last one that fits before the ellipsis,
+    /// as `text-overflow: ellipsis` does.
+    #[test]
+    fn an_overflowing_name_in_one_cluster_keeps_the_characters_that_fit() {
+        for (name, kept) in [
+            ("𝔊𝔗𝔄 𝔙𝔍 𝔙𝔢𝔯𝔠𝔢𝔱𝔱𝔦", "𝔊𝔗𝔄 "),
+            ("𝐆𝐓𝐀 𝟔 𝐕𝐞𝐫𝐜𝐞𝐭𝐭𝐢", "𝐆𝐓𝐀 "),
+            ("𝓖𝓣𝓐 𝓥𝓘 𝓥𝓮𝓻𝓬𝓮𝓽𝓽𝓲", "𝓖𝓣𝓐 "),
+            ("ＧＴＡ６ＶＥＲＣＥＴＴＩ", "ＧＴＡ６"),
+            ("ɢᴛᴀ ᴠɪ ᴠᴇʀᴄᴇᴛᴛɪ", "ɢᴛᴀ "),
+            ("GTA VI ✨ Vercetti", "GTA "),
+            ("👨‍👩‍👧🅶🆃🅰 🆅🅸", "👨‍👩‍👧🅶🆃🅰"),
+        ] {
+            let planned = one_cluster(name, f32::from(ten_per_character(name)));
+            // Room for four characters and a 10px ellipsis, with a few pixels to spare.
+            let fitted = fit(&planned, px(0.), px(10.), px(53.), ten_per_character);
+            assert_eq!(fitted.whole, 0, "{name}");
+            let (len, width) = fitted
+                .part
+                .unwrap_or_else(|| panic!("{name}: nothing kept"));
+            assert_eq!(&name[..len], kept, "{name}");
+            assert_eq!(width, px(40.), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_family_emoji_is_kept_or_dropped_whole() {
+        let name = "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧";
+        let planned = one_cluster(name, 30.);
+        let fitted = fit(&planned, px(0.), px(10.), px(25.), ten_per_character);
+        let (len, _) = fitted.part.expect("one emoji fits");
+        assert_eq!(&name[..len], "👨‍👩‍👧");
+    }
+
+    #[test]
+    fn a_name_that_fits_is_drawn_whole() {
+        let planned = one_cluster("𝔊𝔗𝔄 𝔙𝔍", 60.);
+        assert_eq!(
+            fit(&planned, px(0.), px(10.), px(70.), ten_per_character),
+            Fit {
+                whole: 1,
+                part: None
+            }
+        );
+    }
+
+    #[test]
+    fn letter_spaced_clusters_are_cut_between_clusters() {
+        let planned: Vec<Cluster> = ["G", "T", "A", " ", "V", "I"]
+            .iter()
+            .enumerate()
+            .map(|(at, letter)| Cluster {
+                text: SharedString::from(*letter),
+                x: px(12. * at as f32),
+                advance: px(12.),
+            })
+            .collect();
+        // Each cluster is 10px of glyph and 2px of letter-spacing; the ellipsis follows the glyph.
+        assert_eq!(
+            fit(&planned, px(2.), px(10.), px(45.), ten_per_character),
+            Fit {
+                whole: 3,
+                part: None
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_ellipsis_when_not_one_character_fits() {
+        let planned = one_cluster("𝔊𝔗𝔄", 30.);
+        assert_eq!(
+            fit(&planned, px(0.), px(10.), px(15.), ten_per_character),
+            Fit {
+                whole: 0,
+                part: None
+            }
+        );
+    }
+
+    /// The interface font's fallback chain (the locale's `--font-primary` families, then the system fallback) finds
+    /// a face with glyphs for Mathematical Alphanumeric Symbols, fullwidth forms and small capitals, also when Arial
+    /// is the only listed family installed. Shaped with the system's DirectWrite.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn interface_fallbacks_cover_decorative_alphabets() {
+        let platform = gpui_platform::current_platform(false);
+        let text_system = Arc::new(gpui::TextSystem::new(platform.text_system()));
+        let layouts = WindowTextSystem::new(text_system.clone());
+        for fallbacks in [
+            crate::intl::font_fallbacks(),
+            gpui::FontFallbacks::from_fonts(vec!["Arial".to_owned()]),
+        ] {
+            let font = Font {
+                family: "Arial".into(),
+                features: super::super::kerning(),
+                fallbacks: Some(fallbacks),
+                weight: FontWeight(500.),
+                style: FontStyle::Normal,
+            };
+            let primary = text_system.resolve_font(&font);
+            for name in ["𝔊𝔗𝔄", "𝐆𝐓𝐀𝟔", "𝓖𝓣𝓐", "𝙂𝙏𝘼", "ＧＴＡ６", "ɢᴛᴀ"]
+            {
+                let line = shape_in(&layouts, name, &font, px(16.), Hsla::black());
+                let glyphs: Vec<_> = line.runs.iter().flat_map(|run| run.glyphs.iter()).collect();
+                assert_eq!(glyphs.len(), name.chars().count(), "{name}");
+                assert!(
+                    glyphs.iter().all(|glyph| glyph.id.0 != 0),
+                    "{name}: a character has no glyph"
+                );
+                assert!(line.width > px(name.chars().count() as f32 * 4.), "{name}");
+            }
+            let math = shape_in(&layouts, "𝔊", &font, px(16.), Hsla::black());
+            assert!(
+                math.runs.iter().all(|run| run.font_id != primary),
+                "Arial has no Fraktur letters: a fallback face draws them"
+            );
+        }
     }
 }

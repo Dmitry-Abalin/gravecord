@@ -36,6 +36,7 @@ pub mod interactions;
 pub mod local_activity;
 pub mod location_metadata;
 pub mod member_list;
+pub mod member_list_sim;
 pub mod members;
 pub mod users;
 pub mod message_kinds;
@@ -756,6 +757,9 @@ pub struct Guild {
     pub alerts_channel: Option<Id>,
     pub premium_tier: u64,
     pub premium_subscription_count: u64,
+    /// `premium_features.additional_sound_slots` (`premiumFeatures.additionalSoundSlots`, module 537975): soundboard
+    /// slots on top of the base eight (`fA` of module 473145).
+    pub additional_sound_slots: u64,
     /// Stage video is available only when the guild's advertised capacity is positive (module 279250).
     pub max_stage_video_channel_users: u64,
     /// `max_video_channel_users`: the video seats of a voice channel (`maxVideoChannelUsers`, `Pd` of module 147036).
@@ -1195,6 +1199,9 @@ impl Guild {
             alerts_channel: id(&properties["safety_alerts_channel_id"])
                 .or_else(|| id(&properties["public_updates_channel_id"])),
             premium_tier: properties["premium_tier"].as_u64().unwrap_or(0),
+            additional_sound_slots: properties["premium_features"]["additional_sound_slots"]
+                .as_u64()
+                .unwrap_or(0),
             premium_subscription_count: value["premium_subscription_count"]
                 .as_u64()
                 .or(properties["premium_subscription_count"].as_u64())
@@ -1274,6 +1281,11 @@ impl Guild {
                 .or_else(|| id(&value["public_updates_channel_id"]));
         }
         self.premium_tier = value["premium_tier"].as_u64().unwrap_or(self.premium_tier);
+        if value.get("premium_features").is_some() {
+            self.additional_sound_slots = value["premium_features"]["additional_sound_slots"]
+                .as_u64()
+                .unwrap_or(0);
+        }
         self.premium_subscription_count = value["premium_subscription_count"]
             .as_u64()
             .unwrap_or(self.premium_subscription_count);
@@ -2870,6 +2882,8 @@ pub struct Stores {
     /// Bookmarks and reminders (`SavedMessagesStore`): (channel, message) to the reminder's `due_at`, `None` for a
     /// plain bookmark.
     pub saved: HashMap<(Id, Id), Option<String>>,
+    /// Bookmark IDs arrive without a channel in the saved message index.
+    pub bookmark_ids: HashSet<Id>,
     /// Interactions in flight, the modal asked for and what was chosen on components (`InteractionStore`).
     pub interactions: interactions::InteractionStore,
     pub guild_settings: guild_settings::GuildSettingsStore,
@@ -3334,6 +3348,7 @@ impl Stores {
                 if let (Some(channel), Some(message)) =
                     (id(&data["channel_id"]), id(&data["message_id"]))
                 {
+                    self.bookmark_ids.remove(&message);
                     self.saved.remove(&(channel, message));
                 }
             }
@@ -4527,15 +4542,30 @@ impl Stores {
         if let (Some(channel), Some(message)) =
             (id(&save_data["channel_id"]), id(&save_data["message_id"]))
         {
+            self.bookmark_ids.remove(&message);
             self.saved
                 .insert((channel, message), text(&save_data["due_at"]));
         }
     }
 
-    /// `GET /users/@me/saved-messages?bookmark_ids=true`: `{results: [{message, save_data}], bookmark_ids}`.
+    /// The saved index carries full reminders and only the IDs of bookmarks.
     pub fn load_saved(&mut self, body: &Value) {
+        if body["fetch_failed"] == true {
+            return;
+        }
         self.saved.clear();
-        for entry in body["results"].as_array().into_iter().flatten() {
+        self.bookmark_ids = body["bookmark_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(id)
+            .collect();
+        for entry in body["reminders"]
+            .as_array()
+            .or_else(|| body["results"].as_array())
+            .into_iter()
+            .flatten()
+        {
             self.save(&entry["save_data"]);
             if entry["message"].is_object() {
                 self.merge_message_users(&entry["message"]);
@@ -6179,6 +6209,24 @@ mod tests {
     }
 
     #[test]
+    fn premium_features_carry_the_extra_sound_slots() {
+        let mut stores = super::Stores::default();
+        stores.dispatch(
+            "GUILD_CREATE",
+            &serde_json::json!({"id": "5", "name": "g", "channels": [],
+                "premium_features": {"features": [], "additional_sound_slots": 16}}),
+        );
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 16);
+        stores.dispatch("GUILD_UPDATE", &serde_json::json!({"id": "5", "name": "g"}));
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 16);
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "g", "premium_features": null}),
+        );
+        assert_eq!(stores.guild(5).unwrap().additional_sound_slots, 0);
+    }
+
+    #[test]
     fn guild_update_sets_preserves_and_clears_banner() {
         let mut stores = super::Stores::default();
         stores.dispatch(
@@ -6533,6 +6581,7 @@ mod tests {
                 .collect(),
             premium_tier: 0,
             premium_subscription_count: 0,
+            additional_sound_slots: 0,
             max_stage_video_channel_users: 0,
             max_video_channel_users: 0,
             max_members: None,
@@ -8046,6 +8095,22 @@ mod tests {
         }))
         .expect("attachment");
         assert_eq!(attachment.content_scan_version(), Some(2));
+    }
+
+    #[test]
+    fn saved_index_accepts_plain_ids_and_reminders() {
+        let mut stores = Stores::default();
+        stores.load_saved(&json!({
+            "bookmark_ids": ["12", "13"],
+            "reminders": [{"save_data": {"channel_id": "9", "message_id": "13", "due_at": "due"}}]
+        }));
+        assert!(stores.bookmark_ids.contains(&12));
+        assert!(!stores.bookmark_ids.contains(&13));
+        assert_eq!(stores.saved[&(9, 13)].as_deref(), Some("due"));
+        stores.load_saved(&json!({"fetch_failed": true}));
+        assert!(stores.bookmark_ids.contains(&12));
+        stores.load_saved(&json!({"bookmark_ids": [], "reminders": []}));
+        assert!(stores.bookmark_ids.is_empty() && stores.saved.is_empty());
     }
 
     #[test]

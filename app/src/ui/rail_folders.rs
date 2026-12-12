@@ -436,18 +436,21 @@ impl Root {
                 .want(format!("guild:{id}"), super::guild_icon_url(id, hash));
         }
         let selected = self.guild == Some(id) && !self.in_favorites();
-        let counts = self.guild_rail_counts(guild);
+        let counts = self.guild_rail_counts_as(guild, false);
         let row_key = format!("guild-{id}");
-        let hovered = motion::hovered(motion::rail::hover_key(&row_key));
-        motion::rail::pill_pose(
-            &row_key,
-            motion::rail::Mark::of(selected, hovered, counts.unread),
-        );
-        motion::badges::frame_with_tone(
-            motion::key(&("rail-badge", id)),
-            counts.mentions,
-            counts.high_mentions == 0,
-        );
+        // Not drawn: they move by the clock and ask for no frame.
+        motion::unseen(|| {
+            let hovered = motion::hovered(motion::rail::hover_key(&row_key));
+            motion::rail::pill_pose(
+                &row_key,
+                motion::rail::Mark::of(selected, hovered, counts.unread),
+            );
+            motion::badges::frame_with_tone(
+                motion::key(&("rail-badge", id)),
+                counts.mentions,
+                counts.high_mentions == 0,
+            );
+        });
     }
 
     pub(super) fn rail_entries(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

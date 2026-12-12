@@ -1004,15 +1004,18 @@ impl Root {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .border_l_1()
-                    .border_t_1()
-                    .rounded_tl(px(12.))
-                    .border_color(color("--background-mod-subtle")),
-            )
+            // A floating-panel theme draws the list's border round its panel (`crate::ui::theme_panel`).
+            .when(super::theme_layout().is_none(), |sidebar| {
+                sidebar.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_l_1()
+                        .border_t_1()
+                        .rounded_tl(px(12.))
+                        .border_color(color("--background-mod-subtle")),
+                )
+            })
             .child(div().flex_none().h(px(1.)))
             .child(
                 div()

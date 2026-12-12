@@ -161,11 +161,45 @@ impl<T> Slots<T> {
 /// banded integer pass (6 ms for a 2560x1440 picture against 92 ms for `to_rgba` plus a byte swap, so a 60 fps stream
 /// is no longer cut to about 11 pictures a second here).
 pub(super) fn render_image(picture: &dc_media::Picture) -> Option<Arc<RenderImage>> {
-    let bgra = picture.to_bgra()?;
+    render_image_mirrored(picture, false)
+}
+
+/// [`render_image`], flipped left to right when `mirror` is set (our own camera's preview, see [`mirrored`]).
+pub(super) fn render_image_mirrored(
+    picture: &dc_media::Picture,
+    mirror: bool,
+) -> Option<Arc<RenderImage>> {
+    let mut bgra = picture.to_bgra()?;
+    if mirror {
+        mirror_rows(&mut bgra, picture.width as usize);
+    }
     let buffer = image::RgbaImage::from_raw(picture.width, picture.height, bgra)?;
     Some(Arc::new(
         RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
     ))
+}
+
+// ---- mirroring ----
+
+/// Whether the pictures of `key` are drawn mirrored. The official client mirrors our own camera wherever it shows it
+/// to us: the call tile (`mirror: user.id === currentUserId`, module 83982), the focused participant (`mirror` when it
+/// is us with video on, module 806911), the Voice & Video preview (`.camera_3LYQ5J { transform: scaleX(-1) }`) and the
+/// camera preview modal (`.camera_xC6zgi`, the same transform). It has no setting for it; EquiTweaks' "No Mirrored
+/// Camera" (`unmirrored`) turns it off. Nobody else's camera and no stream is mirrored, and the pictures sent to the
+/// call never are: this is applied to what is drawn only.
+pub(super) fn mirrored(key: Key, me: Option<u64>, unmirrored: bool) -> bool {
+    !unmirrored && me == Some(key.0) && key.1 == VideoSource::Camera
+}
+
+/// Flips 4-byte pixels left to right, row by row, in place. `width` is pixels per row.
+pub(super) fn mirror_rows(pixels: &mut [u8], width: usize) {
+    if width < 2 {
+        return;
+    }
+    for row in pixels.chunks_exact_mut(width * 4) {
+        let (row, _) = row.as_chunks_mut::<4>();
+        row.reverse();
+    }
 }
 
 /// [`render_image`] for samples in `colour` (what the stream's SPS declares), at most `fit` (width, height) in pixels:
@@ -865,6 +899,48 @@ mod tests {
         };
         assert!(window.hides((0., 0., 1000., 700.)));
         assert!(!window.hides((0., 0., 1001., 700.)));
+    }
+
+    #[test]
+    fn only_our_own_camera_is_mirrored_and_the_switch_turns_it_off() {
+        let me = Some(7);
+        assert!(mirrored((7, VideoSource::Camera), me, false));
+        assert!(!mirrored((7, VideoSource::Camera), me, true));
+        // Someone else's camera, our own stream, a stream of someone else, and before we know who we are.
+        assert!(!mirrored((8, VideoSource::Camera), me, false));
+        assert!(!mirrored((7, VideoSource::Stream(7)), me, false));
+        assert!(!mirrored((8, VideoSource::Stream(8)), me, false));
+        assert!(!mirrored((7, VideoSource::Camera), None, false));
+    }
+
+    #[test]
+    fn mirroring_flips_each_row_and_twice_is_the_original() {
+        // 3x2 pixels, each pixel's bytes tagged with its (column, row).
+        let original: Vec<u8> = (0..2u8)
+            .flat_map(|row| (0..3u8).flat_map(move |col| [col, row, 100 + col, 255]))
+            .collect();
+        let mut pixels = original.clone();
+        mirror_rows(&mut pixels, 3);
+        let first_row: Vec<u8> = pixels[..12].to_vec();
+        assert_eq!(first_row, [2, 0, 102, 255, 1, 0, 101, 255, 0, 0, 100, 255]);
+        assert_eq!(&pixels[12..16], &[2, 1, 102, 255]);
+        mirror_rows(&mut pixels, 3);
+        assert_eq!(pixels, original);
+        // One pixel wide is its own mirror.
+        let mut narrow = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        mirror_rows(&mut narrow, 1);
+        assert_eq!(narrow, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_mirrored_preview_image_is_the_picture_flipped() {
+        let picture =
+            dc_media::Picture::rgba(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
+        let plain = render_image(&picture).unwrap();
+        let flipped = render_image_mirrored(&picture, true).unwrap();
+        let (plain, flipped) = (plain.as_bytes(0).unwrap(), flipped.as_bytes(0).unwrap());
+        assert_eq!(&plain[..4], &flipped[4..8]);
+        assert_eq!(&plain[4..8], &flipped[..4]);
     }
 
     #[test]

@@ -77,12 +77,38 @@ impl Rewrite {
     }
 }
 
-/// The CDN link an emoji is sent as: `IconUtils.getEmojiURL` with `size`, `name` and `lossless` set.
-pub(crate) fn emoji_link(id: u64, animated: bool, size: u32, name: &str) -> String {
+/// `url.searchParams.set("name", name)`: `URLSearchParams` writes the value form-encoded (a space is `+`).
+fn name_param(name: &str) -> String {
+    url::form_urlencoded::byte_serialize(name.as_bytes()).collect()
+}
+
+/// Which listener rewrites an emoji: `preSend` moves an animated emoji's link to `.gif`, `preEdit` keeps the `.webp`
+/// that `IconUtils.getEmojiURL` gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listener {
+    Send,
+    Edit,
+}
+
+/// The CDN link an emoji is sent as: `IconUtils.getEmojiURL({ id, animated, size })` (module 486020: `.webp`, with
+/// `&animated=true` for an animated one), then `size`, `name` and `lossless` set on its query. `preSend` also turns an
+/// animated emoji's `.webp` into `.gif`.
+pub(crate) fn emoji_link(
+    id: u64,
+    animated: bool,
+    size: u32,
+    name: &str,
+    listener: Listener,
+) -> String {
+    let ext = if animated && listener == Listener::Send {
+        "gif"
+    } else {
+        "webp"
+    };
     let animated = if animated { "&animated=true" } else { "" };
     format!(
-        "https://cdn.discordapp.com/emojis/{id}.webp?size={size}{animated}&name={}&lossless=true",
-        crate::plugins::encode_query_component(name)
+        "https://cdn.discordapp.com/emojis/{id}.{ext}?size={size}{animated}&name={}&lossless=true",
+        name_param(name)
     )
 }
 
@@ -92,7 +118,7 @@ pub(crate) fn sticker_link(id: u64, gif: bool, size: u32, name: &str) -> String 
     let ext = if gif { "gif" } else { "png" };
     format!(
         "https://media.discordapp.net/stickers/{id}.{ext}?size={size}&name={}&lossless=true",
-        crate::plugins::encode_query_component(name)
+        name_param(name)
     )
 }
 
@@ -145,6 +171,7 @@ pub(crate) fn rewrite_emoji(
     hyperlinks: bool,
     hyperlink_text: &str,
     size: u32,
+    listener: Listener,
     lookup: impl Fn(u64) -> Option<EmojiInfo>,
 ) -> Rewrite {
     let mut out = String::with_capacity(content.len());
@@ -165,7 +192,7 @@ pub(crate) fn rewrite_emoji(
         if info.usable {
             continue;
         }
-        let url = emoji_link(id, info.animated, size, &info.name);
+        let url = emoji_link(id, info.animated, size, &info.name, listener);
         let label = hyperlink_label(hyperlink_text, &info.name);
         let link = if hyperlinks {
             hyperlink(&label, &url)
@@ -291,6 +318,61 @@ pub(crate) fn emoji_name(store: Option<String>, query: Option<String>) -> String
         .unwrap_or_else(|| "FakeNitroEmoji".to_owned())
 }
 
+/// `getStickerLink` without the name: the link `makeAnimatedStickerFile` fetches an APNG sticker from.
+pub(crate) fn sticker_fetch_link(id: u64, size: u32) -> String {
+    format!("https://media.discordapp.net/stickers/{id}.png?size={size}")
+}
+
+/// `makeAnimatedStickerFile`: every frame of an APNG sticker, composited by its blend and dispose ops, drawn on a
+/// `resolution` square canvas from the top left corner at `resolution / max(width, height)`, and written as a looping
+/// GIF whose fully transparent pixels stay transparent. A still PNG gives one frame. `None` when the bytes are not a
+/// PNG.
+pub(crate) fn apng_to_gif(bytes: &[u8], resolution: u32) -> Option<Vec<u8>> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::codecs::png::PngDecoder;
+    use image::imageops::{self, FilterType};
+    use image::{AnimationDecoder, DynamicImage, Frame, ImageDecoder, RgbaImage};
+
+    if resolution == 0 {
+        return None;
+    }
+    let decoder = PngDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let frames: Vec<Frame> = if decoder.is_apng().ok()? {
+        decoder.apng().ok()?.into_frames().collect_frames().ok()?
+    } else {
+        vec![Frame::new(
+            DynamicImage::from_decoder(decoder).ok()?.into_rgba8(),
+        )]
+    };
+    let scale = resolution as f32 / width.max(height) as f32;
+    let scaled_width = ((width as f32 * scale).round() as u32).clamp(1, resolution);
+    let scaled_height = ((height as f32 * scale).round() as u32).clamp(1, resolution);
+    let mut out = Vec::new();
+    {
+        let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
+        encoder.set_repeat(Repeat::Infinite).ok()?;
+        for frame in frames {
+            let delay = frame.delay();
+            let scaled = imageops::resize(
+                frame.buffer(),
+                scaled_width,
+                scaled_height,
+                FilterType::Triangle,
+            );
+            let mut canvas = RgbaImage::new(resolution, resolution);
+            imageops::replace(&mut canvas, &scaled, 0, 0);
+            encoder
+                .encode_frame(Frame::from_parts(canvas, 0, 0, delay))
+                .ok()?;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,17 +387,32 @@ mod tests {
 
     #[test]
     fn the_cdn_links_carry_their_size_name_and_lossless_flag() {
+        // `preSend` sends an animated emoji as `.gif`; `preEdit` keeps `getEmojiURL`'s `.webp`.
         assert_eq!(
-            emoji_link(123, true, 48, "party blob"),
-            "https://cdn.discordapp.com/emojis/123.webp?size=48&animated=true&name=party%20blob&lossless=true"
+            emoji_link(123, true, 48, "party_blob", Listener::Send),
+            "https://cdn.discordapp.com/emojis/123.gif?size=48&animated=true&name=party_blob&lossless=true"
         );
+        assert_eq!(
+            emoji_link(123, true, 48, "party_blob", Listener::Edit),
+            "https://cdn.discordapp.com/emojis/123.webp?size=48&animated=true&name=party_blob&lossless=true"
+        );
+        assert_eq!(
+            emoji_link(124, false, 48, "bbaka", Listener::Send),
+            "https://cdn.discordapp.com/emojis/124.webp?size=48&name=bbaka&lossless=true"
+        );
+        // `URLSearchParams` form-encodes the name: a space is `+`, `~` and `'` are escaped, `*` is kept.
         assert_eq!(
             sticker_link(456, true, 160, "cat wave"),
-            "https://media.discordapp.net/stickers/456.gif?size=160&name=cat%20wave&lossless=true"
+            "https://media.discordapp.net/stickers/456.gif?size=160&name=cat+wave&lossless=true"
         );
         assert_eq!(
-            sticker_link(456, false, 512, "cat"),
-            "https://media.discordapp.net/stickers/456.png?size=512&name=cat&lossless=true"
+            sticker_link(456, false, 512, "cat's ~*"),
+            "https://media.discordapp.net/stickers/456.png?size=512&name=cat%27s+%7E*&lossless=true"
+        );
+        // The name reads back as it was written.
+        assert_eq!(
+            link_name(&sticker_link(456, false, 160, "cat wave")).as_deref(),
+            Some("cat wave")
         );
     }
 
@@ -331,6 +428,7 @@ mod tests {
             true,
             "{{NAME}}",
             48,
+            Listener::Send,
             lookup,
         );
         assert!(rewrite.faked);
@@ -339,7 +437,7 @@ mod tests {
             "hi [wave](https://cdn.discordapp.com/emojis/1.webp?size=48&name=wave&lossless=true) there <a:dance:2> <:unknown:9>"
         );
         // No hyperlink: the bare URL.
-        let bare = rewrite_emoji("<:wave:1>", false, "{{NAME}}", 64, lookup);
+        let bare = rewrite_emoji("<:wave:1>", false, "{{NAME}}", 64, Listener::Send, lookup);
         assert_eq!(
             bare.content,
             "https://cdn.discordapp.com/emojis/1.webp?size=64&name=wave&lossless=true"
@@ -349,7 +447,14 @@ mod tests {
     #[test]
     fn an_escaped_token_and_one_of_an_unknown_id_stay_as_written() {
         let lookup = |id: u64| (id == 1).then(|| info("wave", false, false));
-        let rewrite = rewrite_emoji(r"\<:wave:1> <:wave:2>", true, "{{NAME}}", 48, lookup);
+        let rewrite = rewrite_emoji(
+            r"\<:wave:1> <:wave:2>",
+            true,
+            "{{NAME}}",
+            48,
+            Listener::Edit,
+            lookup,
+        );
         assert_eq!(rewrite.content, r"\<:wave:1> <:wave:2>");
         assert!(!rewrite.faked);
     }
@@ -466,5 +571,52 @@ mod tests {
         );
         assert_eq!(emoji_name(None, None), "FakeNitroEmoji");
         assert_eq!(emoji_name(Some("a".to_owned()), Some("b".to_owned())), "a");
+    }
+
+    /// Two 4x2 frames (red, then blue), 100 ms each, as an APNG.
+    fn two_frame_apng() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 4, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(2, 0).expect("animated");
+            encoder.set_frame_delay(1, 10).expect("delay");
+            let mut writer = encoder.write_header().expect("header");
+            for colour in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
+                let data: Vec<u8> = colour.iter().copied().cycle().take(4 * 2 * 4).collect();
+                writer.write_image_data(&data).expect("frame");
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn an_apng_sticker_becomes_a_looping_gif_at_the_sticker_size() {
+        use image::AnimationDecoder;
+        let gif = apng_to_gif(&two_frame_apng(), 8).expect("converted");
+        assert!(gif.starts_with(b"GIF89a"));
+        let frames = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&gif))
+            .expect("a gif")
+            .into_frames()
+            .collect_frames()
+            .expect("frames");
+        assert_eq!(frames.len(), 2);
+        for (frame, colour) in frames.iter().zip([[255u8, 0, 0], [0, 0, 255]]) {
+            let buffer = frame.buffer();
+            assert_eq!(buffer.dimensions(), (8, 8));
+            // The 4x2 picture fills the top 8x4 of the canvas; the rest is transparent.
+            let top = buffer.get_pixel(1, 1).0;
+            assert_eq!(&top[..3], &colour, "{top:?}");
+            assert_eq!(top[3], 255);
+            assert_eq!(buffer.get_pixel(1, 6).0[3], 0);
+            let (num, den) = frame.delay().numer_denom_ms();
+            assert_eq!(num / den, 100);
+        }
+        assert!(apng_to_gif(b"not a png", 160).is_none());
+        assert_eq!(
+            sticker_fetch_link(8, 160),
+            "https://media.discordapp.net/stickers/8.png?size=160"
+        );
     }
 }

@@ -461,6 +461,22 @@ impl Root {
         self.start_local_send(channel, content, Vec::new(), None, Vec::new());
     }
 
+    /// [`Root::start_local_text`] that gives back the message's nonce, which its end is reported by; nothing when no
+    /// message was made.
+    pub(super) fn start_local_text_nonce(
+        &mut self,
+        channel: Id,
+        content: String,
+    ) -> Option<String> {
+        let nonce = crate::net::nonce();
+        let parts = Parts {
+            content,
+            ..Parts::default()
+        };
+        self.send_with_nonce(channel, nonce.clone(), parts)
+            .map(|_| nonce)
+    }
+
     /// A GIF's page address from the picker, sent with the composer's context (`chat_input`), as
     /// TRAFFIC/gif-send.json records it.
     pub(super) fn start_local_gif(&mut self, channel: Id, content: String) {
@@ -695,6 +711,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.forward_send_ended(nonce, matches!(outcome, Outcome::Sent(_)), cx);
+        self.group_dm_invite_send_ended(nonce, matches!(outcome, Outcome::Sent(_)), cx);
         let resolved = self
             .send_ui
             .id_of_nonce_in_channel(channel, nonce)
@@ -826,6 +843,7 @@ impl Root {
         }
         for nonce in waiting_nonces {
             self.forward_send_ended(&nonce, false, cx);
+            self.group_dm_invite_send_ended(&nonce, false, cx);
         }
         // Polls, forwards and inventory sends never get a notice; the composer sends none of them.
         match send_policy::followup(failure, false) {

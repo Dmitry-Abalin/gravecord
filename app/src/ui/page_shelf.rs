@@ -10,7 +10,9 @@
 //! never drawn. Logging out removes the folder. Nothing here logs a message, a channel or an account.
 //!
 //! The page drawn from here leaves the channel's window stale, as READY leaves every window: the open asks the
-//! server, and its answer replaces the page under the same scroll position (`restore_scroll_anchor`).
+//! server, and its answer replaces the page under the same scroll position (`restore_scroll_anchor`). It is drawn
+//! only with everything the gateway brought the channel since, and only when that is all the channel holds
+//! (`page_tail`): otherwise the open waits for the server's page.
 
 use super::Root;
 use dc_state::Id;
@@ -257,6 +259,26 @@ impl Shelf {
         Some(page)
     }
 
+    /// The channels `account` has a page kept of.
+    pub(crate) fn kept(&mut self, account: u64) -> Vec<u64> {
+        let index = self.index();
+        if index.account != account {
+            return Vec::new();
+        }
+        index.entries.iter().map(|(channel, _)| *channel).collect()
+    }
+
+    /// Removes the page kept of `channel`.
+    pub(crate) fn remove(&mut self, channel: u64) {
+        let index = self.index();
+        let before = index.entries.len();
+        index.entries.retain(|(known, _)| *known != channel);
+        if index.entries.len() != before {
+            let _ = std::fs::remove_file(page_file(&self.dir, channel));
+            self.write_index();
+        }
+    }
+
     /// Removes every kept page.
     pub(crate) fn clear(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -304,6 +326,22 @@ pub(crate) fn save(account: Option<u64>, channel: u64, page: &Value) {
 pub(crate) fn load(account: Option<u64>, channel: u64) -> Option<Value> {
     let account = account?;
     with_shelf(|shelf| shelf.get(account, channel)).flatten()
+}
+
+/// The channels with a page kept for `account`.
+pub(crate) fn kept_channels(account: Option<u64>) -> Vec<u64> {
+    let Some(account) = account else {
+        return Vec::new();
+    };
+    with_shelf(|shelf| shelf.kept(account)).unwrap_or_default()
+}
+
+/// Removes the page kept of `channel`, off the UI thread.
+pub(crate) fn remove(channel: u64) {
+    if !super::start_cache::enabled() {
+        return;
+    }
+    std::thread::spawn(move || with_shelf(|shelf| shelf.remove(channel)));
 }
 
 /// Logging out removes every kept page.
@@ -368,9 +406,9 @@ pub(crate) fn apply_kept_page(stores: &mut dc_state::Stores, channel: Id, page: 
 }
 
 impl Root {
-    /// Draws `channel`'s kept page when nothing of it is loaded, before its page is asked for. A page holding a link
-    /// that has expired or expires within the hour is not drawn (`open_channel_messages` clears such pages too).
-    /// Returns whether a page was drawn.
+    /// Draws `channel`'s kept page when nothing of it is loaded, before its page is asked for, with what the gateway
+    /// brought it since (`page_tail::draw`). A page holding a link that has expired or expires within the hour is not
+    /// drawn (`open_channel_messages` clears such pages too). Returns whether a page was drawn.
     pub(super) fn paint_kept_page(&mut self, channel: Id) -> bool {
         // Only a channel never loaded in this run: what it holds came from the gateway alone, if anything.
         let loaded = self
@@ -381,24 +419,24 @@ impl Root {
         if loaded {
             return false;
         }
+        let Some(tail) = self.page_tails.usable(channel) else {
+            return false;
+        };
         let account = self.stores.current_user.as_ref().map(|me| me.id);
         let Some(page) = load(account, channel) else {
             return false;
         };
-        apply_kept_page(&mut self.stores, channel, &page);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
-        let expiring = self.stores.messages.get(&channel).is_some_and(|messages| {
-            messages
-                .iter()
-                .any(|message| super::cdn::message_links_expiring(message, now))
+        let expiring = page.as_array().into_iter().flatten().any(|message| {
+            dc_state::Message::from_value(message)
+                .is_some_and(|message| super::cdn::message_links_expiring(&message, now))
         });
         if expiring {
-            self.stores.clear_messages(channel);
             return false;
         }
-        true
+        super::page_tail::draw(&mut self.stores, channel, &page, tail)
     }
 }
 

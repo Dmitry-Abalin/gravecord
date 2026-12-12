@@ -5,8 +5,9 @@
 //!
 //! A page is held here, never put in the stores, until the channel's `LoadMessages` claims it, so a channel that is
 //! only hovered costs nothing in the view. One that nobody claims is dropped after [`HELD_FOR`]. A page held longer
-//! than [`FRESH_FOR`], or one an edit, a deletion or a reaction of its channel arrived for while it was held
-//! ([`WarmPages::stale`]), is still drawn at once, and the server is asked again behind it, as a cached page is.
+//! than [`FRESH_FOR`] is still drawn at once, and the server is asked again behind it, as a cached page is. One an
+//! edit, a deletion, a reaction or a new gateway session came for since it was asked for ([`WarmPages::stale`]) is
+//! not drawn: it misses that change, and the open asks the server.
 
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -33,7 +34,6 @@ enum State {
         page: Value,
         started_ms: u64,
         at: Instant,
-        stale: bool,
     },
 }
 
@@ -44,6 +44,8 @@ struct Entry {
     started: Instant,
     state: State,
     abort: Option<tokio::task::AbortHandle>,
+    /// A change of the channel came since the page was asked for: the page may miss it.
+    stale: bool,
 }
 
 /// What asking ahead for a channel's page does.
@@ -62,9 +64,9 @@ pub(crate) enum Claim {
     Wait,
     /// The page is in and current: delivered now, no request.
     Deliver { page: Value, started_ms: u64 },
-    /// The page is in but may miss changes: delivered now, and the server asked again behind it.
+    /// The page is in but old: delivered now, and the server asked again behind it.
     DeliverThenFetch { page: Value, started_ms: u64 },
-    /// Nothing was asked ahead: ask the server.
+    /// Nothing usable was asked ahead: ask the server.
     Fetch,
 }
 
@@ -103,15 +105,19 @@ impl WarmPages {
             return Warm::Skip;
         }
         if let Some(index) = self.position(channel) {
-            match &self.entries[index].state {
-                State::InFlight { .. } => return Warm::Skip,
-                State::Held { at, stale, .. }
-                    if !*stale && now.saturating_duration_since(*at) <= FRESH_FOR =>
+            let entry = &self.entries[index];
+            match &entry.state {
+                State::InFlight { .. } if !entry.stale => return Warm::Skip,
+                State::Held { at, .. }
+                    if !entry.stale && now.saturating_duration_since(*at) <= FRESH_FOR =>
                 {
                     return Warm::Skip;
                 }
-                State::Held { .. } => {
-                    self.remove(index);
+                State::InFlight { claimed: true } => return Warm::Skip,
+                _ => {
+                    if let Some(abort) = self.remove(index).abort {
+                        abort.abort();
+                    }
                 }
             }
         }
@@ -142,6 +148,7 @@ impl WarmPages {
             started: now,
             state: State::InFlight { claimed: false },
             abort: None,
+            stale: false,
         });
         Warm::Start { seq: self.seq }
     }
@@ -163,14 +170,15 @@ impl WarmPages {
             *claimed = true;
             return Claim::Wait;
         }
-        match self.remove(index).state {
+        let entry = self.remove(index);
+        match entry.state {
+            State::Held { .. } if entry.stale => Claim::Fetch,
             State::Held {
                 page,
                 started_ms,
                 at,
-                stale,
             } => {
-                if !stale && now.saturating_duration_since(at) <= FRESH_FOR {
+                if now.saturating_duration_since(at) <= FRESH_FOR {
                     Claim::Deliver { page, started_ms }
                 } else {
                     Claim::DeliverThenFetch { page, started_ms }
@@ -198,7 +206,6 @@ impl WarmPages {
             page,
             started_ms,
             at: now,
-            stale: false,
         };
         self.entries[index].abort = None;
         let held: Vec<usize> = self
@@ -232,23 +239,20 @@ impl WarmPages {
         matches!(self.remove(index).state, State::InFlight { claimed: true })
     }
 
-    /// Something changed in `channel` that a held page of it does not show (an edit, a deletion, a reaction).
+    /// Something changed in `channel` that a page of it asked for before may not show (an edit, a deletion, a
+    /// reaction).
     pub(crate) fn stale(&mut self, channel: u64) {
         for entry in &mut self.entries {
-            if entry.channel == channel
-                && let State::Held { stale, .. } = &mut entry.state
-            {
-                *stale = true;
+            if entry.channel == channel {
+                entry.stale = true;
             }
         }
     }
 
-    /// The gateway dropped or started a new session: every held page may miss changes.
+    /// The gateway dropped or started a new session: every page asked for may miss changes.
     pub(crate) fn all_stale(&mut self) {
         for entry in &mut self.entries {
-            if let State::Held { stale, .. } = &mut entry.state {
-                *stale = true;
-            }
+            entry.stale = true;
         }
     }
 
@@ -384,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn an_old_or_changed_page_is_drawn_and_asked_for_again() {
+    fn an_old_page_is_drawn_and_asked_for_again_and_a_changed_one_is_not_drawn() {
         let now = Instant::now();
         let mut warm = WarmPages::default();
         let Warm::Start { seq } = warm.warm(5, now) else {
@@ -404,7 +408,21 @@ mod tests {
         };
         warm.arrived(seq, page("2"), 0, now);
         warm.stale(6);
-        assert!(matches!(warm.claim(6, now), Claim::DeliverThenFetch { .. }));
+        assert_eq!(warm.claim(6, now), Claim::Fetch);
+        // A change while the page is on its way: the answer may predate it.
+        let Warm::Start { seq } = warm.warm(7, now) else {
+            panic!("asked");
+        };
+        warm.stale(7);
+        warm.arrived(seq, page("4"), 0, now);
+        assert_eq!(warm.claim(7, now), Claim::Fetch);
+        // A new gateway session: every page asked for may miss changes, and is asked for again on the next press.
+        let Warm::Start { seq } = warm.warm(9, now) else {
+            panic!("asked");
+        };
+        warm.arrived(seq, page("5"), 0, now);
+        warm.all_stale();
+        assert!(matches!(warm.warm(9, now), Warm::Start { .. }));
         // A page held past `HELD_FOR` is dropped.
         let Warm::Start { seq } = warm.warm(8, now) else {
             panic!("asked");

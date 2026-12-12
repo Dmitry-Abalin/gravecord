@@ -63,6 +63,7 @@ mod updater;
 mod upload_flow;
 mod video_clip;
 mod video_container;
+mod video_source;
 mod video_vod;
 mod webauthn;
 mod window_frame;
@@ -494,6 +495,16 @@ static FONT_LOAD_QUEUED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static CORE_FONT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// Runs `work` on `handle`'s runtime and gives up after `limit`. The timer is made inside `block_on`: made on the
+/// calling thread first, it would look for a Tokio reactor that a plain thread (the font loader) does not have.
+fn block_on_within<F: std::future::Future>(
+    handle: &tokio::runtime::Handle,
+    limit: std::time::Duration,
+    work: F,
+) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
+    handle.block_on(async move { tokio::time::timeout(limit, work).await })
+}
+
 /// Waits for the core faces to be registered; on offline cold starts falls back to system fonts
 /// instead of aborting with no window, and marks them for background retry on reconnect.
 pub(crate) fn join_fonts(fonts: &RefCell<Option<std::thread::JoinHandle<Result<()>>>>) {
@@ -846,8 +857,7 @@ fn run() -> Result<()> {
                                 fonts::load_core_paths(&font_client).await
                             }
                         };
-                        font_handle
-                            .block_on(tokio::time::timeout(CORE_FONT_TIMEOUT, fetch))
+                        block_on_within(&font_handle, CORE_FONT_TIMEOUT, fetch)
                             .context("timed out fetching core fonts")??
                     }
                 };
@@ -1251,6 +1261,29 @@ fn write_capture(_: &mut App, _: gpui::AnyWindowHandle, _: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timed_fetch_from_a_plain_thread_needs_no_reactor_of_its_own() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (done, gave_up) = std::thread::spawn(move || {
+            let done = block_on_within(&handle, std::time::Duration::from_secs(5), async { 7 });
+            let gave_up = block_on_within(
+                &handle,
+                std::time::Duration::from_millis(20),
+                std::future::pending::<()>(),
+            );
+            (done, gave_up)
+        })
+        .join()
+        .expect("the font loader thread must not panic");
+        assert_eq!(done.ok(), Some(7));
+        assert!(gave_up.is_err());
+    }
 
     #[test]
     fn a_panic_entry_says_when_where_and_which_build() {

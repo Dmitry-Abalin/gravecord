@@ -4,6 +4,7 @@
 //! icon, and the profile panel asks "Show Profile?" (`b33pLD`, `8F+WNz`, `UJKH/l`) before it shows them.
 
 use super::chat_notices::{Alert, Then};
+use super::guild_join::{lurker_join_write, source};
 use super::{Root, avatar_source, color, icon};
 use crate::parity::Parity;
 use dc_state::{Channel, Id, Message, permissions};
@@ -653,15 +654,6 @@ pub(crate) fn lurker_popout_title(kind: LurkerPopoutKind) -> &'static str {
     }
 }
 
-pub(crate) fn join_lurked_guild_request(guild_id: Id) -> crate::net::Request {
-    crate::net::Request::Rest {
-        key: Some(format!("lurker:join:{guild_id}")),
-        method: reqwest::Method::PUT,
-        route: format!("/guilds/{guild_id}/members/@me?lurker=false"),
-        body: Some(serde_json::json!({})),
-    }
-}
-
 impl Root {
     pub(super) fn open_lurker_popout(
         &mut self,
@@ -827,11 +819,12 @@ impl Root {
                                                                 {
                                                                     p.submitting = true;
                                                                 }
-                                                                let _ = this.requests.send(
-                                                                    join_lurked_guild_request(
+                                                                let (key, pending) =
+                                                                    lurker_join_write(
                                                                         guild_id,
-                                                                    ),
-                                                                );
+                                                                        source::CHAT_INPUT_BLOCKER,
+                                                                    );
+                                                                this.send_guild_join(key, pending);
                                                                 cx.notify();
                                                             },
                                                         ))
@@ -943,12 +936,9 @@ mod tests {
         );
         assert_eq!(dc_intl::t("9VLmlZ"), "Join this server");
         assert_eq!(dc_intl::t("2m+Sqk"), "I'm not ready yet");
-        match join_lurked_guild_request(42) {
-            crate::net::Request::Rest { method, route, .. } => {
-                assert_eq!(method, reqwest::Method::PUT);
-                assert_eq!(route, "/guilds/42/members/@me?lurker=false");
-            }
-            _ => panic!("expected Rest request"),
-        }
+        let (key, pending) = lurker_join_write(42, source::CHAT_INPUT_BLOCKER);
+        assert_eq!(key, "lurker:join:42");
+        assert_eq!(pending.method, reqwest::Method::PUT);
+        assert_eq!(pending.route, "/guilds/42/members/@me?lurker=false");
     }
 }

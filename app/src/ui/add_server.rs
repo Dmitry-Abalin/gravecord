@@ -573,7 +573,7 @@ impl Root {
                 match invite_code(&text) {
                     Some(code) => {
                         self.add_server = None;
-                        self.open_invite_accept(code, cx);
+                        self.open_invite_accept(code, super::guild_join::location::JOIN_GUILD, cx);
                     }
                     None => {
                         if let Some(add) = self.add_server.as_mut() {

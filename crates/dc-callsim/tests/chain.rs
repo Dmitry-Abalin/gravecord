@@ -245,3 +245,299 @@ fn repairs_continue_after_an_op_12_moves_the_retransmission_ssrc_mid_stream() {
         sim.connections() == 0
     });
 }
+
+/// The outbound half of the streamer's media path dies (a NAT mapping or a socket stops passing its datagrams) while
+/// the server's reports still reach it. The viewer's picture froze until the share was started again; now the streamer
+/// notices that no transport-wide feedback describes its media, rebinds its socket and the stream comes back.
+#[test]
+fn a_stream_whose_uplink_goes_deaf_comes_back_on_a_fresh_socket() {
+    let sim = Sim::start(
+        Setup {
+            me: 1000,
+            my_session: "test-session".into(),
+            guild: 0,
+            channel: 3003,
+            people: vec![2001, 2002],
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    sim.peer_add("a", false);
+    sim.peer_add("b", false);
+    wait("both participants connect", Duration::from_secs(15), || {
+        sim.peer_connected("a") && sim.peer_connected("b")
+    });
+    sim.peer_stream_start("a", 320, 180, 30, dc_media::sim::Content::Motion);
+    std::thread::sleep(Duration::from_millis(300));
+    sim.peer_watch("b", "a");
+    wait(
+        "b's first picture of a's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("b", "a", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+    // Transport-wide feedback flows before the path breaks.
+    std::thread::sleep(Duration::from_secs(2));
+
+    // The real server sends REMB besides transport-wide feedback; the freeze kept the one and lost the other.
+    sim.set_feedback(Feedback {
+        remb: true,
+        ..Feedback::default()
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let deaf = sim.stream_deafen_uplink("a");
+    assert!(deaf.starts_with("1 "), "{deaf}");
+    // As in the freezes this reproduces: the server's REMB still reaches the stream, its transport-wide feedback stops.
+    std::thread::sleep(Duration::from_millis(500));
+    let before = sim.conn_report("a", true).unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    let during = sim.conn_report("a", true).unwrap();
+    assert!(during.rembs_to > before.rembs_to, "REMB stopped");
+    assert_eq!(during.transport_feedback_to, before.transport_feedback_to);
+    let frozen = sim
+        .peer_summary("b", "a", "stream", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(frozen.pictures, 0, "the stream froze: {}", frozen.line());
+
+    // One stall window (5 s) and the fresh socket's first keyframe.
+    wait("b sees a's stream again", Duration::from_secs(15), || {
+        sim.peer_summary("b", "a", "stream", Duration::from_secs(1))
+            .is_some_and(|summary| summary.pictures >= 5)
+    });
+    let log = sim.log().join("\n");
+    assert!(log.contains("moved to a new address"), "{log}");
+    std::thread::sleep(Duration::from_secs(2));
+    let back = sim
+        .peer_summary("b", "a", "stream", Duration::from_secs(2))
+        .unwrap();
+    assert!(back.fps > 8.0, "{}", back.line());
+
+    sim.peer_leave("a");
+    sim.peer_leave("b");
+    wait("every connection closes", Duration::from_secs(10), || {
+        sim.connections() == 0
+    });
+}
+
+/// The server stops hearing the stream's connection on every socket, a fresh one too: after two fresh sockets the
+/// connection ends as NO_ROUTE, which the app answers by connecting the stream again.
+#[test]
+fn a_stream_that_fresh_sockets_do_not_bring_back_ends_as_no_route() {
+    let sim = Sim::start(
+        Setup {
+            me: 1000,
+            my_session: "test-session".into(),
+            guild: 0,
+            channel: 3004,
+            people: vec![2001, 2002],
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    sim.peer_add("a", false);
+    sim.peer_add("b", false);
+    wait("both participants connect", Duration::from_secs(15), || {
+        sim.peer_connected("a") && sim.peer_connected("b")
+    });
+    sim.peer_stream_start("a", 320, 180, 30, dc_media::sim::Content::Motion);
+    std::thread::sleep(Duration::from_millis(300));
+    sim.peer_watch("b", "a");
+    wait(
+        "b's first picture of a's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("b", "a", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+    std::thread::sleep(Duration::from_secs(2));
+
+    let deaf = sim.stream_deafen_connection("a");
+    assert!(deaf.starts_with("1 "), "{deaf}");
+    let deafened = Instant::now();
+    let ended = |events: &[String]| {
+        events
+            .iter()
+            .any(|line| line.contains("own stream Ended") && line.contains("no route"))
+    };
+    wait("a's stream connection ends as no route", Duration::from_secs(30), || {
+        ended(&sim.peer_events("a"))
+    });
+    // Two fresh sockets first: one stall window, then two more before giving up.
+    let took = deafened.elapsed();
+    assert!(took >= Duration::from_secs(14), "{took:?}");
+    let log = sim.log().join("\n");
+    assert!(log.contains("moved to a new address"), "{log}");
+
+    sim.peer_leave("a");
+    sim.peer_leave("b");
+    wait("every connection closes", Duration::from_secs(10), || {
+        sim.connections() == 0
+    });
+}
+
+/// A long Go Live stream, `SOAK_MINUTES` long (40 by default): every ten seconds it prints what the watcher received
+/// and what the stream connection sent and got feedback for, so a freeze shows where it starts. Ten minutes before
+/// the end the server stops hearing the stream's socket; the stream has to come back on its own. Run it with
+/// `cargo test -p dc-callsim --test chain long_stream_soak -- --ignored --nocapture`.
+#[test]
+#[ignore = "runs for tens of minutes"]
+fn long_stream_soak() {
+    let minutes: u64 = std::env::var("SOAK_MINUTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(40);
+    let sim = Sim::start(
+        Setup {
+            me: 1000,
+            my_session: "test-session".into(),
+            guild: 0,
+            channel: 3005,
+            people: vec![2001, 2002],
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    sim.peer_add("a", false);
+    sim.peer_add("b", false);
+    wait("both participants connect", Duration::from_secs(15), || {
+        sim.peer_connected("a") && sim.peer_connected("b")
+    });
+    sim.peer_stream_start("a", 320, 180, 30, dc_media::sim::Content::Motion);
+    std::thread::sleep(Duration::from_millis(300));
+    sim.peer_watch("b", "a");
+    wait(
+        "b's first picture of a's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("b", "a", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+
+    let started = Instant::now();
+    let total = Duration::from_secs(minutes * 60);
+    let deafen_at = total.saturating_sub(Duration::from_secs(600));
+    let mut deafened = false;
+    let mut frozen_windows = Vec::new();
+    let mut last = 0u64;
+    while started.elapsed() < total {
+        std::thread::sleep(Duration::from_secs(10));
+        let at = started.elapsed();
+        if !deafened && at >= deafen_at {
+            deafened = true;
+            println!("[{:>5} s] {}", at.as_secs(), sim.stream_deafen_uplink("a"));
+        }
+        let summary = sim
+            .peer_summary("b", "a", "stream", Duration::from_secs(10))
+            .unwrap();
+        let report = sim.conn_report("a", true);
+        let heard: u64 = report
+            .as_ref()
+            .map_or(0, |report| report.series.video_in.iter().rev().take(10).sum());
+        let feedback = report.as_ref().map_or(0, |report| report.transport_feedback_to);
+        println!(
+            "[{:>5} s] watcher: {:>4} pictures, {:>5.1} fps, longest gap {:>5} ms | server heard {:>8} video bytes, sent {:>4} feedback reports",
+            at.as_secs(),
+            summary.pictures,
+            summary.fps,
+            summary.longest_gap_ms,
+            heard,
+            feedback.saturating_sub(last),
+        );
+        last = feedback;
+        if summary.pictures == 0 {
+            frozen_windows.push(at.as_secs());
+        }
+    }
+    let log = sim.log().join("\n");
+    assert!(log.contains("moved to a new address"), "{log}");
+    // The one outage costs at most the stall window and the fresh socket's keyframe: two ten-second windows.
+    assert!(frozen_windows.len() <= 1, "frozen windows at {frozen_windows:?}");
+    let tail = sim
+        .peer_summary("b", "a", "stream", Duration::from_secs(10))
+        .unwrap();
+    assert!(tail.fps > 8.0, "{}", tail.line());
+
+    sim.peer_leave("a");
+    sim.peer_leave("b");
+    wait("every connection closes", Duration::from_secs(10), || {
+        sim.connections() == 0
+    });
+}
+
+/// The sharer's stream audio reaches a viewer: the sound goes out on the stream connection's audio SSRC, the op 12
+/// that announces the video names that SSRC, and the viewer plays it. Checked for the first viewer and for one that
+/// starts watching after the sound has already been flowing.
+#[test]
+fn a_viewer_hears_the_stream_audio_of_the_sharer() {
+    let sim = Sim::start(
+        Setup {
+            me: 1000,
+            my_session: "test-session".into(),
+            guild: 0,
+            channel: 3003,
+            people: vec![2001, 2002, 2003],
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    sim.peer_add("a", false);
+    sim.peer_add("b", false);
+    sim.peer_add("c", false);
+    wait(
+        "every participant connects",
+        Duration::from_secs(15),
+        || sim.peer_connected("a") && sim.peer_connected("b") && sim.peer_connected("c"),
+    );
+    let tone = dc_voice::sim::plan(&sim.peer_session("b").unwrap())
+        .share_tone_hz
+        .expect("b's share carries a tone");
+    let heard = |name: &str| {
+        let session = sim.peer_session(name).unwrap();
+        dc_voice::sim::report(&session)
+            .tones
+            .iter()
+            .find(|(hz, _)| *hz == tone)
+            .map_or(0.0, |(_, level)| *level)
+    };
+
+    sim.peer_stream_start("b", 320, 180, 30, dc_media::sim::Content::Motion);
+    std::thread::sleep(Duration::from_millis(300));
+    sim.peer_watch("a", "b");
+    wait(
+        "a's first picture of b's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("a", "b", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+    wait("a hears b's stream audio", Duration::from_secs(10), || {
+        heard("a") > 0.02
+    });
+
+    // c starts watching once b's sound has long been going out.
+    std::thread::sleep(Duration::from_secs(2));
+    sim.peer_watch("c", "b");
+    wait(
+        "c's first picture of b's stream",
+        Duration::from_secs(10),
+        || {
+            sim.peer_summary("c", "b", "stream", Duration::from_secs(60))
+                .is_some_and(|summary| summary.pictures > 0)
+        },
+    );
+    wait("c hears b's stream audio", Duration::from_secs(10), || {
+        heard("c") > 0.02
+    });
+
+    sim.peer_leave("a");
+    sim.peer_leave("b");
+    sim.peer_leave("c");
+    wait("every connection closes", Duration::from_secs(10), || {
+        sim.connections() == 0
+    });
+}

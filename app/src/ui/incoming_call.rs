@@ -185,30 +185,39 @@ pub struct Card {
     origin: (f32, f32),
 }
 
-/// The looping ring: the sound that plays now and its handle.
-#[derive(Default)]
+/// The looping ring: the sound that plays now and its handle. It belongs to the account session it was made in: once
+/// that session ends ([`RingAudio::end`], or [`crate::sounds::end_session`]) it stops and never rings again.
 pub struct RingAudio {
     current: Option<(&'static str, dc_voice::sound::Handle)>,
+    session: u64,
+    ended: bool,
+}
+
+impl Default for RingAudio {
+    fn default() -> Self {
+        Self::for_session(crate::sounds::session())
+    }
+}
+
+impl Drop for RingAudio {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl RingAudio {
+    fn for_session(session: u64) -> Self {
+        Self {
+            current: None,
+            session,
+            ended: false,
+        }
+    }
+
     /// Move to `want`: stop a different sound, start the wanted one, and start it again when it ran out.
     pub fn reconcile(&mut self, want: Option<&'static str>) {
-        let finished = self
-            .current
-            .as_ref()
-            .is_some_and(|(_, handle)| handle.is_finished());
-        let same = self.current.as_ref().map(|(name, _)| *name) == want;
-        if same && !finished {
-            return;
-        }
-        if let Some((_, handle)) = self.current.take() {
-            handle.stop();
-        }
-        if !same {
-            info!(sound = ?want, "ring sound");
-        }
-        if let Some(name) = want {
+        let live = crate::sounds::session();
+        self.reconcile_with(want, live, |name, session| {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|time| time.subsec_nanos())
@@ -219,8 +228,60 @@ impl RingAudio {
             } else {
                 name
             };
-            self.current = crate::sounds::play_ring_loop(played).map(|handle| (name, handle));
+            crate::sounds::play_ring_loop(played, session)
+        });
+    }
+
+    /// [`Self::reconcile`] with the session running now (`live`) and the player of a loop: nothing plays once this
+    /// ring's session is not the running one.
+    fn reconcile_with(
+        &mut self,
+        want: Option<&'static str>,
+        live: u64,
+        play: impl FnOnce(&'static str, u64) -> Option<dc_voice::sound::Handle>,
+    ) {
+        let want = if self.ended || self.session != live {
+            None
+        } else {
+            want
+        };
+        let finished = self
+            .current
+            .as_ref()
+            .is_some_and(|(_, handle)| handle.is_finished());
+        let same = self.current.as_ref().map(|(name, _)| *name) == want;
+        if same && !finished {
+            return;
         }
+        self.stop();
+        if !same {
+            info!(sound = ?want, "ring sound");
+        }
+        if let Some(name) = want {
+            self.current = play(name, self.session).map(|handle| (name, handle));
+        }
+    }
+
+    /// Stops the sound playing now; the next reconcile may start one again.
+    pub fn stop(&mut self) {
+        if let Some((_, handle)) = self.current.take() {
+            handle.stop();
+        }
+    }
+
+    /// The account session ended: the ring stops and stays silent.
+    pub fn end(&mut self) {
+        self.ended = true;
+        self.stop();
+    }
+
+    /// Whether a ring sound is playing (or loading to play).
+    #[cfg(test)]
+    pub fn playing(&self) -> Option<&'static str> {
+        self.current
+            .as_ref()
+            .filter(|(_, handle)| !handle.is_stopped())
+            .map(|(name, _)| *name)
     }
 }
 
@@ -669,8 +730,9 @@ impl Root {
                         .min_w(px(0.))
                         .mb(px(2.))
                         .text_center()
-                        .text_size(px(16.))
-                        .line_height(px(20.))
+                        // `title_dcNks8` at the pinned build: 20px at 24px, weight 600.
+                        .text_size(px(20.))
+                        .line_height(px(24.))
                         .font_weight(gpui::FontWeight(600.))
                         .text_color(color("--text-strong"))
                         .child(card.name.clone()),
@@ -680,8 +742,9 @@ impl Root {
                         .max_w_full()
                         .mb(px(24.))
                         .text_center()
-                        .text_size(px(14.))
-                        .line_height(px(18.))
+                        // `subtitle_dcNks8` at the pinned build: 16px at 20px.
+                        .text_size(px(16.))
+                        .line_height(px(20.))
                         .text_color(color("--text-default"))
                         .child(card.subtitle),
                 )
@@ -1038,6 +1101,82 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dc_voice::sound::Handle;
+    use std::cell::RefCell;
+
+    /// The loops a recorder was asked for: the sound, the session and the handle.
+    type Started = Rc<RefCell<Vec<(&'static str, u64, Handle)>>>;
+
+    /// A player that only records what it was asked to loop and hands back the handles.
+    fn recorder() -> (Started, impl Fn(&'static str, u64) -> Option<Handle>) {
+        let started = Rc::new(RefCell::new(Vec::new()));
+        let log = started.clone();
+        (started, move |name, session| {
+            let handle = Handle::new();
+            log.borrow_mut().push((name, session, handle.clone()));
+            Some(handle)
+        })
+    }
+
+    #[test]
+    fn ending_the_session_stops_the_outgoing_ring_for_good() {
+        let (started, play) = recorder();
+        let mut ring = RingAudio::for_session(7);
+        ring.reconcile_with(Some("call_calling"), 7, &play);
+        assert_eq!(ring.playing(), Some("call_calling"));
+        let handle = started.borrow()[0].2.clone();
+        ring.end();
+        assert!(handle.is_stopped(), "the loop stops with the session");
+        assert_eq!(ring.playing(), None);
+        // The ended view keeps ticking with a stale call: nothing rings.
+        ring.reconcile_with(Some("call_calling"), 7, &play);
+        ring.reconcile_with(Some("call_ringing"), 7, &play);
+        assert_eq!(started.borrow().len(), 1);
+        assert_eq!(ring.playing(), None);
+    }
+
+    #[test]
+    fn a_ring_of_another_session_stops_and_never_restarts() {
+        let (started, play) = recorder();
+        let mut ring = RingAudio::for_session(3);
+        ring.reconcile_with(Some("call_ringing"), 3, &play);
+        assert_eq!(
+            started.borrow()[0].1,
+            3,
+            "the loop is started under its session"
+        );
+        let handle = started.borrow()[0].2.clone();
+        // Some path ended session 3 without telling this ring: the next reconcile silences it.
+        ring.reconcile_with(Some("call_ringing"), 4, &play);
+        assert!(handle.is_stopped());
+        assert_eq!(ring.playing(), None);
+        assert_eq!(started.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_dropped_ring_stops_its_loop() {
+        let (started, play) = recorder();
+        let mut ring = RingAudio::for_session(1);
+        ring.reconcile_with(Some("call_ringing"), 1, &play);
+        let handle = started.borrow()[0].2.clone();
+        drop(ring);
+        assert!(handle.is_stopped());
+    }
+
+    #[test]
+    fn the_ring_still_follows_the_calls_within_a_session() {
+        let (started, play) = recorder();
+        let mut ring = RingAudio::for_session(1);
+        ring.reconcile_with(Some("call_calling"), 1, &play);
+        ring.reconcile_with(Some("call_calling"), 1, &play);
+        assert_eq!(started.borrow().len(), 1, "the same ring keeps playing");
+        ring.reconcile_with(Some("call_ringing"), 1, &play);
+        assert!(started.borrow()[0].2.is_stopped());
+        assert_eq!(ring.playing(), Some("call_ringing"));
+        ring.reconcile_with(None, 1, &play);
+        assert!(started.borrow()[1].2.is_stopped());
+        assert_eq!(ring.playing(), None);
+    }
 
     #[test]
     fn an_incoming_call_rings_before_an_outgoing_one() {
