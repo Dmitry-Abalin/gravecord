@@ -2386,64 +2386,87 @@ impl Root {
         // `E`: `detailsContainer_PVs2Ok` > `overviewContainerNoVideo_PVs2Ok` > `descriptionContainer_PVs2Ok`, the
         // description's markup in `body-sm/medium` clamped to three lines, Show More / Show Less once it is longer.
         let details = (!description.is_empty()).then(|| {
-            let shows_toggle = expanded || cut.get();
-            div().flex().flex_col().gap(px(12.)).child(
-                div()
-                    .p(px(12.))
-                    .rounded(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(div().overflow_hidden().child(self.oauth_description(
-                                &description,
-                                (!expanded).then_some(3),
-                                cut.clone(),
-                                cx,
-                            )))
-                            .when(shows_toggle, |container| {
-                                container.child(
-                                    div()
-                                        .id("oauth-install-description-toggle")
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .cursor_pointer()
-                                        .text_size(px(14.))
-                                        .line_height(px(18.))
-                                        .font_weight(FontWeight(600.))
-                                        .text_color(color("--text-brand"))
-                                        .child(if expanded {
-                                            dc_intl::t("u4YJ8g")
-                                        } else {
-                                            dc_intl::t("N/tajD")
-                                        })
-                                        .child(icon("chevron_down", 18., "--text-brand").when(
-                                            expanded,
-                                            |chevron| {
-                                                chevron.with_transformation(
-                                                    gpui::Transformation::rotate(gpui::percentage(
-                                                        0.5,
-                                                    )),
-                                                )
-                                            },
-                                        ))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            if let Some(flow) = this.activities.oauth.as_mut() {
-                                                flow.description_expanded =
-                                                    !flow.description_expanded;
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    ),
+            let was_cut = cut.get();
+            let shows_toggle = expanded || was_cut;
+            // The cut is known only once the text is laid out: draw again when it changes, so Show More appears.
+            let watched = cut.clone();
+            let sensor = canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    if watched.get() != was_cut {
+                        window.refresh();
+                    }
+                },
             )
+            .absolute()
+            .size_0();
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(sensor)
+                .child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(div().overflow_hidden().child(self.oauth_description(
+                                    &description,
+                                    (!expanded).then_some(3),
+                                    cut.clone(),
+                                    cx,
+                                )))
+                                .when(shows_toggle, |container| {
+                                    container.child(
+                                        div()
+                                            .id("oauth-install-description-toggle")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .cursor_pointer()
+                                            .text_size(px(14.))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--text-brand"))
+                                            .child(if expanded {
+                                                dc_intl::t("u4YJ8g")
+                                            } else {
+                                                dc_intl::t("N/tajD")
+                                            })
+                                            .child(icon("chevron_down", 18., "--text-brand").when(
+                                                expanded,
+                                                |chevron| {
+                                                    chevron.with_transformation(
+                                                        gpui::Transformation::rotate(
+                                                            gpui::percentage(0.5),
+                                                        ),
+                                                    )
+                                                },
+                                            ))
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    if let Some(flow) =
+                                                        this.activities.oauth.as_mut()
+                                                    {
+                                                        flow.description_expanded =
+                                                            !flow.description_expanded;
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                }),
+                        ),
+                )
         });
         // `header_PVs2Ok`: a centred column, 16 apart.
         let header = div()
@@ -2950,15 +2973,17 @@ impl Root {
         if flow.view == View::SelectInstall {
             // No actions on this step: the modal has no footer (`H` of 696208 draws nothing without actions).
             let content = self.oauth_install_types(cx);
+            // The frame takes the content's height (`max-height: 100%` of `container_dvN-MP`), scrolling past it.
             let scroll = flow_scroll(self);
             let body = div()
                 .relative()
-                .flex_1()
                 .min_h(px(0.))
+                .flex()
+                .flex_col()
                 .child(
                     div()
                         .id("oauth-scroll")
-                        .size_full()
+                        .min_h(px(0.))
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
                         .child(
@@ -2972,7 +2997,7 @@ impl Root {
                 )
                 .child(super::settings::auto_scrollbar(scroll))
                 .into_any_element();
-            return Some(self.oauth_modal(body, None, window, cx));
+            return Some(self.oauth_modal(body, None, false, window, cx));
         }
         if flow.view != View::Consent {
             return None;
@@ -3168,15 +3193,17 @@ impl Root {
             .child(cancel)
             .child(primary)
             .into_any_element();
-        Some(self.oauth_modal(body.into_any_element(), Some(footer), window, cx))
+        Some(self.oauth_modal(body.into_any_element(), Some(footer), true, window, cx))
     }
 
     /// The consent modal's frame (321987 `f`): the close button over `body`, then the action bar when there are
-    /// actions, on the dimmed layer.
+    /// actions, on the dimmed layer. `full` keeps the consent steps' full height; otherwise the frame fits its
+    /// content up to that height.
     fn oauth_modal(
         &mut self,
         body: AnyElement,
         footer: Option<AnyElement>,
+        full: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3187,7 +3214,13 @@ impl Root {
             .aria_label(dc_intl::t("3S2494"))
             .occlude()
             .w(px(480.))
-            .h(px(height))
+            .map(|modal| {
+                if full {
+                    modal.h(px(height))
+                } else {
+                    modal.max_h(px(height))
+                }
+            })
             .pt(px(8.))
             .pb(px(16.))
             .rounded(px(12.))
